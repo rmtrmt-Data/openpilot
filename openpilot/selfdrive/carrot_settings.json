@@ -5526,7 +5526,7 @@
       "group": "rmtA",
       "name": "K8RmtAAutoOvertake",
       "title": "자동 추월",
-      "descr": "고속도로·국도80 구간에서 느린 앞차(7% 저속 7초 또는 12km/h 선제 1.8초)를 감지하면 좌측 추월·안전 복귀를 자동 수행합니다. 네비 경로 없이도 동작하며 버스전용차로 청색선(10초 홀드)·커브 감속(+탈출 1.5초)·터널·톨게이트·분기점 접근 시 자동 차단됩니다.\n[함께 켜기] LaneChangeNeedTorque=0, EnableCornerRadar=2, (정차 SPAS 외부 램프 점등 확인 시) 깜박이 자동제어 ON",
+      "descr": "고속도로·국도80 구간에서 느린 앞차(7% 저속 5초 또는 12km/h 선제 1.5초)를 감지하면 좌측 추월·안전 복귀를 자동 수행합니다. 네비 경로 없이도 동작하며 버스전용차로 청색선(10초 홀드)·커브 감속(+탈출 1.5초)·터널·톨게이트·분기점 접근 시 자동 차단됩니다.\n[함께 켜기] LaneChangeNeedTorque=0, EnableCornerRadar=2, (정차 SPAS 외부 램프 점등 확인 시) 깜박이 자동제어 ON",
       "egroup": "RMTA",
       "etitle": "Auto overtake",
       "edescr": "Automatically overtakes slow leads (7s) on highways and 80 km/h national roads and returns right, blocking in tunnels, tolls, hazards, roundabouts, intersections, BSD, and hard-braking leads.\nSetup: Off by default. Test alone during highway cruising; yields immediately to brake, manual signal, opposite torque, or active ej ATC.",

@@ -1,3 +1,4 @@
+import os
 #!/usr/bin/env python3
 import time
 import numpy as np
@@ -224,8 +225,10 @@ class LongitudinalPlanner:
       )
       ot_active_now = False
       try:
-        with open("/dev/shm/rmta_overtake_active", "r", encoding="ascii") as fp:
-          ot_active_now = (fp.read(1) == "1")
+        ot_p = "/dev/shm/rmta_overtake_active"
+        if (time.time() - os.path.getmtime(ot_p)) <= 1.0:
+          with open(ot_p, "r", encoding="ascii") as fp:
+            ot_active_now = (fp.read(1) == "1")
       except OSError:
         ot_active_now = False
       user_lowered_cruise = (self._rmta_v_cruise_user_prev > 0.0) and (v_cruise_kph < self._rmta_v_cruise_user_prev - 0.5)

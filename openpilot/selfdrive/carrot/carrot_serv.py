@@ -1604,8 +1604,10 @@ class CarrotServ:
         and self.xSpdType < 0 and self.nSdiBlockType < 0 and self.nSdiPlusBlockType < 0):
       rmta_ot_active = False
       try:
-        with open("/dev/shm/rmta_overtake_active", "r", encoding="ascii") as fp:
-          rmta_ot_active = (fp.read(1) == "1")
+        ot_p = "/dev/shm/rmta_overtake_active"
+        if (time.time() - os.path.getmtime(ot_p)) <= 1.0:
+          with open(ot_p, "r", encoding="ascii") as fp:
+            rmta_ot_active = (fp.read(1) == "1")
       except OSError:
         rmta_ot_active = False
       if rmta_ot_active and not getattr(CS, "rmtaForkPairActive", False) and not getattr(CS, "rmtaNaviToll", False):
