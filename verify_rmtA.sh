@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# [rmtA] 콤마4(Comma 4) 차량 적용 직전 원클릭 문법·빌드 검증 스크립트
+# 사용법: cd /data/openpilot && bash verify_rmtA.sh
+
+set -euo pipefail
+
+OPENPILOT_DIR="/data/openpilot"
+if [ -d "$OPENPILOT_DIR" ]; then
+  cd "$OPENPILOT_DIR"
+fi
+
+on_error() {
+  echo ""
+  echo "❌ [rmtA 검증 실패] 위 에러를 수정하기 전에는 주행하지 마세요."
+  echo "   원본 ej로 즉시 복구하려면 아래 명령을 실행하세요:"
+  echo "   cd /data/openpilot && git checkout ej && sudo reboot"
+  exit 1
+}
+trap on_error ERR
+
+echo "=========================================="
+echo " [rmtA] 차량 적용 전 문법·빌드 검증 시작"
+echo "=========================================="
+
+CURRENT_BRANCH="$(git rev-parse --abbrev-ref HEAD)"
+echo "[1/3] 현재 브랜치: $CURRENT_BRANCH"
+if [ "$CURRENT_BRANCH" = "ej" ]; then
+  echo "❌ 현재 원본 백업 브랜치(ej)에 있습니다. ej-rmtA 브랜치로 전환 후 다시 실행하세요:"
+  echo "   git checkout ej-rmtA"
+  exit 1
+fi
+
+echo "[2/3] 파이썬 문법 검사 (py_compile) 실행 중..."
+PY_TARGETS=()
+for f in   "opendbc_repo/opendbc/car/hyundai/carstate.py"   "openpilot/selfdrive/controls/lib/desire_helper.py \
+  openpilot/selfdrive/controls/lib/longitudinal_planner.py"   "selfdrive/controls/lib/desire_helper.py"   "openpilot/selfdrive/carrot/carrot_serv.py"   "selfdrive/carrot/carrot_serv.py"; do
+  if [ -f "$f" ]; then
+    PY_TARGETS+=("$f")
+  fi
+done
+python3 -m py_compile "${PY_TARGETS[@]}"
+echo "✅ 파이썬 문법 검사 통과 (${#PY_TARGETS[@]}개 파일)"
+
+echo "[3/3] scons 전체 빌드 검사 실행 중..."
+scons -j"$(nproc)"
+echo ""
+echo "=========================================="
+echo "✅ [rmtA] 문법·빌드 검증 모두 통과!"
+echo "   첫 주행은 rmtA 탭 마스터 및 실험 토글 4종"
+echo "   전부 OFF 상태에서 시작해 주세요."
+echo "=========================================="

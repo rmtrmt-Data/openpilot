@@ -371,6 +371,27 @@ class CarState(CarStateBase):
     self.trailer_connected_prev = False
     self.trailer_status = None
 
+    # rmtA: K8 HEV CAN-FD refinement state (all 7 toggles default OFF -> pure ej when all OFF)
+    self.rmta_any_enabled = False
+    self.rmta_phantom_brake_filter = False
+    self._read_rmta_params()
+    self.rmta_time_s = 0.0
+    self.rmta_tunnel_hold_until = 0.0
+    self.rmta_toll_hold_until = 0.0
+    self.rmta_toll_active = False
+    self.rmta_toll_post_s = 0.0
+    self.rmta_toll_post_dist_m = 0.0
+    self.rmta_fork_4b9_ts = -1e9
+    self.rmta_fork_4bf_ts = -1e9
+    self.rmta_fork_pair_until = 0.0
+    self.rmta_stub_branch_type = 0
+    self.rmta_prev_link_class = 0
+    self.rmta_merge_stabilize_until = 0.0
+    self.rmta_eff_speed_limit_kph = 0.0
+    self.rmta_drop_pending_kph = 0.0
+    self.rmta_drop_since = None
+    self.rmta_zero_limit_since = None
+
   def _get_legacy_cruise_buttons(self, cp):
     if self.CRUISE_BUTTON_LFA and cp.vl["CRUISE_BUTTON_LFA"]["CruiseSwLfa"] > 0:
       return [Buttons.LFA_BUTTON]
@@ -831,6 +852,7 @@ class CarState(CarStateBase):
       if not vehicle_navi_school_zone_control:
         self._clear_vehicle_navi_school_zone()
     self._read_speedcam_params()
+    self._read_rmta_params()
     return changed
 
   def _read_speedcam_params(self):
@@ -1451,6 +1473,107 @@ class CarState(CarStateBase):
       if replies and any(sid == 0x50 and sub == 0x03 for sid, sub in zip(replies["SID"], replies["SUB"])):
         self.aprk_ack_nanos = parser._last_update_nanos
 
+  def _read_rmta_params(self):
+    self.rmta_phantom_brake_filter = self.op_params.get_bool("K8PhantomBrakeFilter")
+    self.rmta_any_enabled = (
+      self.op_params.get_bool("K8RmtACurveSpeedControl") or
+      self.op_params.get_bool("K8RmtAJunctionLaneChange") or
+      self.op_params.get_bool("K8RmtAAutoOvertake") or
+      self.rmta_phantom_brake_filter or
+      self.op_params.get_bool("K8OvertakeAccelMargin") or
+      self.op_params.get_bool("K8KeepRightLane1Return") or
+      self.op_params.get_bool("K8LaneEndMergeAssist")
+    )
+
+  def _update_k8_rmta_signals(self, cp, ret):
+    """K8 HEV rmtA CAN-FD signal refinement (runs only when any rmtA toggle is ON)."""
+    self.rmta_time_s += DT_CTRL
+    now = self.rmta_time_s
+
+    link_class = int(self.hda_info_4a3.get("LinkClass", 0)) if self.hda_info_4a3 is not None else 0
+    fork_type = int(self.hda_info_4a3.get("Frwinfo", 0)) if self.hda_info_4a3 is not None else 0
+    toll_raw = bool(int(self.hda_info_4a3.get("TollExist", 0)) != 0) if self.hda_info_4a3 is not None else False
+    tunnel_raw = bool(int(self.hda_info_4a3.get("TunnelExist", 0)) != 0) if self.hda_info_4a3 is not None else False
+    spd_4a3 = float(self.hda_info_4a3.get("SPEED_LIMIT", 0)) if self.hda_info_4a3 is not None else 0.0
+    if spd_4a3 >= 255:
+      spd_4a3 = 0.0
+
+    if tunnel_raw:
+      self.rmta_tunnel_hold_until = now + 3.5
+    if toll_raw:
+      self.rmta_toll_active = True
+      self.rmta_toll_post_s = 0.0
+      self.rmta_toll_post_dist_m = 0.0
+      self.rmta_toll_hold_until = now + 15.0
+    elif self.rmta_toll_active:
+      self.rmta_toll_post_s += DT_CTRL
+      self.rmta_toll_post_dist_m += max(0.0, float(ret.vEgo)) * DT_CTRL
+      if self.rmta_toll_post_s >= 15.0 and self.rmta_toll_post_dist_m >= 300.0:
+        self.rmta_toll_active = False
+
+    if self.rmta_prev_link_class == 2 and link_class in (1, 5):
+      self.rmta_merge_stabilize_until = now + 6.0
+    if link_class == 2:
+      self.rmta_fork_pair_until = 0.0
+    self.rmta_prev_link_class = link_class
+
+    dat_4b9 = cp.dat.get(0x4B9, b"")
+    if len(dat_4b9) == 8 and dat_4b9 != b"\xff" * 8 and self._vehicle_navi_message_timestamp(cp, "NEW_MSG_4B9") > 0:
+      self.rmta_fork_4b9_ts = now
+    dat_4bf = cp.dat.get(0x4BF, b"")
+    if len(dat_4bf) == 8 and dat_4bf != b"\xff" * 8 and self._vehicle_navi_message_timestamp(cp, "NEW_MSG_4BF") > 0:
+      self.rmta_fork_4bf_ts = now
+      raw_b3 = dat_4bf[3]
+      if raw_b3 == 0x49:
+        ang_s8 = dat_4bf[5] if dat_4bf[5] < 128 else (dat_4bf[5] - 256)
+        # 0x49 = 순정 내비 경로 활성(vehicleNaviRouteState==1) + 우측 분기 각도(>=+5); 그 외는 0x48(추월 차단 전용)
+        if self.vehicleNaviRouteState == 1 and ang_s8 >= 5:
+          self.rmta_stub_branch_type = 0x49
+        else:
+          self.rmta_stub_branch_type = 0x48
+      else:
+        self.rmta_stub_branch_type = raw_b3
+    if link_class != 2 and abs(self.rmta_fork_4b9_ts - self.rmta_fork_4bf_ts) <= 1.2 and (now - max(self.rmta_fork_4b9_ts, self.rmta_fork_4bf_ts)) <= 1.2:
+      self.rmta_fork_pair_until = now + 6.0
+
+    dat_1fa = cp.dat.get(0x1FA, b"")
+    spd_1fa = 0.0
+    if len(dat_1fa) >= 27:
+      raw_b14 = float(dat_1fa[14])
+      raw_b26 = float(dat_1fa[26])
+      if 0 < raw_b14 < 255 and not (raw_b14 == 30.0 and raw_b26 == 0.0 and spd_4a3 != 30.0):
+        spd_1fa = raw_b14
+
+    cands = [s for s in (spd_4a3, spd_1fa) if s > 0]
+    raw_eff = min(cands) if cands else 0.0
+
+    if self.rmta_phantom_brake_filter and link_class in (1, 5) and self.rmta_eff_speed_limit_kph > 0 and raw_eff > 0 and (self.rmta_eff_speed_limit_kph - raw_eff) >= 30.0:
+      if self.rmta_drop_since is None or abs(self.rmta_drop_pending_kph - raw_eff) > 1.0:
+        self.rmta_drop_pending_kph = raw_eff
+        self.rmta_drop_since = now
+      if (now - self.rmta_drop_since) >= 2.5:
+        self.rmta_eff_speed_limit_kph = raw_eff
+        self.rmta_drop_since = None
+    else:
+      self.rmta_drop_since = None
+      if raw_eff > 0:
+        self.rmta_eff_speed_limit_kph = raw_eff
+        self.rmta_zero_limit_since = None
+      else:
+        if self.rmta_zero_limit_since is None:
+          self.rmta_zero_limit_since = now
+        elif (now - self.rmta_zero_limit_since) >= 3.0 or link_class == 0:
+          self.rmta_eff_speed_limit_kph = 0.0
+
+    ret.rmtaLinkClass = link_class
+    ret.rmtaForkType = fork_type
+    ret.rmtaNaviToll = bool(self.rmta_toll_active or (now < self.rmta_toll_hold_until))
+    ret.rmtaTunnelHold = now < self.rmta_tunnel_hold_until
+    ret.rmtaForkPairActive = now < self.rmta_fork_pair_until
+    ret.rmtaStubBranchType = self.rmta_stub_branch_type
+    ret.rmtaMergeStabilizing = now < self.rmta_merge_stabilize_until
+    ret.rmtaEffectiveSpeedLimit = float(self.rmta_eff_speed_limit_kph)
+
   def update_canfd(self, can_parsers) -> structs.CarState:
     cp = can_parsers[Bus.pt]
     cp_cam = can_parsers[Bus.cam]
@@ -1784,6 +1907,9 @@ class CarState(CarStateBase):
 
     self.paddle_button_prev = paddle_button
 
+    if self.CP.carFingerprint == CAR.KIA_K8_HEV_1ST_GEN and self.rmta_any_enabled:
+      self._update_k8_rmta_signals(cp, ret)
+
     return ret
 
   def get_can_parsers_canfd(self, CP):
@@ -1794,7 +1920,12 @@ class CarState(CarStateBase):
             [("NEW_MSG_4B4", math.nan), ("NEW_MSG_4B9", math.nan), ("NEW_MSG_4BE", math.nan)])
     alt_msgs = [(CANFD_NAVI_STATUS_MSG, math.nan)] if wrapped_navi else []
     if CP.carFingerprint == CAR.KIA_K8_HEV_1ST_GEN:
-      msgs.append((K8_STOP_LAMP_MSG, math.nan))
+      msgs += [
+        (K8_STOP_LAMP_MSG, math.nan),
+        ("CLUSTER_SPEED_LIMIT", math.nan),
+        ("NEW_MSG_4B8", math.nan),
+        ("NEW_MSG_4BF", math.nan),
+      ]
     if not (CP.flags & HyundaiFlags.CANFD_ALT_BUTTONS):
       # TODO: this can be removed once we add dynamic support to vl_all
       msgs += [

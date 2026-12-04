@@ -108,6 +108,12 @@ class LongitudinalPlanner:
     self.coasting_percent = 0
     self.coasting_param_time = 1.0
     self.coasting_target = 0.0
+    # rmtA: K8OvertakeAccelMargin (+14km/h real v_cruise boost + -2.5km/h/s smooth coasting ramp-down)
+    self.rmta_overtake_accel_margin = False
+    self._rmta_ot_active_prev = False
+    self._rmta_gas_pressed_prev = False
+    self._rmta_v_cruise_user_prev = 0.0
+    self._rmta_coast_kph = 0.0
     self.tesla_traffic_stop = create_tesla_traffic_stop(CP)
     self.tesla_traffic_decision = None
     self.tesla_traffic_blended = False
@@ -183,6 +189,9 @@ class LongitudinalPlanner:
     if self.coasting_param_time >= 1.0:
       self.coasting_param_time = 0.0
       self.coasting_percent = coasting_percent(self.params.get_int('CruiseCoastingPercent'))
+      self.rmta_overtake_accel_margin = (
+        self.params.get_bool('K8RmtAAutoOvertake') and self.params.get_bool('K8OvertakeAccelMargin')
+      )
     self.mpc.mode = 'blended' if sm['selfdriveState'].experimentalMode else 'acc'
 
     if len(sm['carControl'].orientationNED) == 3:
@@ -195,6 +204,63 @@ class LongitudinalPlanner:
 
     self.v_cruise_kph = carrot.update(sm, v_cruise_kph, self.mpc.mode)
     self.mpc.mode = carrot.mode
+
+    # rmtA: K8OvertakeAccelMargin (+14km/h auto-overtake boost + -2.5km/h/s smooth coasting ramp-down on auto & manual overtake)
+    if self.rmta_overtake_accel_margin:
+      cs_rmta = sm['carState']
+      v_ego_kph_rmta = v_ego * CV.MS_TO_KPH
+      base_vc_kph = self.v_cruise_kph
+      carrot_man_rmta = get_carrot_man(sm)
+      ext_des_kph = float(carrot_man_rmta.desiredSpeed) if carrot_man_rmta is not None else 250.0
+      cam_or_event_slow = (
+        ext_des_kph < (v_cruise_kph - 1.0)
+        or (carrot_man_rmta is not None and int(getattr(carrot_man_rmta, 'xSpdType', -1)) >= 0)
+        or bool(getattr(cs_rmta, 'rmtaNaviToll', False))
+        or bool(getattr(cs_rmta, 'rmtaForkPairActive', False))
+      )
+      lead_rmta = sm['radarState'].leadOne
+      lead_close_or_braking = (
+        lead_rmta.status and (lead_rmta.dRel < max(40.0, v_ego * 1.8) or lead_rmta.aLead < -0.5)
+      )
+      ot_active_now = False
+      try:
+        with open("/dev/shm/rmta_overtake_active", "r", encoding="ascii") as fp:
+          ot_active_now = (fp.read(1) == "1")
+      except OSError:
+        ot_active_now = False
+      user_lowered_cruise = (self._rmta_v_cruise_user_prev > 0.0) and (v_cruise_kph < self._rmta_v_cruise_user_prev - 0.5)
+      long_off_rmta = (sm['controlsState'].longControlState == LongCtrlState.off) if self.CP.openpilotLongitudinalControl else (not sm['selfdriveState'].enabled)
+      abort_coast = (
+        long_off_rmta or cs_rmta.brakePressed or sm['controlsState'].forceDecel
+        or cam_or_event_slow or lead_close_or_braking or user_lowered_cruise
+      )
+      if abort_coast:
+        self._rmta_coast_kph = 0.0
+      elif ot_active_now and not cs_rmta.gasPressed:
+        boost_kph = min(V_CRUISE_MAX, base_vc_kph + 14.0, ext_des_kph)
+        self.v_cruise_kph = max(base_vc_kph, boost_kph)
+        self._rmta_coast_kph = self.v_cruise_kph
+      else:
+        # Start smooth coasting ramp-down on auto-overtake finish OR manual gas-pedal overtake lift-off
+        if (self._rmta_ot_active_prev and not ot_active_now) or (self._rmta_gas_pressed_prev and not cs_rmta.gasPressed):
+          if v_ego_kph_rmta > base_vc_kph + 2.0:
+            self._rmta_coast_kph = max(self._rmta_coast_kph, min(V_CRUISE_MAX, v_ego_kph_rmta))
+        if self._rmta_coast_kph > base_vc_kph:
+          self._rmta_coast_kph = max(base_vc_kph, self._rmta_coast_kph - (2.5 * self.dt))
+          if self._rmta_coast_kph <= base_vc_kph + 0.2:
+            self._rmta_coast_kph = 0.0
+          else:
+            self.v_cruise_kph = self._rmta_coast_kph
+        else:
+          self._rmta_coast_kph = 0.0
+      self._rmta_ot_active_prev = ot_active_now
+      self._rmta_gas_pressed_prev = bool(cs_rmta.gasPressed)
+      self._rmta_v_cruise_user_prev = v_cruise_kph
+    else:
+      self._rmta_coast_kph = 0.0
+      self._rmta_ot_active_prev = False
+      self._rmta_gas_pressed_prev = False
+
     v_cruise = self.v_cruise_kph * CV.KPH_TO_MS
 
     vCluRatio = sm['carState'].vCluRatio
@@ -235,6 +301,8 @@ class LongitudinalPlanner:
       accel_limits_turns = [ACCEL_MIN, ACCEL_MAX]
 
     coasting_turn_blocked = accel_limits_turns[1] < accel_limits[1] - 0.05
+    if coasting_turn_blocked:
+      self._rmta_coast_kph = 0.0
 
     if reset_state:
       self.v_desired_filter.x = v_ego

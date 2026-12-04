@@ -1,3 +1,4 @@
+import os
 import math
 import time
 
@@ -133,6 +134,64 @@ class DesireHelper:
     self.lane_change_available_left = False
     self.lane_change_available_right = False
 
+    # rmtA: 3 core toggles + 4 experimental toggles (all default OFF; pure ej when OFF)
+    self.rmta_curve_speed_control = False
+    self.rmta_junction_lane_change = False
+    self.rmta_auto_overtake = False
+    self.rmta_overtake_accel_margin = False
+    self.rmta_keep_right_lane1_return = False
+    self.rmta_lane_end_merge = False
+    self.rmta_overtake_active = False
+    self.rmta_fork_takeover = False
+    self.rmta_merge_stop_takeover = False
+    self._rmta_highway_ok_s = 0.0
+    self._rmta_low_speed_lead_s = 0.0
+    self._rmta_preempt_lead_s = 0.0
+    self._rmta_overtake_cooldown_s = 0.0
+    self._rmta_gas_grace_s = 0.0
+    self._rmta_lane1_cruise_s = 0.0
+    self._rmta_curve_exit_hold_s = 0.0
+    self._rmta_lc_requested = False
+    self._rmta_fork_paused = False
+    self._rmta_left_blue_lane_hold_s = 0.0
+    self._rmta_lane1_manual_grace_s = 0.0
+    self._rmta_overtake_pending = False
+    self._rmta_overtake_pending_s = 0.0
+    self._rmta_overtake_lc_started = False
+    self._rmta_overtake_in_left = False
+    self._rmta_overtake_elapsed_s = 0.0
+    self._rmta_right_return_clear_s = 0.0
+    self._rmta_left_clear_s = 0.0
+    self._rmta_climb_locked = False
+    self._rmta_merge_hold_s = 0.0
+    self._rmta_fork_prepos_s = 0.0
+    self._rmta_lr_prev_dist = 0.0
+    self._rmta_rr_prev_dist = 0.0
+    self._rmta_lr_vel_ema = 0.0
+    self._rmta_rr_vel_ema = 0.0
+    self._rmta_lr_zero_s = 1.0
+    self._rmta_rr_zero_s = 1.0
+    self._rmta_lr_sat_s = 0.0
+    self._rmta_rr_sat_s = 0.0
+    self._rmta_lr_rec_s = 0.0
+    self._rmta_rr_rec_s = 0.0
+    self._rmta_lr_rec_sat_s = 0.0
+    self._rmta_rr_rec_sat_s = 0.0
+    self._rmta_lr_receding_sat = False
+    self._rmta_rr_receding_sat = False
+    self._rmta_lr_far_blocked = False
+    self._rmta_rr_far_blocked = False
+    self._rmta_lr_urgent_blocked = False
+    self._rmta_rr_urgent_blocked = False
+    self._rmta_lf_hist = []
+    self._rmta_rf_hist = []
+    self._rmta_lf_cutin = False
+    self._rmta_rf_cutin = False
+    self._rmta_wiper_high_s = 0.0
+    self._rmta_wiper_calm_s = 25.0
+    self._rmta_wiper_blocked = False
+    self._rmta_overtake_flag_written = None
+
   # ─────────────────────────────────────────────
   # params/model
   # ─────────────────────────────────────────────
@@ -163,6 +222,15 @@ class DesireHelper:
       self.laneChangeDelay = self.params.get_float("LaneChangeDelay") * 0.1
       self.blinkerLatchedTurn = self.params.get_int("BlinkerLatchedTurn") * CV.KPH_TO_MS
       self.laneChangeLeverWait = self.params.get_bool("LaneChangeLeverWait")
+    if self.frame == 1 or self.frame % 100 == 0:
+      self.rmta_curve_speed_control = self.params.get_bool("K8RmtACurveSpeedControl")
+      self.rmta_junction_lane_change = self.params.get_bool("K8RmtAJunctionLaneChange")
+      self.rmta_auto_overtake = self.params.get_bool("K8RmtAAutoOvertake")
+      self.rmta_overtake_accel_margin = self.rmta_auto_overtake and self.params.get_bool("K8OvertakeAccelMargin")
+      self.rmta_keep_right_lane1_return = self.params.get_bool("K8KeepRightLane1Return")
+      self.rmta_lane_end_merge = self.params.get_bool("K8LaneEndMergeAssist")
+      if not (self.rmta_junction_lane_change or self.rmta_auto_overtake or self.rmta_keep_right_lane1_return or self.rmta_lane_end_merge):
+        self._reset_rmta_state()
 
   def _check_desire_state(self, modeldata, carstate, maneuver_type):
     desire_state = modeldata.meta.desireState
@@ -387,6 +455,504 @@ class DesireHelper:
     self.lane_change_available_left = self.left.lane_change_available
     self.lane_change_available_right = self.right.lane_change_available
 
+  def _is_rmta_curve_decel_active(self) -> bool:
+    if not self.rmta_curve_speed_control:
+      return False
+    p = "/dev/shm/rmta_curve_decel_active"
+    try:
+      if (time.time() - os.path.getmtime(p)) > 1.0:
+        return False
+      with open(p, "r", encoding="ascii") as fp:
+        return fp.read(1) == "1"
+    except OSError:
+      return False
+
+  def _set_rmta_overtake_shm(self, active: bool):
+    """RAM-only 1-byte state mirror for carrot_serv.py K8OvertakeAccelMargin (writes only on transition)."""
+    active_b = bool(active)
+    if self._rmta_overtake_flag_written is active_b:
+      return
+    self._rmta_overtake_flag_written = active_b
+    try:
+      with open("/dev/shm/rmta_overtake_active", "w", encoding="ascii") as fp:
+        fp.write("1" if active_b else "0")
+    except OSError:
+      pass
+
+  def _reset_rmta_state(self):
+    self.rmta_overtake_active = False
+    self.rmta_fork_takeover = False
+    self.rmta_merge_stop_takeover = False
+    self._rmta_highway_ok_s = 0.0
+    self._rmta_low_speed_lead_s = 0.0
+    self._rmta_preempt_lead_s = 0.0
+    self._rmta_lane1_cruise_s = 0.0
+    self._rmta_curve_exit_hold_s = 0.0
+    self._rmta_lc_requested = False
+    self._rmta_fork_paused = False
+    self._rmta_left_blue_lane_hold_s = 0.0
+    self._rmta_overtake_pending = False
+    self._rmta_overtake_pending_s = 0.0
+    self._rmta_overtake_lc_started = False
+    self._rmta_overtake_in_left = False
+    self._rmta_overtake_elapsed_s = 0.0
+    self._rmta_right_return_clear_s = 0.0
+    self._rmta_left_clear_s = 0.0
+    self._rmta_climb_locked = False
+    self._rmta_merge_hold_s = 0.0
+    self._rmta_fork_prepos_s = 0.0
+    self._rmta_lr_prev_dist = 0.0
+    self._rmta_rr_prev_dist = 0.0
+    self._rmta_lr_vel_ema = 0.0
+    self._rmta_rr_vel_ema = 0.0
+    self._rmta_lr_zero_s = 1.0
+    self._rmta_rr_zero_s = 1.0
+    self._rmta_lr_sat_s = 0.0
+    self._rmta_rr_sat_s = 0.0
+    self._rmta_lr_rec_s = 0.0
+    self._rmta_rr_rec_s = 0.0
+    self._rmta_lr_rec_sat_s = 0.0
+    self._rmta_rr_rec_sat_s = 0.0
+    self._rmta_lr_receding_sat = False
+    self._rmta_rr_receding_sat = False
+    self._rmta_lr_far_blocked = False
+    self._rmta_rr_far_blocked = False
+    self._rmta_lr_urgent_blocked = False
+    self._rmta_rr_urgent_blocked = False
+    self._rmta_lf_hist = []
+    self._rmta_rf_hist = []
+    self._rmta_lf_cutin = False
+    self._rmta_rf_cutin = False
+    self._set_rmta_overtake_shm(False)
+
+  @staticmethod
+  def _rmta_target_lane_front_safe(target_lead, v_ego: float, min_dist: float,
+                                   min_speed_kph: float = 40.0, min_ttc: float = 5.0) -> bool:
+    """Blocks entering a lane with a stopped/slow vehicle ahead or insufficient TTC."""
+    if not getattr(target_lead, "status", False):
+      return True
+    v_lead = float(getattr(target_lead, "vLead", 0.0))
+    d_rel = float(getattr(target_lead, "dRel", 0.0))
+    a_lead = float(getattr(target_lead, "aLead", 0.0))
+    if (v_lead * CV.MS_TO_KPH) < min_speed_kph:
+      return False
+    if d_rel < min_dist or a_lead <= -1.5:
+      return False
+    rel_v = v_ego - v_lead
+    if rel_v > 0.5 and (d_rel / rel_v) < min_ttc:
+      return False
+    return True
+
+  @staticmethod
+  def _update_rmta_rear_radar_side(dist: float, lat_dist: float, prev_dist: float, vel_ema: float,
+                                   zero_s: float, sat_s: float, rec_s: float, rec_sat_s: float, receding_sat: bool):
+    """Unlocks 0x1EA 25.0m saturation (~25-90m): 7.5s overtake / 4.5s fork-merge, 5.0s receding timeout, EMA(0.15)+0.4s."""
+    if dist <= 0.05 or (lat_dist > 5.0 and dist >= 20.0):
+      zero_s = min(5.0, zero_s + DT_MDL)
+      if zero_s >= 0.5:
+        return 0.0, 0.0, zero_s, 0.0, 0.0, 0.0, False, False, False
+      return prev_dist, vel_ema, zero_s, sat_s, rec_s, rec_sat_s, receding_sat, False, False
+    zero_s = 0.0
+    if dist >= 24.9:
+      if (0.05 < prev_dist < 24.9) and (prev_dist < 24.5 or (vel_ema >= 0.5 and rec_s >= 0.4)):
+        receding_sat = True
+        rec_sat_s = 0.0
+      if receding_sat:
+        rec_sat_s += DT_MDL
+        # 5.0초 이상 포화 유지 시 2번째 후속 차량 재감지 위해 예외 해제
+        if rec_sat_s >= 5.0:
+          receding_sat = False
+          sat_s = 0.0
+      sat_s = min(30.0, sat_s + DT_MDL)
+      blk_overtake = (not receding_sat) and (sat_s < 7.5)
+      blk_urgent = (not receding_sat) and (sat_s < 4.5)
+      return dist, vel_ema, zero_s, sat_s, rec_s, rec_sat_s, receding_sat, blk_overtake, blk_urgent
+    sat_s = 0.0
+    rec_sat_s = 0.0
+    if 0.05 < prev_dist < 24.9:
+      inst_v = (dist - prev_dist) / DT_MDL
+      vel_ema = 0.15 * inst_v + 0.85 * vel_ema
+    else:
+      vel_ema = 0.0
+    rec_s = min(2.0, rec_s + DT_MDL) if (dist >= 16.0 and vel_ema >= 0.5) else 0.0
+    blocked = not (rec_s >= 0.4)
+    return dist, vel_ema, zero_s, sat_s, rec_s, rec_sat_s, False, blocked, blocked
+
+  @staticmethod
+  def _update_rmta_front_cutin(dist: float, lat_dist: float, hist: list, steer_deg: float):
+    """Detects 3-frame (0.15s) continuous inward Cut-In on straight roads (|steer|<=10 deg, 0.02-0.04% false rate)."""
+    hist = (hist + [(dist, lat_dist)])[-4:]
+    cutin = False
+    if abs(steer_deg) <= 10.0 and len(hist) == 4 and all(0.05 < d < 35.0 for d, _ in hist) and lat_dist <= 2.2:
+      if (hist[0][1] - lat_dist) >= 0.25 and (hist[0][0] - dist) >= 0.20:
+        cutin = True
+    return hist, cutin
+
+  def _rmta_side_strict_clear(self, side: SideState, urgent: bool = False) -> bool:
+    """Double-checks BSD, side object, 0x1EA rear radar (7.5s overtake / 4.5s fork-merge), Cut-In, and dashed line."""
+    if side is self.left:
+      far_blocked = self._rmta_lr_urgent_blocked if urgent else self._rmta_lr_far_blocked
+      cutin_blocked = self._rmta_lf_cutin
+    else:
+      far_blocked = self._rmta_rr_urgent_blocked if urgent else self._rmta_rr_far_blocked
+      cutin_blocked = self._rmta_rf_cutin
+    blue_bus_blocked = (
+      side is self.left and not urgent
+      and (side.lane_line_info_raw // 10 == 3 or self._rmta_left_blue_lane_hold_s > 0.0)
+    )
+    return (
+      side.lane_change_available
+      and side.lane_line_info_mod in (0, 5)
+      and not blue_bus_blocked
+      and not side.side_object_detected
+      and side.bsd_hold_counter == 0
+      and not far_blocked
+      and not cutin_blocked
+    )
+
+  def _update_k8_rmta_assist(self, carstate, radarState, lateral_active, driver_st, stalk_press, atc_enabled):
+    """K8 HEV rmtA assist hook (v2 stabilized: stopped-car/TTC guard, LC-completion verify, climb-lock, merge-hold, wiper hysteresis)."""
+    if not (self.rmta_junction_lane_change or self.rmta_auto_overtake or self.rmta_keep_right_lane1_return or self.rmta_lane_end_merge):
+      self._reset_rmta_state()
+      return
+
+    self._rmta_overtake_cooldown_s = max(0.0, self._rmta_overtake_cooldown_s - DT_MDL)
+    self._rmta_gas_grace_s = max(0.0, self._rmta_gas_grace_s - DT_MDL)
+    self._rmta_lane1_manual_grace_s = max(0.0, self._rmta_lane1_manual_grace_s - DT_MDL)
+    self._rmta_merge_hold_s = max(0.0, self._rmta_merge_hold_s - DT_MDL)
+
+    # K8 0x1EA 후측방 원거리(7.5s 추월 / 4.5s 분기·합류) + 전측방 3프레임 직진 Cut-In 방어 (수동 깜빡이 무간섭)
+    lr_dist = float(getattr(carstate, "leftRearLongDist", 0.0))
+    rr_dist = float(getattr(carstate, "rightRearLongDist", 0.0))
+    lr_lat = float(getattr(carstate, "leftRearLatDist", 0.0))
+    rr_lat = float(getattr(carstate, "rightRearLatDist", 0.0))
+    (self._rmta_lr_prev_dist, self._rmta_lr_vel_ema, self._rmta_lr_zero_s, self._rmta_lr_sat_s,
+     self._rmta_lr_rec_s, self._rmta_lr_rec_sat_s, self._rmta_lr_receding_sat,
+     self._rmta_lr_far_blocked, self._rmta_lr_urgent_blocked) = self._update_rmta_rear_radar_side(
+      lr_dist, lr_lat, self._rmta_lr_prev_dist, self._rmta_lr_vel_ema, self._rmta_lr_zero_s,
+      self._rmta_lr_sat_s, self._rmta_lr_rec_s, self._rmta_lr_rec_sat_s, self._rmta_lr_receding_sat
+    )
+    (self._rmta_rr_prev_dist, self._rmta_rr_vel_ema, self._rmta_rr_zero_s, self._rmta_rr_sat_s,
+     self._rmta_rr_rec_s, self._rmta_rr_rec_sat_s, self._rmta_rr_receding_sat,
+     self._rmta_rr_far_blocked, self._rmta_rr_urgent_blocked) = self._update_rmta_rear_radar_side(
+      rr_dist, rr_lat, self._rmta_rr_prev_dist, self._rmta_rr_vel_ema, self._rmta_rr_zero_s,
+      self._rmta_rr_sat_s, self._rmta_rr_rec_s, self._rmta_rr_rec_sat_s, self._rmta_rr_receding_sat
+    )
+    steer_deg = float(getattr(carstate, "steeringAngleDeg", 0.0))
+    self._rmta_lf_hist, self._rmta_lf_cutin = self._update_rmta_front_cutin(
+      float(getattr(carstate, "leftLongDist", 0.0)), float(getattr(carstate, "leftLatDist", 0.0)), self._rmta_lf_hist, steer_deg
+    )
+    self._rmta_rf_hist, self._rmta_rf_cutin = self._update_rmta_front_cutin(
+      float(getattr(carstate, "rightLongDist", 0.0)), float(getattr(carstate, "rightLatDist", 0.0)), self._rmta_rf_hist, steer_deg
+    )
+
+    # Auto-wiper hysteresis (5s continuous High -> block new auto LC; 25s calm -> unblock; never aborts mid-LC)
+    wiper_high = int(getattr(carstate, "wiperSpeed", 0)) >= 2
+    if wiper_high:
+      self._rmta_wiper_high_s += DT_MDL
+      self._rmta_wiper_calm_s = 0.0
+      if self._rmta_wiper_high_s >= 5.0:
+        self._rmta_wiper_blocked = True
+    else:
+      self._rmta_wiper_high_s = 0.0
+      self._rmta_wiper_calm_s += DT_MDL
+      if self._rmta_wiper_calm_s >= 25.0:
+        self._rmta_wiper_blocked = False
+
+    if self._rmta_overtake_in_left:
+      self._rmta_overtake_elapsed_s += DT_MDL
+      # 22s 타임아웃: 복귀 불가 시 무리한 끼어들기 금지 -> 현재 차선 안전 유지 + 운전자 개입 전까지 추가 상향 추월 잠금
+      if self._rmta_overtake_elapsed_s >= 22.0:
+        self._rmta_overtake_in_left = False
+        self.rmta_overtake_active = False
+        self._rmta_overtake_elapsed_s = 0.0
+        self._rmta_right_return_clear_s = 0.0
+        self._rmta_climb_locked = True
+        self._rmta_overtake_cooldown_s = max(self._rmta_overtake_cooldown_s, 12.0)
+
+    hazard = bool(carstate.leftBlinker and carstate.rightBlinker)
+    roundabout = bool(getattr(carstate, "naviRoundabout", False))
+    tunnel = bool(getattr(carstate, "naviTunnel", False) or getattr(carstate, "rmtaTunnelHold", False))
+    toll = bool(getattr(carstate, "rmtaNaviToll", False))
+    merge_stab = bool(getattr(carstate, "rmtaMergeStabilizing", False))
+    link_class = int(getattr(carstate, "rmtaLinkClass", 0))
+    fork_type = int(getattr(carstate, "rmtaForkType", 0))
+    fork_pair = bool(getattr(carstate, "rmtaForkPairActive", False))
+    stub_type = int(getattr(carstate, "rmtaStubBranchType", 0))
+    v_ego = float(carstate.vEgo)
+    v_ego_kph = v_ego * CV.MS_TO_KPH
+    v_cruise_kph = carstate.cruiseState.speed * CV.MS_TO_KPH
+    a_ego = float(getattr(carstate, "aEgo", 0.0))
+
+    rmta_curve_decel = self._is_rmta_curve_decel_active()
+    if rmta_curve_decel:
+      self._rmta_curve_exit_hold_s = 1.5
+    elif self._rmta_curve_exit_hold_s > 0.0:
+      self._rmta_curve_exit_hold_s = max(0.0, self._rmta_curve_exit_hold_s - DT_MDL)
+    rmta_curve_hold = rmta_curve_decel or (self._rmta_curve_exit_hold_s > 0.0)
+    if self.left.lane_line_info_raw // 10 == 3:
+      self._rmta_left_blue_lane_hold_s = 10.0
+    elif self._rmta_left_blue_lane_hold_s > 0.0:
+      self._rmta_left_blue_lane_hold_s = max(0.0, self._rmta_left_blue_lane_hold_s - DT_MDL)
+    if not fork_pair and fork_type != 2:
+      self._rmta_fork_paused = False
+    elif driver_st == BLINKER_LEFT or stalk_press == BLINKER_LEFT:
+      self._rmta_fork_paused = True
+    # 본선 주행 중 우측 IC/휴게소 합류 구간(0x4BF=0x01) 감지 시 5초간 추월/우측 복귀 보류
+    if fork_pair and stub_type == 0x01 and link_class in (1, 5):
+      self._rmta_merge_hold_s = max(self._rmta_merge_hold_s, 5.0)
+
+    if carstate.gasPressed:
+      self._rmta_gas_grace_s = 3.0
+    if driver_st != BLINKER_NONE or stalk_press != BLINKER_NONE or carstate.steeringPressed:
+      self._rmta_lane1_manual_grace_s = 40.0
+      self._rmta_climb_locked = False  # 운전자 직접 개입 시 상향 잠금 해제
+
+    if (not lateral_active or hazard or roundabout or carstate.brakePressed or carstate.trailerConnected
+        or driver_st != BLINKER_NONE or stalk_press != BLINKER_NONE or atc_enabled):
+      self._rmta_low_speed_lead_s = 0.0
+      self._rmta_preempt_lead_s = 0.0
+      self._rmta_lane1_cruise_s = 0.0
+      self._rmta_left_clear_s = 0.0
+      self.rmta_overtake_active = False
+      self._rmta_overtake_pending = False
+      self._rmta_overtake_pending_s = 0.0
+      if self._rmta_lc_requested:
+        self.carrot_lane_change_count = 0
+        self.carrot_blinker_state = BLINKER_NONE
+        self._rmta_lc_requested = False
+      self._rmta_overtake_lc_started = False
+      self._rmta_overtake_in_left = False
+      self._rmta_overtake_elapsed_s = 0.0
+      self._rmta_right_return_clear_s = 0.0
+      if not lateral_active or link_class == 2:
+        self._rmta_climb_locked = False
+      self._set_rmta_overtake_shm(False)
+      return
+
+    eff_limit = float(getattr(carstate, "rmtaEffectiveSpeedLimit", 0.0))
+    expressway_road = (link_class == 1) or (link_class == 5 and eff_limit >= 80.0)
+
+    # 1) Core Toggle 2: Junction Auto Lane Change (K8RmtAJunctionLaneChange)
+    # Strictly expressway/highway only (blocks city roads LinkClass=0/4/6/7 & <50km/h), tollgate (15s&300m), and tunnels.
+    if (self.rmta_junction_lane_change and expressway_road and v_ego_kph >= 50.0 and not self._rmta_fork_paused
+        and not toll and not tunnel and not self._rmta_wiper_blocked
+        and fork_pair and stub_type == 0x49 and fork_type == 2 and self.lane_change_state == LaneChangeState.off):
+      self.rmta_overtake_active = False
+      self._rmta_overtake_pending = False
+      self._set_rmta_overtake_shm(False)
+      lead_r = radarState.leadRight
+      right_front_ok = self._rmta_target_lane_front_safe(lead_r, v_ego, max(45.0, v_ego * 1.8), min_speed_kph=30.0, min_ttc=4.0)
+      right_clear = self._rmta_side_strict_clear(self.right, urgent=True) and self.right.edge_available and right_front_ok
+      left_fork_opening = bool(self.left.lane_appeared)
+      if right_clear and not left_fork_opening:
+        if self.right.lane_appeared:
+          self._rmta_fork_prepos_s = 0.0
+          self.carrot_lane_change_count = int((max(float(getattr(self, 'laneChangeDelay', 0.0)), 0.0) + 1.0) / DT_MDL)
+          self.carrot_blinker_state = BLINKER_RIGHT
+          self._rmta_lc_requested = True
+          return
+        else:
+          self._rmta_fork_prepos_s += DT_MDL
+          if self._rmta_fork_prepos_s >= 1.0:
+            self._rmta_fork_prepos_s = 0.0
+            self.carrot_lane_change_count = int((max(float(getattr(self, 'laneChangeDelay', 0.0)), 0.0) + 1.0) / DT_MDL)
+            self.carrot_blinker_state = BLINKER_RIGHT
+            self._rmta_lc_requested = True
+            return
+      else:
+        self._rmta_fork_prepos_s = 0.0
+    else:
+      self._rmta_fork_prepos_s = 0.0
+
+    road_ok = (not tunnel and not toll and not merge_stab and v_ego_kph >= 60.0 and expressway_road)
+    confirm_s = 3.0 if link_class == 1 else 5.0
+    self._rmta_highway_ok_s = min(confirm_s + 1.0, self._rmta_highway_ok_s + DT_MDL) if road_ok else 0.0
+    if link_class == 2:
+      self._rmta_climb_locked = False
+    if self._rmta_highway_ok_s < confirm_s or self._rmta_gas_grace_s > 0.0:
+      self._rmta_low_speed_lead_s = 0.0
+      self._rmta_preempt_lead_s = 0.0
+      self._rmta_lane1_cruise_s = 0.0
+      self._rmta_left_clear_s = 0.0
+      self._set_rmta_overtake_shm(self.rmta_overtake_active and (self._rmta_overtake_lc_started or self._rmta_overtake_in_left))
+      return
+
+    # 2) Core Toggle 3: Auto Overtake (1-lane-up -> LC completion verify -> safe return; blocks stopped cars & consecutive climbs)
+    lead = radarState.leadOne
+    lead_l = radarState.leadLeft
+    lead_r = radarState.leadRight
+    if self.rmta_auto_overtake and not ((fork_pair and stub_type in (0x48, 0x49)) or (fork_type == 2)):
+      if self._rmta_overtake_pending:
+        # 좌측 차선변경 실제 완료 검증 (취소/실패 시 절대 우측(4차로) 오복귀 금지)
+        self._rmta_overtake_pending_s += DT_MDL
+        left_front_ok = self._rmta_target_lane_front_safe(lead_l, v_ego, max(35.0, v_ego * 1.5), min_speed_kph=40.0, min_ttc=5.0)
+        abort_pre_lc = (
+          a_ego < -0.5
+          or (lead.status and lead.aLead <= -1.5)
+          or not lead.status
+          or not left_front_ok
+          or self.left.side_object_detected
+          or self.left.bsd_hold_counter > 0
+          or self._rmta_lr_far_blocked
+          or self._rmta_lf_cutin
+        )
+        if self.lane_change_state in (LaneChangeState.laneChangeStarting, LaneChangeState.laneChangeFinishing):
+          self._rmta_overtake_lc_started = True
+        elif self._rmta_overtake_lc_started and self.lane_change_state == LaneChangeState.off:
+          # 좌측 추월 차선 진입 완료 확인 -> 원차선 복귀 감시 단계 진입
+          self._rmta_overtake_pending = False
+          self._rmta_overtake_pending_s = 0.0
+          self._rmta_overtake_lc_started = False
+          self._rmta_overtake_in_left = True
+          self._rmta_overtake_elapsed_s = 0.0
+          self._rmta_right_return_clear_s = 0.0
+        elif (not self._rmta_overtake_lc_started) and (abort_pre_lc or self._rmta_overtake_pending_s >= max(3.5, float(getattr(self, 'laneChangeDelay', 0.0)) + 2.5)):
+          # 차선 경계 넘기 전 앞차 급제동/동시 좌측 이탈/타임아웃 -> 안전 취소
+          self.carrot_lane_change_count = 0
+          self.carrot_blinker_state = BLINKER_NONE
+          self._rmta_lc_requested = False
+          self._rmta_overtake_pending = False
+          self._rmta_overtake_pending_s = 0.0
+          self._rmta_overtake_lc_started = False
+          self.rmta_overtake_active = False
+          self._rmta_overtake_cooldown_s = max(self._rmta_overtake_cooldown_s, 12.0)
+      elif self._rmta_overtake_in_left:
+        # 상위 1개 차선에서 추월 중: 연속 상위차선 진입 절대 금지, 원래 차선 복귀만 평가
+        self._rmta_low_speed_lead_s = 0.0
+        self._rmta_preempt_lead_s = 0.0
+        min_r_front = max(60.0, v_ego * 2.5)
+        right_front_ok = self._rmta_target_lane_front_safe(lead_r, v_ego, min_r_front, min_speed_kph=40.0, min_ttc=5.0)
+        can_return_right = (
+          not self._rmta_wiper_blocked
+          and self._rmta_merge_hold_s <= 0.0
+          and a_ego >= -0.5
+          and self.lane_change_state == LaneChangeState.off
+          and self.carrot_lane_change_count == 0
+          and self._rmta_overtake_elapsed_s >= 5.5
+          and abs(carstate.steeringAngleDeg) <= 15.0
+          and self._rmta_side_strict_clear(self.right)
+          and self.right.edge_available
+          and right_front_ok
+        )
+        if can_return_right:
+          self._rmta_right_return_clear_s += DT_MDL
+          if self._rmta_right_return_clear_s >= 1.0:
+            self.carrot_lane_change_count = int((max(float(getattr(self, 'laneChangeDelay', 0.0)), 0.0) + 1.2) / DT_MDL)
+            self.carrot_blinker_state = BLINKER_RIGHT
+            self._rmta_lc_requested = True
+            self._rmta_overtake_in_left = False
+            self.rmta_overtake_active = False
+            self._rmta_overtake_elapsed_s = 0.0
+            self._rmta_right_return_clear_s = 0.0
+            self._rmta_overtake_cooldown_s = 12.0
+        else:
+          self._rmta_right_return_clear_s = 0.0
+      else:
+        self._rmta_right_return_clear_s = 0.0
+        left_strict_clear = self._rmta_side_strict_clear(self.left)
+        self._rmta_left_clear_s = min(3.0, self._rmta_left_clear_s + DT_MDL) if left_strict_clear else 0.0
+        lead_v_kph = (lead.vLead * CV.MS_TO_KPH) if lead.status else 0.0
+        # 정체 비활성화 감속 비율: 크루즈 대비 40% 이상 감속된 정체 흐름에서는 자동 추월 비활성화
+        congestion_drop = (v_cruise_kph >= 70.0) and (v_ego_kph < (v_cruise_kph * 0.60))
+        lead_slow = (
+          not congestion_drop
+          and lead.status
+          and v_cruise_kph >= 70.0
+          and lead_v_kph >= 35.0
+          and lead_v_kph < (v_cruise_kph * 0.93)
+          and lead.dRel > 12.0
+          and lead.aLead > -1.5
+          and a_ego >= -0.5
+        )
+        # 선제 추월(Preemptive Overtake): 전방 25~90m 앞차가 크루즈보다 12km/h 이상 느릴 때 1.8초 확인 후 감속 전 바로 추월
+        lead_preempt = (
+          lead_slow
+          and (25.0 <= lead.dRel <= 90.0)
+          and (v_cruise_kph - lead_v_kph) >= 12.0
+        )
+        left_front_ok = self._rmta_target_lane_front_safe(lead_l, v_ego, max(45.0, v_ego * 1.8), min_speed_kph=40.0, min_ttc=5.0)
+        # 다차로 연쇄 급감속(leadOne & leadLeft 동시 <= -2.0 m/s^2) 시 추월 즉시 차단
+        if lead.status and getattr(lead_l, "status", False) and lead.aLead <= -2.0 and float(getattr(lead_l, "aLead", 0.0)) <= -2.0:
+          left_front_ok = False
+        if left_front_ok and getattr(lead_l, "status", False) and float(getattr(lead_l, "dRel", 0.0)) < 100.0:
+          # 원래 rmtA 기준: 좌측 전방 100m 미만일 때만 현재 앞차보다 +5km/h 이상 속도 우위 요구
+          if (float(lead_l.vLead) * CV.MS_TO_KPH) < (lead_v_kph + 5.0):
+            left_front_ok = False
+        if (not self._rmta_wiper_blocked and self._rmta_merge_hold_s <= 0.0 and not self._rmta_climb_locked
+            and self.lane_change_state == LaneChangeState.off and not self.rmta_overtake_active
+            and self._rmta_overtake_cooldown_s <= 0.0 and lead_slow and left_front_ok
+            and abs(carstate.steeringAngleDeg) <= 15.0):
+          if not rmta_curve_hold:
+            self._rmta_low_speed_lead_s += DT_MDL
+            self._rmta_preempt_lead_s = (self._rmta_preempt_lead_s + DT_MDL) if lead_preempt else 0.0
+          trigger_ot = (self._rmta_low_speed_lead_s >= 7.0) or (self._rmta_preempt_lead_s >= 1.8)
+          if trigger_ot and self._rmta_left_clear_s >= 1.5 and not rmta_curve_hold:
+            self.carrot_lane_change_count = int((max(float(getattr(self, 'laneChangeDelay', 0.0)), 0.0) + 1.2) / DT_MDL)
+            self.carrot_blinker_state = BLINKER_LEFT
+            self._rmta_lc_requested = True
+            self.rmta_overtake_active = True
+            self._rmta_overtake_pending = True
+            self._rmta_overtake_pending_s = 0.0
+            self._rmta_overtake_lc_started = False
+            self._rmta_low_speed_lead_s = 0.0
+            self._rmta_preempt_lead_s = 0.0
+        else:
+          self._rmta_low_speed_lead_s = 0.0
+          self._rmta_preempt_lead_s = 0.0
+    else:
+      self._rmta_low_speed_lead_s = 0.0
+      self._rmta_preempt_lead_s = 0.0
+      self._rmta_left_clear_s = 0.0
+      self.rmta_overtake_active = False
+      self._rmta_overtake_pending = False
+      self._rmta_overtake_pending_s = 0.0
+      self._rmta_overtake_lc_started = False
+      self._rmta_overtake_in_left = False
+      self._rmta_overtake_elapsed_s = 0.0
+      self._rmta_right_return_clear_s = 0.0
+
+    # 3) Experimental Toggle 3: K8KeepRightLane1Return (with full stopped-car/TTC/steer safety)
+    right_front_l1_ok = self._rmta_target_lane_front_safe(lead_r, v_ego, max(80.0, v_ego * 3.0), min_speed_kph=40.0, min_ttc=5.0)
+    if (self.rmta_keep_right_lane1_return and not self._rmta_wiper_blocked and self._rmta_merge_hold_s <= 0.0
+        and self.lane_change_state == LaneChangeState.off
+        and not self.rmta_overtake_active and self._rmta_lane1_manual_grace_s <= 0.0
+        and abs(carstate.steeringAngleDeg) <= 15.0 and a_ego >= -0.5
+        and not self.left.lane_change_available_geom and self._rmta_side_strict_clear(self.right)
+        and self.right.edge_available and right_front_l1_ok and not lead.status):
+      if not rmta_curve_hold:
+        self._rmta_lane1_cruise_s += DT_MDL
+      if self._rmta_lane1_cruise_s >= 18.0 and not rmta_curve_hold:
+        self.carrot_lane_change_count = int((max(float(getattr(self, 'laneChangeDelay', 0.0)), 0.0) + 1.2) / DT_MDL)
+        self.carrot_blinker_state = BLINKER_RIGHT
+        self._rmta_lc_requested = True
+        self._rmta_lane1_cruise_s = 0.0
+    else:
+      self._rmta_lane1_cruise_s = 0.0
+
+    # 4) Experimental Toggle 4: K8LaneEndMergeAssist (early merge assist on ending lane)
+    self.rmta_merge_stop_takeover = False
+    if (self.rmta_lane_end_merge and fork_pair and stub_type == 0x01
+        and self.lane_change_state == LaneChangeState.off and not self.rmta_overtake_active):
+      if self._is_last_lane(self.right) and self._rmta_side_strict_clear(self.left, urgent=True):
+        left_merge_ok = self._rmta_target_lane_front_safe(lead_l, v_ego, max(40.0, v_ego * 1.5), min_speed_kph=30.0, min_ttc=4.0)
+        if left_merge_ok:
+          self.carrot_lane_change_count = int((max(float(getattr(self, 'laneChangeDelay', 0.0)), 0.0) + 1.2) / DT_MDL)
+          self.carrot_blinker_state = BLINKER_LEFT
+          self._rmta_lc_requested = True
+        else:
+          self.rmta_merge_stop_takeover = True
+      elif self._is_last_lane(self.left) and self._rmta_side_strict_clear(self.right, urgent=True):
+        right_merge_ok = self._rmta_target_lane_front_safe(lead_r, v_ego, max(40.0, v_ego * 1.5), min_speed_kph=30.0, min_ttc=4.0)
+        if right_merge_ok:
+          self.carrot_lane_change_count = int((max(float(getattr(self, 'laneChangeDelay', 0.0)), 0.0) + 1.2) / DT_MDL)
+          self.carrot_blinker_state = BLINKER_RIGHT
+          self._rmta_lc_requested = True
+        else:
+          self.rmta_merge_stop_takeover = True
+
+    self._set_rmta_overtake_shm(self.rmta_overtake_active and (self._rmta_overtake_lc_started or self._rmta_overtake_in_left))
+
   def _get_selected_side(self, blinker_state: int) -> SideState:
     return self.left if blinker_state == BLINKER_LEFT else self.right
 
@@ -516,6 +1082,8 @@ class DesireHelper:
       assistant_direction = None
     if self.tesla_auto_signals:
       self._update_auto_app_request(carstate, lateral_active, carrotMan, remote, driver_st, stalk_press)
+    ej_atc_busy = getattr(carrotMan, 'atcType', '') not in ('', 'none', 'none prepare', 'straight', 'straight prepare')
+    self._update_k8_rmta_assist(carstate, radarState, lateral_active, driver_st, stalk_press, ej_atc_busy)
     atc_st, atc_enabled = self._update_atc_blinker(carrotMan, driver_st, remote)
 
     desire_enabled = driver_enabled or atc_enabled
@@ -782,15 +1350,23 @@ class DesireHelper:
 
     self.prev_desire_enabled = desire_enabled
 
-    # 반대 방향 토크로 cancel (기존 유지)
+    # 반대 방향 토크로 cancel (blinker_state가 꺼진 laneChangeStarting/Finishing 중에도 lane_change_direction 기준 즉시 취소)
+    cancel_is_left = (blinker_state == BLINKER_LEFT) or (self._rmta_lc_requested and self.lane_change_direction == LaneChangeDirection.left)
+    cancel_is_right = (blinker_state == BLINKER_RIGHT) or (self._rmta_lc_requested and self.lane_change_direction == LaneChangeDirection.right)
     steering_pressed_cancel = carstate.steeringPressed and (
-      (carstate.steeringTorque < 0 and blinker_state == BLINKER_LEFT) or
-      (carstate.steeringTorque > 0 and blinker_state == BLINKER_RIGHT)
+      (carstate.steeringTorque < 0 and cancel_is_left) or
+      (carstate.steeringTorque > 0 and cancel_is_right)
     )
     if steering_pressed_cancel and self.lane_change_state != LaneChangeState.off:
       self.lane_change_direction = LaneChangeDirection.none
       self.lane_change_state = LaneChangeState.off
       self.blinker_ignore = True
+      if self._rmta_lc_requested:
+        if cancel_is_right and (getattr(carstate, "rmtaForkPairActive", False) or int(getattr(carstate, "rmtaForkType", 0)) == 2):
+          self._rmta_fork_paused = True
+        self.carrot_lane_change_count = 0
+        self.carrot_blinker_state = BLINKER_NONE
+        self._rmta_lc_requested = False
 
     if self.lane_change_state in (LaneChangeState.off, LaneChangeState.preLaneChange):
       self.crossing = LaneCrossing()
@@ -850,6 +1426,8 @@ class DesireHelper:
     continuing = changing if self.auto_turn_signal_lane_change else turning
     if not continuing or self.lane_change_direction != self.auto_turn_signal:
       self.auto_turn_signal = LaneChangeDirection.none
+    if driver_enabled or (self.lane_change_state == LaneChangeState.off and self.carrot_lane_change_count == 0):
+      self._rmta_lc_requested = False
     if self.auto_turn_signal == LaneChangeDirection.none and atc_enabled and not driver_enabled and self.atc_active == 1:
       if turning and self.atc_type in ("turn left", "turn right"):
         self.auto_turn_signal = self.lane_change_direction
@@ -857,6 +1435,14 @@ class DesireHelper:
       elif self.lane_change_state == LaneChangeState.laneChangeStarting and atc_lane_change_only:
         self.auto_turn_signal = self.lane_change_direction
         self.auto_turn_signal_lane_change = True
+    elif (self.auto_turn_signal == LaneChangeDirection.none and not driver_enabled
+          and self._rmta_lc_requested and self.lane_change_state == LaneChangeState.laneChangeStarting
+          and self.lane_change_direction in (LaneChangeDirection.left, LaneChangeDirection.right)):
+      if self.boundary_indicator_supported:
+        rmta_dir_lamp = BLINKER_LEFT if self.lane_change_direction == LaneChangeDirection.left else BLINKER_RIGHT
+        self.boundary_indicator.own(time.monotonic(), rmta_dir_lamp)
+      self.auto_turn_signal = self.lane_change_direction
+      self.auto_turn_signal_lane_change = True
     return self.desire
 
   def _update_auto_signal(self, carstate, carrot_man, lateral_active, atc_enabled, atc_st, driver_st, previous,

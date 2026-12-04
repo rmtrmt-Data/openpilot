@@ -305,6 +305,15 @@ struct CarState {
   k8DisplayIconMonoTime @122 :UInt64; # 0x162 receive time, zero when unavailable
   k8DisplayIconAgeMs @123 :UInt16; # age at the carState CAN batch
   k8DisplayIcons @124 :List(K8DisplayIcon);
+  # rmtA: K8 HEV CAN-FD refined signals (active only when K8RmtAEnable == 1)
+  rmtaLinkClass @125 :UInt8;
+  rmtaForkType @126 :UInt8;
+  rmtaNaviToll @127 :Bool;
+  rmtaForkPairActive @128 :Bool;
+  rmtaStubBranchType @129 :UInt8;
+  rmtaMergeStabilizing @130 :Bool;
+  rmtaEffectiveSpeedLimit @131 :Float32;
+  rmtaTunnelHold @132 :Bool;
 
   struct K8DisplayIcon {
     zone @0 :UInt8; # 0 front, 1 alternate front, 2 left front, 3 right front, 4 left rear, 5 right rear

@@ -808,6 +808,37 @@
           ]
         }
       ]
+    },
+    {
+      "id": "RMTA",
+      "ko": "rmtA",
+      "en": "rmtA",
+      "zh": "rmtA",
+      "groups": [
+        {
+          "id": "RMTA_CORE",
+          "ko": "기본 기능",
+          "en": "Core",
+          "zh": "基本功能",
+          "params": [
+            "K8RmtACurveSpeedControl",
+            "K8RmtAJunctionLaneChange",
+            "K8RmtAAutoOvertake"
+          ]
+        },
+        {
+          "id": "RMTA_EXP",
+          "ko": "실험 모드",
+          "en": "Experimental",
+          "zh": "实验模式",
+          "params": [
+            "K8PhantomBrakeFilter",
+            "K8OvertakeAccelMargin",
+            "K8KeepRightLane1Return",
+            "K8LaneEndMergeAssist"
+          ]
+        }
+      ]
     }
   ],
   "params": [
@@ -5200,9 +5231,21 @@
       "risk": "high",
       "control": "select",
       "options": {
-        "ko": ["끄기", "기록만", "실험 적용"],
-        "en": ["Off", "Log only", "Apply (experimental)"],
-        "zh": ["关闭", "仅记录", "应用（实验）"]
+        "ko": [
+          "끄기",
+          "기록만",
+          "실험 적용"
+        ],
+        "en": [
+          "Off",
+          "Log only",
+          "Apply (experimental)"
+        ],
+        "zh": [
+          "关闭",
+          "仅记录",
+          "应用（实验）"
+        ]
       }
     },
     {
@@ -5442,6 +5485,132 @@
           "未接合"
         ]
       }
+    },
+    {
+      "group": "rmtA",
+      "name": "K8RmtACurveSpeedControl",
+      "title": "분기·코너 속도 제어",
+      "descr": "고속도로·전용도로 분기점(IC/JC) 2단계 사전감속, 램프·코너 타력 및 저크 제한 감속, K8 0x1FA=30 폴백 제한속도 오감속 제거를 적용합니다. 일반 평면 분기 구간 회전 감속은 포함하지 않습니다.\n설정법: 기본값은 꺼짐(기존 ej 방식 유지)입니다. 첫 주행 정상 확인 후 켜세요. 순정 내비 CAN 모드(VehicleNaviCanControl 1~3)에서 동작하며 외부 내비 연결 시 외부 내비가 우선합니다.",
+      "egroup": "RMTA",
+      "etitle": "Fork & corner speed control",
+      "edescr": "Applies 2-stage highway fork (IC/JC) pre-deceleration, smooth ramp/corner coasting and jerk-limited speed control, and K8 0x1FA=30 fallback speed-limit filtering. Does not control surface intersection turns.\nSetup: Off by default (keeps pure ej). Enable after first-drive verification. Works with VehicleNaviCanControl 1-3; external navigation keeps priority.",
+      "cgroup": "rmtA",
+      "ctitle": "分岔·弯道速度控制",
+      "cdescr": "应用高速分岔(IC/JC)两级预减速、匝道/弯道平顺滑行减速及 K8 0x1FA=30 限速修正，不包含普通平交路口转弯。\n设置：默认关闭（保持原 ej）。首航正常后开启，配合 VehicleNaviCanControl 1~3 使用。",
+      "min": 0,
+      "max": 1,
+      "default": 0,
+      "unit": 1,
+      "control": "toggle",
+      "risk": "high"
+    },
+    {
+      "group": "rmtA",
+      "name": "K8RmtAJunctionLaneChange",
+      "title": "분기점 자동 차선변경",
+      "descr": "순정 내비 0x4B9↔0x4BF 페어링으로 고속도로·전용도로 분기점(IC/JC) 진출을 감지해 속도 비례 안전거리 내에서 진출 차선변경을 자동 수행하고, 불가 시 막판 운전자 개입을 요청합니다. 일반 분기 구간 좌·우회전 차선변경은 포함하지 않습니다.\n설정법: 기본값은 꺼짐(기존 ej ATC 유지)입니다. 순정 내비 경로 안내 중 동작하며 LaneChangeNeedTorque=0을 권장합니다. 수동 깜빡이·반대 조향 시 즉시 양보합니다.",
+      "egroup": "RMTA",
+      "etitle": "Fork exit auto lane change",
+      "edescr": "Uses stock navigation 0x4B9↔0x4BF pairing to perform speed-scaled highway fork (IC/JC) exit lane changes and request takeover if blocked. Does not handle surface intersection turns.\nSetup: Off by default (keeps pure ej ATC). Active during stock navigation guidance (LaneChangeNeedTorque=0 recommended). Yields immediately to manual blinker or steering.",
+      "cgroup": "rmtA",
+      "ctitle": "分岔口自动变道",
+      "cdescr": "基于原车导航 0x4B9↔0x4BF 配对执行高速分岔(IC/JC)自动变道，受阻时请求接管，不含普通路口转弯。\n设置：默认关闭（原 ej ATC）。原车导航引导时生效，建议 LaneChangeNeedTorque=0。",
+      "min": 0,
+      "max": 1,
+      "default": 0,
+      "unit": 1,
+      "control": "toggle",
+      "risk": "high"
+    },
+    {
+      "group": "rmtA",
+      "name": "K8RmtAAutoOvertake",
+      "title": "자동 추월",
+      "descr": "고속도로·국도80 구간에서 저속 앞차가 7초 지속되면 좌측 사전 점등·추월·우측 복귀를 자동 수행합니다. 터널·톨게이트·비상등·국도 분기 구간·BSD·근접 급감속 시 자동 차단됩니다.\n설정법: 기본값은 꺼짐입니다. 고속도로 정속 주행 중 단독으로 켜서 확인하세요. 브레이크·수동 깜빡이·반대 조향 시 즉시 취소되며 기존 ej ATC 안내 중에는 자동 양보합니다.",
+      "egroup": "RMTA",
+      "etitle": "Auto overtake",
+      "edescr": "Automatically overtakes slow leads (7s) on highways and 80 km/h national roads and returns right, blocking in tunnels, tolls, hazards, roundabouts, intersections, BSD, and hard-braking leads.\nSetup: Off by default. Test alone during highway cruising; yields immediately to brake, manual signal, opposite torque, or active ej ATC.",
+      "cgroup": "rmtA",
+      "ctitle": "自动超车",
+      "cdescr": "在高速和80km/h国道持续跟随慢车7秒时自动向左超车并返回右侧车道。\n设置：默认关闭。建议高速巡航时单独开启测试，刹车或手动操作立即取消。",
+      "min": 0,
+      "max": 1,
+      "default": 0,
+      "unit": 1,
+      "control": "toggle",
+      "risk": "high"
+    },
+    {
+      "group": "rmtA",
+      "name": "K8PhantomBrakeFilter",
+      "title": "유령 감속 필터",
+      "descr": "본선 제한속도 30km/h 이상 급락(2.5초 지연), 본선 30km/h 카메라 무시, 예고 없는 갑툭튀 카메라(1.0초 지연)를 걸러 불필요한 급감속을 줄입니다.\n설정법: 기본값은 꺼짐입니다. 고속도로 휴게소·분기점 부근이나 터널에서 유령 감속이 발생할 때 켜세요. 다른 토글과 무관하게 단독으로 켜고 끌 수 있습니다.",
+      "egroup": "RMTA",
+      "etitle": "Phantom brake filter",
+      "edescr": "Filters >=30 km/h mainline limit drops (2.5s debounce), 30 km/h mainline cameras, and unpreviewed sudden cameras (1.0s debounce).\nSetup: Off by default. Enable if phantom braking occurs near rest areas, forks, or tunnels. Works independently.",
+      "cgroup": "rmtA",
+      "ctitle": "幽灵刹车过滤",
+      "cdescr": "过滤主线限速骤降(2.5秒防抖)、主线30km/h摄像头与无预告突发摄像头(1.0秒防抖)。\n设置：默认关闭。在服务区或隧道出现幽灵减速时独立开启。",
+      "min": 0,
+      "max": 1,
+      "default": 0,
+      "unit": 1,
+      "control": "toggle",
+      "risk": "high"
+    },
+    {
+      "group": "rmtA",
+      "name": "K8OvertakeAccelMargin",
+      "title": "추월 가속 마진",
+      "descr": "자동 추월 중 설정속도보다 +5~10km/h 부드럽게 가속해 추월 시간을 줄이고, 22초 타임아웃 또는 추월 종료 시 브레이크 없이 타력(-0.3m/s²)으로 복귀합니다.\n설정법: 기본값은 꺼짐입니다. 자동 추월 토글이 켜져 있을 때만 동작하며 제한속도·카메라·램프 상한을 초과하지 않습니다. 자동 추월이 익숙해진 뒤 켜는 것을 권장합니다.",
+      "egroup": "RMTA",
+      "etitle": "Overtake accel margin",
+      "edescr": "Allows +5–10 km/h smooth acceleration during auto-overtake with a 22s timeout and coast release (-0.3 m/s²).\nSetup: Off by default. Active only when Auto overtake is on, strictly clamped to speed limit, camera, and ramp caps.",
+      "cgroup": "rmtA",
+      "ctitle": "超车加速余量",
+      "cdescr": "自动超车期间允许+5~10km/h平顺加速，22秒超时并滑行恢复。\n设置：默认关闭。仅在“自动超车”开启时生效，严格遵守限速与摄像头上限。",
+      "min": 0,
+      "max": 1,
+      "default": 0,
+      "unit": 1,
+      "control": "toggle",
+      "risk": "high"
+    },
+    {
+      "group": "rmtA",
+      "name": "K8KeepRightLane1Return",
+      "title": "1차로 장기주행 하위차선 복귀",
+      "descr": "다중차선 고속도로 1차로에서 18초 이상 앞차 없이 정속 주행하면 우측 안전 여유 확인 후 하위차선으로 자동 복귀합니다.\n설정법: 기본값은 꺼짐입니다. 운전자가 직접 1차로로 진입하거나 조작한 뒤에는 40초간 유예됩니다. 1차로 장기 정속을 피하고 싶을 때 단독으로 켜세요.",
+      "egroup": "RMTA",
+      "etitle": "Lane-1 long-cruise right return",
+      "edescr": "Returns to the right lane after cruising in multi-lane Lane 1 with no lead for >=18s once right clearance is confirmed.\nSetup: Off by default. Includes a 40s grace period after manual steering or blinker input. Works independently.",
+      "cgroup": "rmtA",
+      "ctitle": "1车道长时巡航回右车道",
+      "cdescr": "在多车道1车道无前车匀速行驶满18秒后自动回到右侧车道。\n设置：默认关闭。手动操作后有40秒宽限期，可独立开启。",
+      "min": 0,
+      "max": 1,
+      "default": 0,
+      "unit": 1,
+      "control": "toggle",
+      "risk": "high"
+    },
+    {
+      "group": "rmtA",
+      "name": "K8LaneEndMergeAssist",
+      "title": "차선 소멸 조기 합류 보조",
+      "descr": "비전으로 실제 차선 소멸(단순 좁아짐 제외)을 감지하면 조기 합류를 시도하고, 합류가 막히면 차선 끝 10m 전 감속 정지 및 운전자 인계를 요청합니다.\n설정법: 기본값은 꺼짐입니다. 차단봉 실선·야간 저신뢰도 구간에서는 오탐 방지를 위해 자동 억제됩니다. 합류 구간에서 주의 깊게 모니터링하며 단독 테스트하세요.",
+      "egroup": "RMTA",
+      "etitle": "Lane-end early merge assist",
+      "edescr": "Detects true lane-ending tapers (ignoring parallel narrow lanes) to merge early, or slows to stop 10m before lane end with driver takeover if blocked.\nSetup: Off by default. Automatically suppressed on solid/bollard lines and low night/rain confidence.",
+      "cgroup": "rmtA",
+      "ctitle": "车道消失提前汇入辅助",
+      "cdescr": "检测真实车道收窄消失时提前汇入，受阻则在终点前10米减速停车并请求接管。\n设置：默认关闭。护柱实线及夜间低置信度自动抑制，请谨慎测试。",
+      "min": 0,
+      "max": 1,
+      "default": 0,
+      "unit": 1,
+      "control": "toggle",
+      "risk": "high"
     }
   ]
 }
