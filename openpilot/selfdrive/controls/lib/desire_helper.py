@@ -154,6 +154,7 @@ class DesireHelper:
     self._rmta_lc_requested = False
     self._rmta_fork_paused = False
     self._rmta_link5_expressway_seen = False
+    self._rmta_link5_low_limit_s = 0.0
     self._rmta_left_blue_lane_hold_s = 0.0
     self._rmta_lane_end_cooldown_s = 0.0
     self._rmta_fork_lc_cooldown_s = 0.0
@@ -496,6 +497,7 @@ class DesireHelper:
     self._rmta_lc_requested = False
     self._rmta_fork_paused = False
     self._rmta_link5_expressway_seen = False
+    self._rmta_link5_low_limit_s = 0.0
     self._rmta_left_blue_lane_hold_s = 0.0
     self._rmta_lane_end_cooldown_s = 0.0
     self._rmta_fork_lc_cooldown_s = 0.0
@@ -736,9 +738,21 @@ class DesireHelper:
       self._set_rmta_overtake_shm(False)
       return
 
-    # rmtA: 표지판 제한속도 오인식 완전 무시 — LinkClass 1(고속도로)·5(자동차전용도로) + 실제 주행/크루즈 속도 기준만 사용
-    expressway_road = link_class in (1, 5)
-    fork_expressway_road = expressway_road
+    eff_limit = float(getattr(carstate, "rmtaEffectiveSpeedLimit", 0.0))
+    if link_class == 5:
+      if eff_limit >= 80.0:
+        self._rmta_link5_expressway_seen = True
+        self._rmta_link5_low_limit_s = 0.0
+      elif self._rmta_link5_expressway_seen and 60.0 <= eff_limit < 80.0:
+        self._rmta_link5_low_limit_s = min(15.0, self._rmta_link5_low_limit_s + DT_MDL)
+      else:
+        self._rmta_link5_low_limit_s = 15.0
+    elif link_class != 1:
+      self._rmta_link5_expressway_seen = False
+      self._rmta_link5_low_limit_s = 0.0
+    link5_grace_ok = (link_class == 5 and self._rmta_link5_expressway_seen and 60.0 <= eff_limit < 80.0 and self._rmta_link5_low_limit_s < 10.0)
+    expressway_road = (link_class == 1) or (link_class == 5 and eff_limit >= 80.0) or link5_grace_ok
+    fork_expressway_road = (link_class == 1) or (link_class == 5 and (eff_limit >= 80.0 or (self._rmta_link5_expressway_seen and eff_limit >= 60.0)))
 
     # 1) Core Toggle 2: Junction Auto Lane Change (K8RmtAJunctionLaneChange)
     # Strictly expressway/highway only (blocks city roads LinkClass=0/4/6/7 & <50km/h), tollgate (15s&300m), and tunnels.

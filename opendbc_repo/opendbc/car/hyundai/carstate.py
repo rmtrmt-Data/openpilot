@@ -1536,8 +1536,15 @@ class CarState(CarStateBase):
     if link_class != 2 and abs(self.rmta_fork_4b9_ts - self.rmta_fork_4bf_ts) <= 1.2 and (now - max(self.rmta_fork_4b9_ts, self.rmta_fork_4bf_ts)) <= 1.2:
       self.rmta_fork_pair_until = now + 6.0
 
-    # rmtA: 카메라 표지판 인식(0x1FA) 오인식 완전 무시 — 순정 내비 지도(0x4A3)만 참조 (단속카메라·신호등·스쿨존·방지턱은 그대로 유지)
-    raw_eff = spd_4a3 if spd_4a3 > 0 else 0.0
+    # rmtA: 순정 지도(0x4A3) 최우선; 0x4A3==0 구간에서는 0x1FA 확정값(b14==b26>0)만 보조 채택 (b26==0 오인식·폴백 100% 차단)
+    dat_1fa = cp.dat.get(0x1FA, b"")
+    spd_1fa_confirmed = 0.0
+    if len(dat_1fa) >= 27:
+      raw_b14 = float(dat_1fa[14])
+      raw_b26 = float(dat_1fa[26])
+      if 0 < raw_b14 < 255 and raw_b14 == raw_b26:
+        spd_1fa_confirmed = raw_b14
+    raw_eff = spd_4a3 if spd_4a3 > 0 else spd_1fa_confirmed
 
     if self.rmta_phantom_brake_filter and link_class in (1, 5) and self.rmta_eff_speed_limit_kph > 0 and raw_eff > 0 and (self.rmta_eff_speed_limit_kph - raw_eff) >= 30.0:
       if self.rmta_drop_since is None or abs(self.rmta_drop_pending_kph - raw_eff) > 1.0:
