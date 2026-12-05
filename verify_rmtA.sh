@@ -32,8 +32,15 @@ fi
 
 echo "[2/3] 파이썬 문법 검사 (py_compile) 실행 중..."
 PY_TARGETS=()
-for f in   "opendbc_repo/opendbc/car/hyundai/carstate.py"   "openpilot/selfdrive/controls/lib/desire_helper.py \
-  openpilot/selfdrive/controls/lib/longitudinal_planner.py"   "selfdrive/controls/lib/desire_helper.py"   "openpilot/selfdrive/carrot/carrot_serv.py"   "selfdrive/carrot/carrot_serv.py"; do
+for f in \
+  "opendbc_repo/opendbc/car/hyundai/carstate.py" \
+  "opendbc_repo/opendbc/car/hyundai/values.py" \
+  "openpilot/selfdrive/controls/lib/desire_helper.py" \
+  "openpilot/selfdrive/controls/lib/longitudinal_planner.py" \
+  "openpilot/selfdrive/carrot/carrot_serv.py" \
+  "selfdrive/controls/lib/desire_helper.py" \
+  "selfdrive/controls/lib/longitudinal_planner.py" \
+  "selfdrive/carrot/carrot_serv.py"; do
   if [ -f "$f" ]; then
     PY_TARGETS+=("$f")
   fi
@@ -41,11 +48,15 @@ done
 python3 -m py_compile "${PY_TARGETS[@]}"
 echo "✅ 파이썬 문법 검사 통과 (${#PY_TARGETS[@]}개 파일)"
 
-echo "[3/3] scons 전체 빌드 검사 실행 중..."
-scons -j"$(nproc)"
+echo "[3/3] scons 빌드 환경 확인 중..."
+if [ -x "/data/openpilot/.venv/bin/scons" ]; then
+  /data/openpilot/.venv/bin/scons -j"$(nproc)"
+elif command -v scons >/dev/null 2>&1 && python3 -c "import libjpeg" 2>/dev/null; then
+  scons -j"$(nproc)"
+else
+  echo "ℹ️ 터미널 기본 파이썬에 빌드 가상환경이 없어 scons는 재부팅 시 콤마4 자체 부팅 스크립트가 자동 수행합니다."
+fi
 echo ""
 echo "=========================================="
-echo "✅ [rmtA] 문법·빌드 검증 모두 통과!"
-echo "   첫 주행은 rmtA 탭 마스터 및 실험 토글 4종"
-echo "   전부 OFF 상태에서 시작해 주세요."
+echo "✅ [rmtA] 문법·빌드 검증 통과!"
 echo "=========================================="

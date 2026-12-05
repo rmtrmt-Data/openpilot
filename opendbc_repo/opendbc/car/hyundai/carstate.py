@@ -1524,9 +1524,9 @@ class CarState(CarStateBase):
     if len(dat_4bf) == 8 and dat_4bf != b"\xff" * 8 and self._vehicle_navi_message_timestamp(cp, "NEW_MSG_4BF") > 0:
       self.rmta_fork_4bf_ts = now
       raw_b3 = dat_4bf[3]
-      if raw_b3 == 0x49:
+      if raw_b3 in (0x49, 0xA9):
         ang_s8 = dat_4bf[5] if dat_4bf[5] < 128 else (dat_4bf[5] - 256)
-        # 0x49 = 순정 내비 경로 활성(vehicleNaviRouteState==1) + 우측 분기 각도(>=+5); 그 외는 0x48(추월 차단 전용)
+        # 0x49(고속도로)/0xA9(국도전용도로 LinkClass=5) 진출 스텁 + 순정 내비 경로 활성(vehicleNaviRouteState==1) + 우측 분기 각도(>=+5) -> 0x49 통일; 그 외는 0x48(추월 차단 전용)
         if self.vehicleNaviRouteState == 1 and ang_s8 >= 5:
           self.rmta_stub_branch_type = 0x49
         else:
@@ -1558,6 +1558,9 @@ class CarState(CarStateBase):
       self.rmta_drop_since = None
       if raw_eff > 0:
         self.rmta_eff_speed_limit_kph = raw_eff
+        self.rmta_zero_limit_since = None
+      elif link_class in (1, 5) and self.rmta_eff_speed_limit_kph > 0:
+        # K8 LinkClass=1/5(고속도로·22번국도 등) CAN 제한속도 0(미전송) 구간에서도 직전 유효 제한속도 유지
         self.rmta_zero_limit_since = None
       else:
         if self.rmta_zero_limit_since is None:

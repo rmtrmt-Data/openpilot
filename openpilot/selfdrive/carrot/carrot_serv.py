@@ -138,6 +138,7 @@ class CarrotServ:
     self._rmta_curve_pending_since = None
     self._rmta_sharp_loop_latched = False
     self._rmta_curve_shm_last = None
+    self._rmta_link5_expressway_seen = False
     self._rmta_curve_shm_ts = 0.0
     self.vpPosPointLatNavi = 0.0
     self.vpPosPointLonNavi = 0.0
@@ -1561,10 +1562,17 @@ class CarrotServ:
         stock_ramp_cap is not None and math.isfinite(stock_ramp_cap) and 0 < stock_ramp_cap < 250):
       speed_n_sources.append((max(stock_ramp_cap, self.autoCurveSpeedLowerLimit), "hda_ramp"))
     base_spd = min(s[0] for s in speed_n_sources)
+    rmta_lc = int(getattr(CS, "rmtaLinkClass", 0)) if CS is not None else 0
+    rmta_eff = float(getattr(CS, "rmtaEffectiveSpeedLimit", 0.0)) if CS is not None else 0.0
+    if rmta_lc == 5 and rmta_eff >= 80.0:
+      self._rmta_link5_expressway_seen = True
+    elif rmta_lc not in (1, 5):
+      self._rmta_link5_expressway_seen = False
+    rmta_fork_road_ok = (rmta_lc == 1) or (rmta_lc == 5 and (rmta_eff >= 80.0 or (self._rmta_link5_expressway_seen and rmta_eff >= 60.0)))
     rmta_fork_gate = (
       self.k8RmtACurveSpeedControl and CS is not None and not (CS.gasPressed or CS.brakePressed)
       and not getattr(CS, "rmtaNaviToll", False)
-      and ((int(getattr(CS, "rmtaLinkClass", 0)) == 1) or (int(getattr(CS, "rmtaLinkClass", 0)) == 5 and float(getattr(CS, "rmtaEffectiveSpeedLimit", 0.0)) >= 80.0))
+      and rmta_fork_road_ok
       and getattr(CS, "rmtaForkPairActive", False)
       and int(getattr(CS, "rmtaStubBranchType", 0)) == 0x49
       and int(getattr(CS, "rmtaForkType", 0)) == 2

@@ -153,6 +153,7 @@ class DesireHelper:
     self._rmta_curve_exit_hold_s = 0.0
     self._rmta_lc_requested = False
     self._rmta_fork_paused = False
+    self._rmta_link5_expressway_seen = False
     self._rmta_left_blue_lane_hold_s = 0.0
     self._rmta_lane_end_cooldown_s = 0.0
     self._rmta_fork_lc_cooldown_s = 0.0
@@ -494,6 +495,7 @@ class DesireHelper:
     self._rmta_curve_exit_hold_s = 0.0
     self._rmta_lc_requested = False
     self._rmta_fork_paused = False
+    self._rmta_link5_expressway_seen = False
     self._rmta_left_blue_lane_hold_s = 0.0
     self._rmta_lane_end_cooldown_s = 0.0
     self._rmta_fork_lc_cooldown_s = 0.0
@@ -735,11 +737,16 @@ class DesireHelper:
       return
 
     eff_limit = float(getattr(carstate, "rmtaEffectiveSpeedLimit", 0.0))
+    if link_class == 5 and eff_limit >= 80.0:
+      self._rmta_link5_expressway_seen = True
+    elif link_class not in (1, 5):
+      self._rmta_link5_expressway_seen = False
     expressway_road = (link_class == 1) or (link_class == 5 and eff_limit >= 80.0)
+    fork_expressway_road = expressway_road or (link_class == 5 and self._rmta_link5_expressway_seen and eff_limit >= 60.0)
 
     # 1) Core Toggle 2: Junction Auto Lane Change (K8RmtAJunctionLaneChange)
     # Strictly expressway/highway only (blocks city roads LinkClass=0/4/6/7 & <50km/h), tollgate (15s&300m), and tunnels.
-    if (self.rmta_junction_lane_change and expressway_road and v_ego_kph >= 50.0 and not self._rmta_fork_paused
+    if (self.rmta_junction_lane_change and fork_expressway_road and v_ego_kph >= 50.0 and not self._rmta_fork_paused
         and self._rmta_fork_lc_cooldown_s <= 0.0 and not toll and not tunnel and not self._rmta_wiper_blocked
         and fork_pair and stub_type == 0x49 and fork_type == 2 and self.lane_change_state == LaneChangeState.off):
       self.rmta_overtake_active = False
