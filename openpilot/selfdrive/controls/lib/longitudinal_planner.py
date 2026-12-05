@@ -219,10 +219,6 @@ class LongitudinalPlanner:
         or bool(getattr(cs_rmta, 'rmtaNaviToll', False))
         or bool(getattr(cs_rmta, 'rmtaForkPairActive', False))
       )
-      lead_rmta = sm['radarState'].leadOne
-      lead_close_or_braking = (
-        lead_rmta.status and (lead_rmta.dRel < max(40.0, v_ego * 1.8) or lead_rmta.aLead < -0.5)
-      )
       ot_active_now = False
       try:
         ot_p = "/dev/shm/rmta_overtake_active"
@@ -231,6 +227,17 @@ class LongitudinalPlanner:
             ot_active_now = (fp.read(1) == "1")
       except OSError:
         ot_active_now = False
+      lead_rmta = sm['radarState'].leadOne
+      lc_state_rmta = sm['modelV2'].meta.laneChangeState
+      # 추월 차선변경 진행 중(laneChangeStarting)에는 추월 대상 앞차가 leadOne으로 유지되므로 초근접/급제동만 차단 (MPC 안전거리 유지)
+      if ot_active_now and lc_state_rmta == log.LaneChangeState.laneChangeStarting:
+        lead_close_or_braking = (
+          lead_rmta.status and (lead_rmta.dRel < 15.0 or lead_rmta.aLead < -1.0)
+        )
+      else:
+        lead_close_or_braking = (
+          lead_rmta.status and (lead_rmta.dRel < max(40.0, v_ego * 1.8) or lead_rmta.aLead < -0.5)
+        )
       user_lowered_cruise = (self._rmta_v_cruise_user_prev > 0.0) and (v_cruise_kph < self._rmta_v_cruise_user_prev - 0.5)
       long_off_rmta = (sm['controlsState'].longControlState == LongCtrlState.off) if self.CP.openpilotLongitudinalControl else (not sm['selfdriveState'].enabled)
       abort_coast = (

@@ -32,21 +32,45 @@ fi
 
 echo "[2/3] 파이썬 문법 검사 (py_compile) 실행 중..."
 PY_TARGETS=()
-for f in \
-  "opendbc_repo/opendbc/car/hyundai/carstate.py" \
-  "opendbc_repo/opendbc/car/hyundai/values.py" \
-  "openpilot/selfdrive/controls/lib/desire_helper.py" \
-  "openpilot/selfdrive/controls/lib/longitudinal_planner.py" \
-  "openpilot/selfdrive/carrot/carrot_serv.py" \
-  "selfdrive/controls/lib/desire_helper.py" \
-  "selfdrive/controls/lib/longitudinal_planner.py" \
-  "selfdrive/carrot/carrot_serv.py"; do
+MISSING_TARGETS=()
+
+add_exact_py() {
+  local f="$1"
   if [ -f "$f" ]; then
     PY_TARGETS+=("$f")
+  else
+    MISSING_TARGETS+=("$f")
   fi
-done
+}
+
+add_selfdrive_py() {
+  local rel="$1"
+  if [ -f "openpilot/$rel" ]; then
+    PY_TARGETS+=("openpilot/$rel")
+  elif [ -f "$rel" ]; then
+    PY_TARGETS+=("$rel")
+  else
+    MISSING_TARGETS+=("openpilot/$rel (or $rel)")
+  fi
+}
+
+add_exact_py "opendbc_repo/opendbc/car/hyundai/carstate.py"
+add_exact_py "opendbc_repo/opendbc/car/hyundai/values.py"
+add_selfdrive_py "selfdrive/carrot/carrot_man.py"
+add_selfdrive_py "selfdrive/carrot/carrot_serv.py"
+add_selfdrive_py "selfdrive/carrot/deceleration_source.py"
+add_selfdrive_py "selfdrive/carrot/stock_navi_ramp.py"
+add_selfdrive_py "selfdrive/controls/lib/desire_helper.py"
+add_selfdrive_py "selfdrive/controls/lib/longitudinal_planner.py"
+add_selfdrive_py "selfdrive/modeld/modeld.py"
+
+if [ "${#PY_TARGETS[@]}" -lt 9 ]; then
+  echo "❌ 파이썬 검증 대상 누락 (${#PY_TARGETS[@]}/9개만 발견): ${MISSING_TARGETS[*]}"
+  exit 1
+fi
+
 python3 -m py_compile "${PY_TARGETS[@]}"
-echo "✅ 파이썬 문법 검사 통과 (${#PY_TARGETS[@]}개 파일)"
+echo "✅ 파이썬 문법 검사 통과 (${#PY_TARGETS[@]}/9개 파일)"
 
 echo "[3/3] scons 빌드 환경 확인 중..."
 if [ -x "/data/openpilot/.venv/bin/scons" ]; then

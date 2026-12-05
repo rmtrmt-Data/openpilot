@@ -1048,7 +1048,7 @@ CANFD_CAR = CAR.with_flags(HyundaiFlags.CANFD)
 # the camera-SCC harness (APRK on ECAN bus 0 and ACAN bus 1, SPAS on ECAN bus 0). Only then does interface.py set
 # HyundaiSafetyFlags.CANFD_BLINKER_KICK. Without that flag the host sends no Kick frames and panda's CAN-FD TX allowlist
 # and checks for 0x7B1/0x165/0x16A are carrot-wip's (CANFD_SPAS_BLINKERS lease only); its SPAS piggyback never sends.
-KICK_CARS = {CAR.HYUNDAI_IONIQ_5_PE, CAR.HYUNDAI_IONIQ_9, CAR.HYUNDAI_AZERA_7TH_GEN}
+KICK_CARS = {CAR.HYUNDAI_IONIQ_5_PE, CAR.HYUNDAI_IONIQ_9, CAR.HYUNDAI_AZERA_7TH_GEN, CAR.KIA_K8_HEV_1ST_GEN}
 CANFD_RADAR_SCC_CAR = CAR.with_flags(HyundaiFlags.RADAR_SCC)  # TODO: merge with UNSUPPORTED_LONGITUDINAL_CAR
 
 CANFD_HYBRID_STATUS_ADDR = 0xFA

@@ -1341,6 +1341,17 @@ class CarrotServ:
     except OSError:
       pass
 
+  @staticmethod
+  def _rmta_v_cruise_kph(CS, fallback):
+    if CS is not None:
+      vc = float(getattr(CS, "vCruise", 0.0))
+      if 10.0 <= vc < 250.0:
+        return vc
+      cs_spd = float(getattr(getattr(CS, "cruiseState", None), "speed", 0.0))
+      if cs_spd > 2.8:
+        return cs_spd * 3.6
+    return float(fallback)
+
   def _rmta_curve_margin_cap(self, stock_curve_cap):
     # Smooth linear margin taper 45..55 km/h (1.00 -> 1.05): zero step cliff at 45 km/h
     taper = min(1.0, max(0.0, (float(stock_curve_cap) - 45.0) / 10.0))
@@ -1480,10 +1491,21 @@ class CarrotServ:
         sdi_speed = self.xSpdLimit
         self.active_carrot = 4
     if vehicle_speed_camera_active:
-      vehicle_camera_speed = self.calculate_current_speed(CS.speedLimitDistance,
-                                                          CS.speedLimit * self.autoNaviSpeedSafetyFactor,
-                                                          self.autoNaviSpeedCtrlEnd,
-                                                          self.autoNaviSpeedDecelRate)
+      cam_lc = int(getattr(CS, "rmtaLinkClass", 0))
+      cam_ghost_cap = 40.0 if cam_lc == 1 else (30.0 if cam_lc == 5 else 0.0)
+      rmta_phantom_cam_block = (
+        self.k8PhantomBrakeFilter
+        and cam_ghost_cap > 0.0
+        and float(getattr(CS, "rmtaEffectiveSpeedLimit", 0.0)) >= 70.0
+        and not (getattr(CS, "rmtaForkPairActive", False) and int(getattr(CS, "rmtaStubBranchType", 0)) == 0x49)
+        and 0.0 < float(CS.speedLimit) <= cam_ghost_cap
+        and v_ego_kph >= 65.0
+      )
+      if not rmta_phantom_cam_block:
+        vehicle_camera_speed = self.calculate_current_speed(CS.speedLimitDistance,
+                                                            CS.speedLimit * self.autoNaviSpeedSafetyFactor,
+                                                            self.autoNaviSpeedCtrlEnd,
+                                                            self.autoNaviSpeedDecelRate)
       #self.active_carrot = 6
 
     if vehicle_bump_active:
@@ -1577,12 +1599,12 @@ class CarrotServ:
       and int(getattr(CS, "rmtaStubBranchType", 0)) == 0x49
       and int(getattr(CS, "rmtaForkType", 0)) == 2
     )
+    v_cruise_ref = self._rmta_v_cruise_kph(CS, base_spd)
     if (stock_curve_cap is not None and math.isfinite(stock_curve_cap) and 0 < stock_curve_cap < 250
-        and (self.k8StockCurveSpeedControl or self.k8StockRampCurvePreview)
+        and (self.k8StockCurveSpeedControl or self.k8StockRampCurvePreview or self.k8RmtACurveSpeedControl)
         and self.vehicleNaviCanControl > 0 and not self.external_navigation_active
         and CS is not None and not (CS.gasPressed or CS.brakePressed)):
       if self.k8RmtACurveSpeedControl:
-        v_cruise_ref = float(CS.cruiseState.speed * 3.6) if (CS is not None and getattr(CS.cruiseState, "speed", 0.0) > 2.8) else base_spd
         filtered_curve_cap = self._rmta_filter_stock_curve_cap(
           stock_curve_cap, v_cruise_ref, time.monotonic(),
           is_fork_sharp_loop=(rmta_fork_gate and stock_curve_cap < 55.0),
@@ -1598,9 +1620,10 @@ class CarrotServ:
       self._rmta_curve_active = False
       self._rmta_curve_pending_since = None
       self._rmta_sharp_loop_latched = False
-    # rmtA Core Toggle 1: K8RmtACurveSpeedControl (2-stage mainline protection max(70.0, base_spd - 15.0) + sharp-loop <55km/h link)
+    # rmtA Core Toggle 1: K8RmtACurveSpeedControl (2-stage mainline protection max(70.0, min(base_spd, vCruise) - 15.0) + sharp-loop <55km/h link)
     if rmta_fork_gate and v_ego_kph > 70.0:
-      fork_coast_cap = max(70.0, base_spd - 15.0, self.autoCurveSpeedLowerLimit)
+      fork_ref_spd = min(base_spd, v_cruise_ref)
+      fork_coast_cap = max(70.0, fork_ref_spd - 15.0, self.autoCurveSpeedLowerLimit)
       speed_n_sources.append((fork_coast_cap, "rmta_fork"))
 
     desired_speed, source = min(speed_n_sources, key=lambda x: x[0])
@@ -1622,7 +1645,7 @@ class CarrotServ:
         base_ot_spd = desired_speed
         desired_speed = desired_speed + 14.0
         if stock_curve_cap is not None and math.isfinite(stock_curve_cap) and 0 < stock_curve_cap < 250:
-          v_cruise_ot = float(CS.cruiseState.speed * 3.6) if (CS is not None and getattr(CS.cruiseState, "speed", 0.0) > 2.8) else base_ot_spd
+          v_cruise_ot = self._rmta_v_cruise_kph(CS, base_ot_spd)
           curve_ceil = self._rmta_curve_margin_cap(stock_curve_cap)
           desired_speed = min(desired_speed, max(v_cruise_ot, curve_ceil))
 

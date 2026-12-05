@@ -463,7 +463,9 @@ class CarrotMan:
       stock_speed_enabled = (driving and long_active and serv.vehicleNaviCanControl > 0 and
                              not serv._external_navigation_connected() and not (state.gasPressed or state.brakePressed))
       ramp_enabled = stock_speed_enabled and serv.k8StockRampSpeedControl and serv.autoTurnControl in (2, 3)
-      curve_monitoring = driving and (serv.k8StockCurveSpeedControl or serv.k8StockRampCurvePreview)
+      rmta_curve_on = bool(getattr(serv, "k8RmtACurveSpeedControl", False))
+      ramp.set_allow_link5(rmta_curve_on)
+      curve_monitoring = driving and (serv.k8StockCurveSpeedControl or serv.k8StockRampCurvePreview or rmta_curve_on)
       report = driving and now_ns >= self._stock_navi_log_ns
       result = observer.snapshot(now_ns) if ramp_enabled or curve_monitoring or report else {}
       manual_right = (state.blinkerLever != 0 and state.rightBlinker and not state.leftBlinker and
@@ -474,7 +476,7 @@ class CarrotMan:
                                 ego_kph=float(state.vEgo) * 3.6, decel_rate=serv.autoNaviSpeedDecelRate)
       curve_cap = None
       if curve_monitoring:
-        curve_cap = ramp.preview_speed_cap(now_ns, result, enabled=stock_speed_enabled and serv.k8StockCurveSpeedControl,
+        curve_cap = ramp.preview_speed_cap(now_ns, result, enabled=stock_speed_enabled and (serv.k8StockCurveSpeedControl or rmta_curve_on),
                                            ramp_enabled=stock_speed_enabled and serv.k8StockRampCurvePreview,
                                            decel_rate=serv.autoNaviSpeedDecelRate,
                                            minimum_kph=serv.autoCurveSpeedLowerLimit)

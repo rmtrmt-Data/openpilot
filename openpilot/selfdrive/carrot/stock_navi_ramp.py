@@ -33,6 +33,7 @@ PREVIEW_MAX_DISTANCE_M = 500
 PREVIEW_DECEL_LIMIT = 0.8  # m/s² used for the approach envelope, not a brake command
 PREVIEW_TARGET_LEAD_S = 3.0  # EV4 preview reaches the target before the curve
 PREVIEW_LINKS = (1, 2, 3)
+RMTA_PREVIEW_LINKS = (1, 2, 3, 5)
 PROFILE_MATCH_M = 35  # Path-9 and re-issued path-8 anchors use independent offsets.
 
 
@@ -65,7 +66,14 @@ class StockNaviRamp:
   """Combine route geometry, a live road hint, and independent driver/path intent."""
 
   def __init__(self):
+    self._allow_link5 = False
     self.reset()
+
+  def set_allow_link5(self, allow: bool):
+    self._allow_link5 = bool(allow)
+
+  def _preview_links(self):
+    return RMTA_PREVIEW_LINKS if self._allow_link5 else PREVIEW_LINKS
 
   def reset(self):
     self._motion = deque(maxlen=128)
@@ -159,7 +167,7 @@ class StockNaviRamp:
       self._road = road
       if (road.link, road.fork) != (2, 0) or previous is None or ns - previous.ns > ROAD_TIMEOUT_NS:
         self._confirmed.clear()
-      if road.fork or road.link not in PREVIEW_LINKS or (
+      if road.fork or road.link not in self._preview_links() or (
         previous is not None and (previous.fork or previous.link != road.link or ns - previous.ns > ROAD_TIMEOUT_NS)
       ):
         # Avoid carrying a pre-fork profile through a road/path transition.
@@ -224,7 +232,7 @@ class StockNaviRamp:
       self._remember(self._curves, row)
     if (not self.preview_missed_fork and kind == 1 and 10 <= span <= 250 and 0 < code < 1023 and 25 <= 3.8 * abs(code - 511) < 800
         and self._preview_route_ns is not None and 0 <= ns - self._preview_route_ns <= ROUTE_TIMEOUT_S * NS
-        and self._road is not None and self._road.link in PREVIEW_LINKS and not self._road.fork
+        and self._road is not None and self._road.link in self._preview_links() and not self._road.fork
         and 0 <= ns - self._road.ns <= ROAD_TIMEOUT_NS):
       self._remember(self._preview_curves, row)
 
@@ -340,7 +348,7 @@ class StockNaviRamp:
     road = self._road
     if not ((enabled or ramp_enabled) and not self.preview_missed_fork and isfinite(decel_rate) and 0. < decel_rate <= 4.
             and isfinite(minimum_kph) and 0. < minimum_kph < 250.
-            and road is not None and road.link in PREVIEW_LINKS and not road.fork
+            and road is not None and road.link in self._preview_links() and not road.fork
             and 0 <= now_ns - road.ns <= ROAD_TIMEOUT_NS):
       return None
     outer = distance + PREVIEW_MAX_DISTANCE_M

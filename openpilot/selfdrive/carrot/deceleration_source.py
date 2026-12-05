@@ -1,7 +1,7 @@
 EXTERNAL_NAVI_SOURCES = frozenset((
   "cam", "section", "bump", "police", "waze", "road", "atc", "atc2", "route",
 ))
-CAN_TURN_SOURCES = frozenset(("hda_curve", "hda_ramp"))
+CAN_TURN_SOURCES = frozenset(("hda_curve", "hda_ramp", "rmta_fork"))
 VEHICLE_NAVI_SOURCES = CAN_TURN_SOURCES | {"hda", "hda_section", "hda_bump", "school"}
 CAN_TURN_COLOR_MODE = 5
 CAN_TURN_RGB = (96, 172, 255)
@@ -21,6 +21,7 @@ DECELERATION_SOURCE_LABELS = {
   "hda_bump": "bump",
   "hda_curve": "canTurn",
   "hda_ramp": "canTurn",
+  "rmta_fork": "canTurn",
   "school": "school",
   "gas": "gas",
   "vturn": "vturn",

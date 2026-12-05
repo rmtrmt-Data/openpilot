@@ -660,7 +660,7 @@ class DesireHelper:
       float(getattr(carstate, "rightLongDist", 0.0)), float(getattr(carstate, "rightLatDist", 0.0)), self._rmta_rf_hist, steer_deg
     )
 
-    # Auto-wiper hysteresis (5s continuous High -> block new auto LC; 25s calm -> unblock; never aborts mid-LC)
+    # Auto-wiper hysteresis (Note: car.capnp currently has no wiperSpeed field on K8; remains inactive until wired)
     wiper_high = int(getattr(carstate, "wiperSpeed", 0)) >= 2
     if wiper_high:
       self._rmta_wiper_high_s += DT_MDL
@@ -688,7 +688,8 @@ class DesireHelper:
     stub_type = int(getattr(carstate, "rmtaStubBranchType", 0))
     v_ego = float(carstate.vEgo)
     v_ego_kph = v_ego * CV.MS_TO_KPH
-    v_cruise_kph = carstate.cruiseState.speed * CV.MS_TO_KPH
+    vc_raw = float(getattr(carstate, "vCruise", 0.0))
+    v_cruise_kph = vc_raw if (10.0 <= vc_raw < 250.0) else (float(carstate.cruiseState.speed) * CV.MS_TO_KPH)
     a_ego = float(getattr(carstate, "aEgo", 0.0))
 
     rmta_curve_decel = self._is_rmta_curve_decel_active()
@@ -722,6 +723,8 @@ class DesireHelper:
       self._rmta_lane1_cruise_s = 0.0
       self._rmta_left_clear_s = 0.0
       self.rmta_overtake_active = False
+      self.rmta_fork_takeover = False
+      self.rmta_merge_stop_takeover = False
       self._rmta_overtake_pending = False
       self._rmta_overtake_pending_s = 0.0
       if self._rmta_lc_requested:
@@ -756,6 +759,7 @@ class DesireHelper:
 
     # 1) Core Toggle 2: Junction Auto Lane Change (K8RmtAJunctionLaneChange)
     # Strictly expressway/highway only (blocks city roads LinkClass=0/4/6/7 & <50km/h), tollgate (15s&300m), and tunnels.
+    self.rmta_fork_takeover = False
     if (self.rmta_junction_lane_change and fork_expressway_road and v_ego_kph >= 50.0 and not self._rmta_fork_paused
         and self._rmta_fork_lc_cooldown_s <= 0.0 and not toll and not tunnel and not self._rmta_wiper_blocked
         and fork_pair and stub_type == 0x49 and fork_type == 2 and self.lane_change_state == LaneChangeState.off):
@@ -764,29 +768,80 @@ class DesireHelper:
       self._set_rmta_overtake_shm(False)
       lead_r = radarState.leadRight
       right_front_ok = self._rmta_target_lane_front_safe(lead_r, v_ego, max(45.0, v_ego * 1.8), min_speed_kph=30.0, min_ttc=4.0)
-      right_clear = self._rmta_side_strict_clear(self.right, urgent=True) and self.right.edge_available and right_front_ok
-      left_fork_opening = bool(self.left.lane_appeared)
-      if right_clear and not left_fork_opening:
-        if self.right.lane_appeared:
+      right_non_yellow = (self.right.lane_line_info_raw // 10) != 2
+      right_safety_ok = (
+        self.right.lane_change_available
+        and self.right.edge_available
+        and right_non_yellow
+        and not self.right.side_object_detected
+        and self.right.bsd_hold_counter == 0
+        and not self._rmta_rr_urgent_blocked
+        and not self._rmta_rf_cutin
+        and right_front_ok
+      )
+      right_dashed = self.right.lane_line_info_mod in (0, 5)
+      right_opening = bool(self.right.lane_appeared or self.right.lane_available_trigger)
+      # side_state.py:268의 lane_appeared는 2차로 주행 중 기존 1차로(dist_to_edge<4.0m)에서도 매 프레임 True이므로
+      # 실제 좌측 신규 개방(차폭 급확장 >0.8m 또는 미존재->존재 전환 엣지)만 좌측 분기로 판정
+      left_fork_opening = bool(
+        self.left.lane_available_trigger
+        or (self.left.lane_available and not self.left.lane_available_last)
+      )
+      if right_safety_ok and not left_fork_opening:
+        # K8 카메라 점선(11->15) 지연 대응: 경로 확정 분기에서는 차선 기하 개방 시 즉시 진입, 점선 확인 시 0.25s 후 진입
+        if right_opening:
           self._rmta_fork_prepos_s = 0.0
-          self.carrot_lane_change_count = int((max(float(getattr(self, 'laneChangeDelay', 0.0)), 0.0) + 1.0) / DT_MDL)
+          self.carrot_lane_change_count = int((max(float(getattr(self, 'laneChangeDelay', 0.0)), 0.0) + 1.5) / DT_MDL)
           self.carrot_blinker_state = BLINKER_RIGHT
           self._rmta_lc_requested = True
           self._rmta_fork_lc_cooldown_s = 1.5
           return
-        else:
+        elif right_dashed:
           self._rmta_fork_prepos_s += DT_MDL
-          if self._rmta_fork_prepos_s >= 1.0:
+          if self._rmta_fork_prepos_s >= 0.25:
             self._rmta_fork_prepos_s = 0.0
-            self.carrot_lane_change_count = int((max(float(getattr(self, 'laneChangeDelay', 0.0)), 0.0) + 1.0) / DT_MDL)
+            self.carrot_lane_change_count = int((max(float(getattr(self, 'laneChangeDelay', 0.0)), 0.0) + 1.5) / DT_MDL)
             self.carrot_blinker_state = BLINKER_RIGHT
             self._rmta_lc_requested = True
             self._rmta_fork_lc_cooldown_s = 1.5
             return
+        else:
+          self._rmta_fork_prepos_s = 0.0
       else:
         self._rmta_fork_prepos_s = 0.0
+        if right_opening and not left_fork_opening:
+          self.rmta_fork_takeover = True
     else:
       self._rmta_fork_prepos_s = 0.0
+
+    # 1-b) Experimental Toggle 4: K8LaneEndMergeAssist (LinkClass=1/2/5 early merge assist on ending lane; placed before expressway_road return)
+    self.rmta_merge_stop_takeover = False
+    if (self.rmta_lane_end_merge and link_class in (1, 2, 5) and v_ego_kph >= 40.0
+        and not toll and not tunnel and not self._rmta_wiper_blocked
+        and fork_pair and stub_type == 0x01 and self._rmta_lane_end_cooldown_s <= 0.0
+        and self.lane_change_state == LaneChangeState.off and not self.rmta_overtake_active):
+      lead_l_m = radarState.leadLeft
+      lead_r_m = radarState.leadRight
+      if self._is_last_lane(self.right) and self._rmta_side_strict_clear(self.left, urgent=True):
+        left_merge_ok = self._rmta_target_lane_front_safe(lead_l_m, v_ego, max(40.0, v_ego * 1.5), min_speed_kph=30.0, min_ttc=4.0)
+        if left_merge_ok:
+          self.carrot_lane_change_count = int((max(float(getattr(self, 'laneChangeDelay', 0.0)), 0.0) + 1.2) / DT_MDL)
+          self.carrot_blinker_state = BLINKER_LEFT
+          self._rmta_lc_requested = True
+          self._rmta_lane_end_cooldown_s = 8.0
+          return
+        else:
+          self.rmta_merge_stop_takeover = True
+      elif self._is_last_lane(self.left) and self._rmta_side_strict_clear(self.right, urgent=True):
+        right_merge_ok = self._rmta_target_lane_front_safe(lead_r_m, v_ego, max(40.0, v_ego * 1.5), min_speed_kph=30.0, min_ttc=4.0)
+        if right_merge_ok:
+          self.carrot_lane_change_count = int((max(float(getattr(self, 'laneChangeDelay', 0.0)), 0.0) + 1.2) / DT_MDL)
+          self.carrot_blinker_state = BLINKER_RIGHT
+          self._rmta_lc_requested = True
+          self._rmta_lane_end_cooldown_s = 8.0
+          return
+        else:
+          self.rmta_merge_stop_takeover = True
 
     road_ok = (not tunnel and not toll and not merge_stab and v_ego_kph >= 60.0 and expressway_road)
     confirm_s = 3.0 if link_class == 1 else 5.0
@@ -978,29 +1033,6 @@ class DesireHelper:
         self._rmta_overtake_cooldown_s = max(self._rmta_overtake_cooldown_s, 5.0)
     else:
       self._rmta_lane1_cruise_s = 0.0
-
-    # 4) Experimental Toggle 4: K8LaneEndMergeAssist (early merge assist on ending lane)
-    self.rmta_merge_stop_takeover = False
-    if (self.rmta_lane_end_merge and fork_pair and stub_type == 0x01 and self._rmta_lane_end_cooldown_s <= 0.0
-        and self.lane_change_state == LaneChangeState.off and not self.rmta_overtake_active):
-      if self._is_last_lane(self.right) and self._rmta_side_strict_clear(self.left, urgent=True):
-        left_merge_ok = self._rmta_target_lane_front_safe(lead_l, v_ego, max(40.0, v_ego * 1.5), min_speed_kph=30.0, min_ttc=4.0)
-        if left_merge_ok:
-          self.carrot_lane_change_count = int((max(float(getattr(self, 'laneChangeDelay', 0.0)), 0.0) + 1.2) / DT_MDL)
-          self.carrot_blinker_state = BLINKER_LEFT
-          self._rmta_lc_requested = True
-          self._rmta_lane_end_cooldown_s = 8.0
-        else:
-          self.rmta_merge_stop_takeover = True
-      elif self._is_last_lane(self.left) and self._rmta_side_strict_clear(self.right, urgent=True):
-        right_merge_ok = self._rmta_target_lane_front_safe(lead_r, v_ego, max(40.0, v_ego * 1.5), min_speed_kph=30.0, min_ttc=4.0)
-        if right_merge_ok:
-          self.carrot_lane_change_count = int((max(float(getattr(self, 'laneChangeDelay', 0.0)), 0.0) + 1.2) / DT_MDL)
-          self.carrot_blinker_state = BLINKER_RIGHT
-          self._rmta_lc_requested = True
-          self._rmta_lane_end_cooldown_s = 8.0
-        else:
-          self.rmta_merge_stop_takeover = True
 
     self._set_rmta_overtake_shm(self.rmta_overtake_active and (self._rmta_overtake_lc_started or self._rmta_overtake_in_left))
 

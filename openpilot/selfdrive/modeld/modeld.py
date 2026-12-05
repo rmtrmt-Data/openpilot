@@ -656,6 +656,9 @@ def main(demo=False):
       modelv2_send.modelV2.meta.modelTurnSpeed = 200.0
       modelv2_send.modelV2.meta.laneChangeAvailableLeft = DH.lane_change_available_left
       modelv2_send.modelV2.meta.laneChangeAvailableRight = DH.lane_change_available_right
+      modelv2_send.modelV2.meta.rmtaOvertakeActive = bool(getattr(DH, "rmta_overtake_active", False))
+      modelv2_send.modelV2.meta.rmtaForkTakeover = bool(getattr(DH, "rmta_fork_takeover", False))
+      modelv2_send.modelV2.meta.rmtaMergeStopTakeover = bool(getattr(DH, "rmta_merge_stop_takeover", False))
       mt3 = time.perf_counter()
       drivingdata_send.drivingModelData.modelExecutionTime = mt3 - mt1
 

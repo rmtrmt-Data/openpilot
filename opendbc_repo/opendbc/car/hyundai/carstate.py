@@ -391,6 +391,12 @@ class CarState(CarStateBase):
     self.rmta_drop_pending_kph = 0.0
     self.rmta_drop_since = None
     self.rmta_zero_limit_since = None
+    self.rmta_route_state = 0
+    self.rmta_route_state_ts = -1e9
+    self.rmta_exit_stub_until = 0.0
+    self.rmta_merge_stub_until = 0.0
+    self.rmta_4b9_last_ts = 0
+    self.rmta_4bf_last_ts = 0
 
   def _get_legacy_cruise_buttons(self, cp):
     if self.CRUISE_BUTTON_LFA and cp.vl["CRUISE_BUTTON_LFA"]["CruiseSwLfa"] > 0:
@@ -1515,26 +1521,66 @@ class CarState(CarStateBase):
       self.rmta_merge_stabilize_until = now + 6.0
     if link_class == 2:
       self.rmta_fork_pair_until = 0.0
+      self.rmta_exit_stub_until = 0.0
     self.rmta_prev_link_class = link_class
 
+    # rmtA: 0x4B9 경로 상태 독립 추적 (VehicleNaviCanControl=1에서도 0xFF*8 패딩 무시)
     dat_4b9 = cp.dat.get(0x4B9, b"")
-    if len(dat_4b9) == 8 and dat_4b9 != b"\xff" * 8 and self._vehicle_navi_message_timestamp(cp, "NEW_MSG_4B9") > 0:
+    ts_4b9 = self._vehicle_navi_message_timestamp(cp, "NEW_MSG_4B9")
+    valid_4b9_raw = None
+    if ts_4b9 > self.rmta_4b9_last_ts:
+      self.rmta_4b9_last_ts = ts_4b9
+      if len(dat_4b9) == 8 and dat_4b9 != b"\xff" * 8:
+        valid_4b9_raw = int.from_bytes(dat_4b9, "little")
+      elif "NEW_MSG_4B9" in getattr(cp, "vl_all", {}):
+        batch_4b9 = cp.vl_all["NEW_MSG_4B9"]
+        n_4b9 = len(batch_4b9.get("BYTE_1", ()))
+        for idx in range(n_4b9 - 1, -1, -1):
+          b_vals = [int(batch_4b9[f"BYTE_{i + 1}"][idx]) for i in range(8)]
+          if any(v != 0xFF for v in b_vals):
+            valid_4b9_raw = sum(v << (i * 8) for i, v in enumerate(b_vals))
+            break
+    if valid_4b9_raw is not None:
       self.rmta_fork_4b9_ts = now
+      calc_route = (valid_4b9_raw >> 22) & 0x3
+      if calc_route in (0, 1, 2):
+        self.rmta_route_state = calc_route
+        self.rmta_route_state_ts = now
+        if calc_route != 1:
+          self.rmta_exit_stub_until = 0.0
+    elif self.rmta_route_state == 1 and (now - self.rmta_route_state_ts) > 90.0:
+      self.rmta_route_state = 0
+      self.rmta_exit_stub_until = 0.0
+
     dat_4bf = cp.dat.get(0x4BF, b"")
-    if len(dat_4bf) == 8 and dat_4bf != b"\xff" * 8 and self._vehicle_navi_message_timestamp(cp, "NEW_MSG_4BF") > 0:
-      self.rmta_fork_4bf_ts = now
-      raw_b3 = dat_4bf[3]
-      if raw_b3 in (0x49, 0xA9):
-        ang_s8 = dat_4bf[5] if dat_4bf[5] < 128 else (dat_4bf[5] - 256)
-        # 0x49(고속도로)/0xA9(국도전용도로 LinkClass=5) 진출 스텁 + 순정 내비 경로 활성(vehicleNaviRouteState==1) + 우측 분기 각도(>=+5) -> 0x49 통일; 그 외는 0x48(추월 차단 전용)
-        if self.vehicleNaviRouteState == 1 and ang_s8 >= 5:
-          self.rmta_stub_branch_type = 0x49
-        else:
-          self.rmta_stub_branch_type = 0x48
-      else:
-        self.rmta_stub_branch_type = raw_b3
+    ts_4bf = self._vehicle_navi_message_timestamp(cp, "NEW_MSG_4BF")
+    if ts_4bf > self.rmta_4bf_last_ts:
+      self.rmta_4bf_last_ts = ts_4bf
+      if len(dat_4bf) == 8 and dat_4bf != b"\xff" * 8:
+        self.rmta_fork_4bf_ts = now
+        raw_b3 = dat_4bf[3]
+        exit_latched = (now < self.rmta_exit_stub_until and fork_type == 2 and self.rmta_stub_branch_type == 0x49)
+        if raw_b3 in (0x49, 0xA9):
+          ang_s8 = dat_4bf[5] if dat_4bf[5] < 128 else (dat_4bf[5] - 256)
+          # 0x49(고속도로)/0xA9(국도전용도로 LinkClass=5) 진출 스텁 + 비패딩 0x4B9 경로 활성(rmta_route_state==1) + 우측 분기 각도(>=+5) -> 0x49 통일
+          # 진출 확정 후 직진 후속 스텁(예: ang=+3)은 Frwinfo==2 분기 구간 내 0x49 래치를 지우지 않음
+          if self.rmta_route_state == 1 and ang_s8 >= 5:
+            self.rmta_stub_branch_type = 0x49
+            self.rmta_exit_stub_until = now + 8.0
+          elif not exit_latched:
+            self.rmta_stub_branch_type = 0x48
+        elif raw_b3 == 0x01:
+          if link_class in (1, 2, 5):
+            self.rmta_merge_stub_until = now + 6.0
+            if not exit_latched:
+              self.rmta_stub_branch_type = 0x01
+        elif not exit_latched:
+          self.rmta_stub_branch_type = raw_b3
+
     if link_class != 2 and abs(self.rmta_fork_4b9_ts - self.rmta_fork_4bf_ts) <= 1.2 and (now - max(self.rmta_fork_4b9_ts, self.rmta_fork_4bf_ts)) <= 1.2:
       self.rmta_fork_pair_until = now + 6.0
+    if now < self.rmta_exit_stub_until and fork_type == 2 and link_class in (1, 5):
+      self.rmta_fork_pair_until = max(self.rmta_fork_pair_until, min(self.rmta_exit_stub_until, now + 2.0))
 
     # rmtA: 순정 지도(0x4A3) 최우선; 0x4A3==0 구간에서는 0x1FA 확정값(b14==b26>0)만 보조 채택 (b26==0 오인식·폴백 100% 차단)
     dat_1fa = cp.dat.get(0x1FA, b"")
@@ -1547,10 +1593,13 @@ class CarState(CarStateBase):
     raw_eff = spd_4a3 if spd_4a3 > 0 else spd_1fa_confirmed
 
     if self.rmta_phantom_brake_filter and link_class in (1, 5) and self.rmta_eff_speed_limit_kph > 0 and raw_eff > 0 and (self.rmta_eff_speed_limit_kph - raw_eff) >= 30.0:
+      # 0x4A3==0 구간(LinkClass=5 등)에서 본선 순항(>=65km/h, LinkClass!=2) 중 IC 램프 표지판(<=50km/h) 0x1FA 오인식(6~7s) 방어
+      v_ego_kph_rmta = float(ret.vEgo) * CV.MS_TO_KPH
+      drop_confirm_s = 10.0 if (spd_4a3 <= 0.0 and raw_eff <= 50.0 and v_ego_kph_rmta >= 65.0) else 2.5
       if self.rmta_drop_since is None or abs(self.rmta_drop_pending_kph - raw_eff) > 1.0:
         self.rmta_drop_pending_kph = raw_eff
         self.rmta_drop_since = now
-      if (now - self.rmta_drop_since) >= 2.5:
+      if (now - self.rmta_drop_since) >= drop_confirm_s:
         self.rmta_eff_speed_limit_kph = raw_eff
         self.rmta_drop_since = None
     else:
@@ -1571,7 +1620,7 @@ class CarState(CarStateBase):
     ret.rmtaForkType = fork_type
     ret.rmtaNaviToll = bool(self.rmta_toll_active or (now < self.rmta_toll_hold_until))
     ret.rmtaTunnelHold = now < self.rmta_tunnel_hold_until
-    ret.rmtaForkPairActive = now < self.rmta_fork_pair_until
+    ret.rmtaForkPairActive = (now < self.rmta_fork_pair_until) or (now < self.rmta_merge_stub_until)
     ret.rmtaStubBranchType = self.rmta_stub_branch_type
     ret.rmtaMergeStabilizing = now < self.rmta_merge_stabilize_until
     ret.rmtaEffectiveSpeedLimit = float(self.rmta_eff_speed_limit_kph)
