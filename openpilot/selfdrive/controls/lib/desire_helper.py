@@ -736,13 +736,9 @@ class DesireHelper:
       self._set_rmta_overtake_shm(False)
       return
 
-    eff_limit = float(getattr(carstate, "rmtaEffectiveSpeedLimit", 0.0))
-    if link_class == 5 and eff_limit >= 80.0:
-      self._rmta_link5_expressway_seen = True
-    elif link_class not in (1, 5):
-      self._rmta_link5_expressway_seen = False
-    expressway_road = (link_class == 1) or (link_class == 5 and eff_limit >= 80.0)
-    fork_expressway_road = expressway_road or (link_class == 5 and self._rmta_link5_expressway_seen and eff_limit >= 60.0)
+    # rmtA: 표지판 제한속도 오인식 완전 무시 — LinkClass 1(고속도로)·5(자동차전용도로) + 실제 주행/크루즈 속도 기준만 사용
+    expressway_road = link_class in (1, 5)
+    fork_expressway_road = expressway_road
 
     # 1) Core Toggle 2: Junction Auto Lane Change (K8RmtAJunctionLaneChange)
     # Strictly expressway/highway only (blocks city roads LinkClass=0/4/6/7 & <50km/h), tollgate (15s&300m), and tunnels.

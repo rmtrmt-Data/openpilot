@@ -1563,12 +1563,8 @@ class CarrotServ:
       speed_n_sources.append((max(stock_ramp_cap, self.autoCurveSpeedLowerLimit), "hda_ramp"))
     base_spd = min(s[0] for s in speed_n_sources)
     rmta_lc = int(getattr(CS, "rmtaLinkClass", 0)) if CS is not None else 0
-    rmta_eff = float(getattr(CS, "rmtaEffectiveSpeedLimit", 0.0)) if CS is not None else 0.0
-    if rmta_lc == 5 and rmta_eff >= 80.0:
-      self._rmta_link5_expressway_seen = True
-    elif rmta_lc not in (1, 5):
-      self._rmta_link5_expressway_seen = False
-    rmta_fork_road_ok = (rmta_lc == 1) or (rmta_lc == 5 and (rmta_eff >= 80.0 or (self._rmta_link5_expressway_seen and rmta_eff >= 60.0)))
+    # rmtA: 표지판 제한속도 오인식 무시 — LinkClass 1(고속도로)·5(자동차전용도로) + 주행속도(>70km/h) 기준만 사용
+    rmta_fork_road_ok = rmta_lc in (1, 5)
     rmta_fork_gate = (
       self.k8RmtACurveSpeedControl and CS is not None and not (CS.gasPressed or CS.brakePressed)
       and not getattr(CS, "rmtaNaviToll", False)
