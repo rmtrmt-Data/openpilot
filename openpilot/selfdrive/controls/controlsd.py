@@ -252,11 +252,12 @@ class Controls:
       # 기준이라 차가 새 차선에 안착하기 전에 꺼질 수 있다. laneChangeState는
       # preLaneChange부터 서 있어 의도 단계부터 커버하고, 깜빡이는 FSM과
       # 무관한 독립 신호다. 종료 후 홀드오프·슬루 제한은 보정기 내부에서 처리한다.
+      # Step 52: 공통 기동/향후 네비 경로 양보 게이트 (향후 네비 경로 추종 플래그 추가 시 nav_path_active에 1줄 연결)
+      nav_path_active = bool(getattr(self.sm['carrotMan'], 'atc_active', False))
       lane_changing = (model_v2.meta.desire != log.Desire.none
                        or model_v2.meta.laneChangeState != log.LaneChangeState.off
                        or CS.leftBlinker or CS.rightBlinker
-                       or getattr(self.sm['carrotMan'], 'atc_active', False))
-      clamp_kappa = self.clamp_steer_corrector.update(model_v2, CS.vEgo, lane_changing)
+                       or nav_path_active)
       avoidance = None
       lane_avoidance = lat_plan.laneAvoidance
       if (lane_avoidance.applyEnabled and self.sm.valid['lateralPlan'] and not lane_changing
@@ -266,7 +267,11 @@ class Controls:
           and lane_avoidance.side in (-1, 1) and 0.0 < lane_avoidance.strength <= 1.0
           and math.isfinite(lane_avoidance.approachStart)):
         avoidance = lane_avoidance
-      center_kappa = self.lane_center_corrector.update(model_v2, CS.vEgo, lane_changing, avoidance=avoidance)
+      clamp_kappa = self.clamp_steer_corrector.update(
+        model_v2, CS.vEgo, lane_changing, car_state=CS, avoidance_active=(avoidance is not None))
+      center_kappa = self.lane_center_corrector.update(
+        model_v2, CS.vEgo, lane_changing, avoidance=avoidance, car_state=CS,
+        stock_fallback_active=self.clamp_steer_corrector.stock_fallback_active)
       offset_kappa = self.camera_offset_corrector.update(model_v2, CS.vEgo, lane_changing)
       new_desired_curvature = smooth_value(
         model_v2.action.desiredCurvature + clamp_kappa + center_kappa + offset_kappa, self.desired_curvature, 0.1)

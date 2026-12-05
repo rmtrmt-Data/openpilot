@@ -967,6 +967,28 @@ def _dashed_lane_line(color, lane_line, car=None):
   return color
 
 
+def _apply_k8_hud_lane_styles(values, CS):
+  """Step 50 (ee8223d): K8 HEV PE ccNC HUD/cluster dashed vs solid lane style from fresh CAM_0x362."""
+  if not getattr(CS.out, "canValid", False):
+    return
+  lanes = getattr(CS, "cam_0x362", None)
+  if lanes is None:
+    return
+  lane_ts = int(getattr(CS.out, "laneLineInfoMonoTime", 0) or 0)
+  cp = getattr(CS, "cp", None)
+  now_ns = int(getattr(cp, "_last_update_nanos", 0) or 0) if cp is not None else 0
+  if lane_ts > 0 and now_ns > 0 and not (0 <= now_ns - lane_ts <= 150_000_000):
+    return
+  dashed_styles = {2: 8, 6: 10}
+  for side in ("LEFT", "RIGHT"):
+    field = "LANELINE_" + side
+    if (values.get(field) in dashed_styles
+        and int(lanes.get(side + "_LANE_COLOR", 0)) in (1, 2, 3)
+        and int(lanes.get(side + "_LANE_LINE", 0)) in (2, 3)
+        and int(lanes.get(side + "_LANE_TYPE", -1)) in (0, 5)):
+      values[field] = dashed_styles[values[field]]
+
+
 # CcncTrafficBackground: red light -> steady red 5, green light -> steady green 8 (Ioniq 5 PE, 10-20; not DBC values)
 TRAFFIC_BACKGROUND = {1: 5, 2: 8}
 
@@ -1482,6 +1504,9 @@ def create_ccnc_messages(CP, packer, CAN, frame, CC, CS, hud_control,
             values["LANELINE_RIGHT"] = _dashed_lane_line(lane_color, CS.out.rightLaneLine, car) if right_seen or lane_color == 4 else LANE_LINE_UNSEEN
           else:
             values["LANELINE_RIGHT"] = lane_color if hud_control.rightLaneVisible else 0
+
+          if lane_display and car == CAR.KIA_K8_HEV_1ST_GEN:
+            _apply_k8_hud_lane_styles(values, CS)
 
         values["LCA_LEFT_ARROW"] = 2 if CS.out.leftBlinker else 0
         values["LCA_RIGHT_ARROW"] = 2 if CS.out.rightBlinker else 0

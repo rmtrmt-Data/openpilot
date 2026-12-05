@@ -36,6 +36,7 @@ from openpilot.common.constants import CV
 
 from openpilot.selfdrive.carrot.carrot_serv import CarrotServ
 from openpilot.selfdrive.carrot.curve_speed import VisionCurveSpeed, curve_speed
+from openpilot.selfdrive.carrot.rmta_corner_speed import NO_LIMIT_KPH as RMTA_CORNER_NO_LIMIT, RmtaCornerSpeedController
 from openpilot.selfdrive.carrot.carrot_navi_control import CarrotNaviControl, parse_carrot_navi_control
 from openpilot.selfdrive.carrot.server.services.stock_navi_probe import K8_FINGERPRINT, NATIVE_ADDRESSES
 from openpilot.selfdrive.carrot.server.services.web_settings import read_web_settings
@@ -336,6 +337,7 @@ class CarrotMan:
     self.remote_addr = None
 
     self.vision_curve_speed = VisionCurveSpeed()
+    self.rmta_corner_speed = RmtaCornerSpeedController()
     self.carrot_curve_speed_params()
 
     self.is_running = True
@@ -531,8 +533,10 @@ class CarrotMan:
         # Compute and publish this tick's caps using the same switch settings.
         self.carrot_serv.update_params()
         ramp_cap, curve_cap = self._update_stock_navi()
+        rmta_corner_cap, rmta_corner_sharp = self.rmta_corner_speed_cap(self.sm)
         self.carrot_serv.update_navi(remote_ip, self.sm, self.pm, vturn_speed, coords, distances, route_speed,
-                                     self.gps_location_service, stock_ramp_cap=ramp_cap, stock_curve_cap=curve_cap, refresh_params=False)
+                                     self.gps_location_service, stock_ramp_cap=ramp_cap, stock_curve_cap=curve_cap,
+                                     rmta_corner_cap=rmta_corner_cap, rmta_corner_sharp=rmta_corner_sharp, refresh_params=False)
 
         now = time.monotonic()
         if now >= next_broadcast_time:
@@ -1463,6 +1467,23 @@ class CarrotMan:
                          self.carrot_serv.autoCurveSpeedLowerLimit,
                          speed_ratio=CS.vCluRatio, a_ego=CS.aEgo)
     return self.vision_curve_speed.update(result, time.monotonic(), model_time=sm.logMonoTime['modelV2'])
+
+  def rmta_corner_speed_cap(self, sm):
+    if not getattr(self.carrot_serv, "k8RmtACornerSpeedControl", False):
+      self.rmta_corner_speed.reset()
+      return None, False
+    if not all(sm.alive[name] and sm.valid[name] for name in ('carState', 'modelV2')):
+      return self.rmta_corner_speed.update_from_messages(
+        None, None, time.monotonic(),
+        sensitivity=self.autoCurveSpeedFactor,
+        lower_limit_kph=self.carrot_serv.autoCurveSpeedLowerLimit,
+      )
+    return self.rmta_corner_speed.update_from_messages(
+      sm['carState'], sm['modelV2'], time.monotonic(),
+      model_time=sm.logMonoTime['modelV2'],
+      sensitivity=self.autoCurveSpeedFactor,
+      lower_limit_kph=self.carrot_serv.autoCurveSpeedLowerLimit,
+    )
 
   def carrot_navi_thread(self):
     self.carrot_navi_tcp_server(7712)

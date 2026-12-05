@@ -55,28 +55,32 @@ add_selfdrive_py() {
 }
 
 add_exact_py "opendbc_repo/opendbc/car/hyundai/carstate.py"
+add_exact_py "opendbc_repo/opendbc/car/hyundai/hyundaicanfd.py"
 add_exact_py "opendbc_repo/opendbc/car/hyundai/values.py"
 add_selfdrive_py "selfdrive/carrot/carrot_man.py"
 add_selfdrive_py "selfdrive/carrot/carrot_serv.py"
 add_selfdrive_py "selfdrive/carrot/deceleration_source.py"
+add_selfdrive_py "selfdrive/carrot/rmta_corner_speed.py"
 add_selfdrive_py "selfdrive/carrot/stock_navi_ramp.py"
+add_selfdrive_py "selfdrive/controls/controlsd.py"
 add_selfdrive_py "selfdrive/controls/lib/desire_helper.py"
+add_selfdrive_py "selfdrive/controls/lib/drive_helpers.py"
 add_selfdrive_py "selfdrive/controls/lib/longitudinal_planner.py"
 add_selfdrive_py "selfdrive/modeld/modeld.py"
 
-if [ "${#PY_TARGETS[@]}" -lt 9 ]; then
-  echo "❌ 파이썬 검증 대상 누락 (${#PY_TARGETS[@]}/9개만 발견): ${MISSING_TARGETS[*]}"
+if [ "${#PY_TARGETS[@]}" -lt 13 ]; then
+  echo "❌ 파이썬 검증 대상 누락 (${#PY_TARGETS[@]}/13개만 발견): ${MISSING_TARGETS[*]}"
   exit 1
 fi
 
 python3 -m py_compile "${PY_TARGETS[@]}"
-echo "✅ 파이썬 문법 검사 통과 (${#PY_TARGETS[@]}/9개 파일)"
+echo "✅ 파이썬 문법 검사 통과 (${#PY_TARGETS[@]}/13개 파일)"
 
 echo "[3/3] scons 빌드 환경 확인 중..."
 if [ -x "/data/openpilot/.venv/bin/scons" ]; then
-  /data/openpilot/.venv/bin/scons -j"$(nproc)"
+  /data/openpilot/.venv/bin/scons --minimal -j"$(nproc)"
 elif command -v scons >/dev/null 2>&1 && python3 -c "import libjpeg" 2>/dev/null; then
-  scons -j"$(nproc)"
+  scons --minimal -j"$(nproc)"
 else
   echo "ℹ️ 터미널 기본 파이썬에 빌드 가상환경이 없어 scons는 재부팅 시 콤마4 자체 부팅 스크립트가 자동 수행합니다."
 fi

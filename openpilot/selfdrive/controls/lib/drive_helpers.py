@@ -183,6 +183,93 @@ CLAMP_STEER_SLEW_RATE = 0.01  # 1/m/s, 최대 보정(0.0054)까지 약 0.54초
 # 동작하고, 보정 크기 자체는 줄이지 않는다(게이트만 건다).
 CLAMP_STEER_DEADBAND_ON = 0.20  # m
 CLAMP_STEER_DEADBAND_OFF = 0.10  # m
+CLAMP_OEM_AGREE_M = 0.30
+CLAMP_OEM_DISAGREE_M = 0.55
+CLAMP_CONTEXT_CONFIRM_NS = 100_000_000
+CLAMP_CONTEXT_LOOKAHEAD_M = 10.0
+CLAMP_MODEL_MAX_AGE_NS = 300_000_000
+
+# Step 52: 순정 카메라 차선이탈 보정 (K8RmtAStockLaneGuard) 상수
+STOCK_GUARD_LOOKAHEAD_TIME = 0.75
+STOCK_GUARD_LOOKAHEAD_MIN = 8.0
+STOCK_GUARD_LOOKAHEAD_MAX = 16.0
+STOCK_GUARD_STEP_JUMP_M = 0.35
+STOCK_GUARD_STEP_SETTLE_SEC = 0.30
+STOCK_GUARD_SP_HOLDOFF_SEC = 0.80
+STOCK_GUARD_OUTWARD_DIFF_M = 0.50
+STOCK_GUARD_OUTWARD_CONFIRM_SEC = 0.15
+STOCK_GUARD_ENTER_SEC = 0.20
+STOCK_GUARD_EXIT_SEC = 0.30
+STOCK_GUARD_MODE_A_DEADBAND_ON = 0.15
+STOCK_GUARD_MODE_A_DEADBAND_LDW = 0.05
+STOCK_GUARD_MODE_A_DEADBAND_OFF = 0.08
+STOCK_GUARD_MODE_A_GAIN_MIN = 0.75
+STOCK_GUARD_MODE_A_MAX_LAT_ACCEL = 0.95
+STOCK_GUARD_MODE_A_MAX_CURV = 0.015
+STOCK_GUARD_MODE_B_DEADBAND_ON = 0.22
+STOCK_GUARD_MODE_B_DEADBAND_OFF = 0.10
+STOCK_GUARD_MODE_B_GAIN = 0.55
+STOCK_GUARD_MODE_B_MAX_LAT_ACCEL = 0.55
+STOCK_GUARD_MODE_B_MAX_CURV = 0.010
+STOCK_GUARD_SLEW_RATE = 0.008
+STOCK_GUARD_DUAL_BLIND_MIN_KPH = 65.0
+STOCK_GUARD_DUAL_BLIND_ACCUM_SEC = 2.0
+STOCK_GUARD_DUAL_BLIND_COOLDOWN_SEC = 15.0
+STOCK_GUARD_LC_AGREE_M = 0.35
+
+
+class _StockLaneAgreement:
+  """Step 50 (676b7b4+5629910): Track one painted line at 0m and 10m against K8 0x1B5 stock camera."""
+  __slots__ = ("stamp", "agree_since", "last_agreed", "agreed_stock_m", "agreed_model_m",
+               "agreed_ahead", "agreed_stock_ahead_m", "agreed_model_ahead_m", "disagree_since")
+
+  def __init__(self):
+    self.stamp = 0
+    self.agree_since = 0
+    self.last_agreed = 0
+    self.agreed_stock_m = 0.0
+    self.agreed_model_m = 0.0
+    self.agreed_ahead = False
+    self.agreed_stock_ahead_m = 0.0
+    self.agreed_model_ahead_m = 0.0
+    self.disagree_since = 0
+
+  def update(self, stamp, model_m, stock_m, *, model_ahead_m=None, stock_ahead_m=None):
+    if stamp < self.stamp or (self.stamp and stamp - self.stamp > CLAMP_MODEL_MAX_AGE_NS):
+      self.agree_since = self.last_agreed = self.disagree_since = 0
+      self.agreed_ahead = False
+    new_sample = stamp != self.stamp
+    self.stamp = stamp
+    has_ahead = (model_ahead_m is not None and stock_ahead_m is not None
+                 and math.isfinite(model_ahead_m) and math.isfinite(stock_ahead_m))
+    near_agree = abs(stock_m - model_m) <= CLAMP_OEM_AGREE_M
+    ahead_agree = not has_ahead or abs(stock_ahead_m - model_ahead_m) <= CLAMP_OEM_AGREE_M
+    if near_agree and ahead_agree:
+      self.agree_since = self.agree_since or stamp
+      if new_sample and stamp - self.agree_since >= 200_000_000:
+        self.last_agreed = stamp
+        self.agreed_stock_m, self.agreed_model_m = stock_m, model_m
+        self.agreed_ahead = has_ahead
+        if has_ahead:
+          self.agreed_stock_ahead_m, self.agreed_model_ahead_m = stock_ahead_m, model_ahead_m
+    else:
+      self.agree_since = 0
+    armed = bool(self.last_agreed and (self.disagree_since or stamp - self.last_agreed <= 800_000_000))
+    near_jump = (armed and stock_m - model_m >= CLAMP_OEM_DISAGREE_M
+                 and self.agreed_model_m - model_m >= CLAMP_OEM_DISAGREE_M
+                 and abs(stock_m - self.agreed_stock_m) <= CLAMP_OEM_AGREE_M
+                 and not (has_ahead and abs(stock_ahead_m - model_ahead_m) <= CLAMP_OEM_AGREE_M))
+    ahead_jump = (armed and has_ahead and self.agreed_ahead
+                  and stock_ahead_m - model_ahead_m >= CLAMP_OEM_DISAGREE_M
+                  and self.agreed_model_ahead_m - model_ahead_m >= CLAMP_OEM_DISAGREE_M
+                  and abs(stock_ahead_m - self.agreed_stock_ahead_m) <= CLAMP_OEM_AGREE_M
+                  and abs(stock_m - self.agreed_stock_m) <= CLAMP_OEM_AGREE_M)
+    if not (near_jump or ahead_jump):
+      self.disagree_since = 0
+      return False
+    if new_sample:
+      self.disagree_since = self.disagree_since or stamp
+    return bool(self.disagree_since and stamp - self.disagree_since >= CLAMP_CONTEXT_CONFIRM_NS)
 
 
 # 차선 중앙 유지 보정 (LaneCenterCorrector)
@@ -245,6 +332,27 @@ class ClampSteerCorrector:
     self._prev_time = None
     # 불감대 게이트 상태: 위반이 20cm를 넘으면 True, 10cm 아래로 떨어지면 False.
     self._correction_active = False
+    # Step 50: 순정 카메라(0x1B5) 0m+10m 차선 일치 검증 상태 (양측 차선 독립 추적)
+    self._agreements = [_StockLaneAgreement(), _StockLaneAgreement()]
+    self._yield_lane = [False, False]
+    # Step 52: 순정 카메라 차선이탈 보정 (K8RmtAStockLaneGuard) 상태
+    self.stock_fallback_active = False
+    self.dual_blind_alert_active = False
+    self._sg_prev_now = None
+    self._sg_last_stock_stamp = 0
+    self._sg_prev_lp = None
+    self._sg_prev_rp = None
+    self._sg_jump_block_until = [0.0, 0.0]
+    self._sg_sp_holdoff_until = 0.0
+    self._sg_outward_s = [0.0, 0.0]
+    self._sg_bad_enter_s = [0.0, 0.0]
+    self._sg_bad_state = [False, False]
+    self._sg_ok_hold_s = [0.0, 0.0]
+    self._sg_a_active = False
+    self._sg_b_active = False
+    self._sg_db_accum_s = 0.0
+    self._sg_db_cooldown_until = 0.0
+    self._sg_db_alert_until = 0.0
 
   def _read_settings(self):
     """(enabled, min_dist_lane_m, min_dist_edge_m, gain)을 읽는다.
@@ -298,6 +406,35 @@ class ClampSteerCorrector:
       return v.strip().lower() in ("1", "true", "on", "yes")
     return bool(v)
 
+  def _read_stock_guard_enabled(self):
+    """Step 52: K8RmtAStockLaneGuard 파라미터를 읽는다. 기본값 True."""
+    try:
+      v = self.params.get("K8RmtAStockLaneGuard", return_default=True)
+    except Exception:
+      return True
+    if v is None:
+      return True
+    if isinstance(v, str):
+      return v.strip().lower() in ("1", "true", "on", "yes")
+    return bool(v)
+
+  def _reset_stock_guard(self, clear_jump=False):
+    self.stock_fallback_active = False
+    self.dual_blind_alert_active = False
+    self._sg_outward_s = [0.0, 0.0]
+    self._sg_bad_enter_s = [0.0, 0.0]
+    self._sg_bad_state = [False, False]
+    self._sg_ok_hold_s = [0.0, 0.0]
+    self._sg_a_active = False
+    self._sg_b_active = False
+    self._sg_db_accum_s = 0.0
+    self._sg_db_alert_until = 0.0
+    if clear_jump:
+      self._sg_last_stock_stamp = 0
+      self._sg_prev_lp = None
+      self._sg_prev_rp = None
+      self._sg_jump_block_until = [0.0, 0.0]
+
   def _update_alert(self, kappa):
     """보정 크기에 따라 알림 상태(alert_active)를 갱신한다.
 
@@ -310,6 +447,9 @@ class ClampSteerCorrector:
       self.alert_active = False
       return
     now = time.monotonic()
+    if self.dual_blind_alert_active:
+      self.alert_active = True
+      return
     if self.alert_active:
       if abs(kappa) < CLAMP_STEER_ALERT_OFF_THRESHOLD:
         self.alert_active = False
@@ -317,7 +457,52 @@ class ClampSteerCorrector:
     elif abs(kappa) >= CLAMP_STEER_ALERT_ON_THRESHOLD and now >= self._alert_cooldown_until:
       self.alert_active = True
 
-  def update(self, md, v_ego, lane_changing):
+  def _clear_stock_agreement(self):
+    self._agreements = [_StockLaneAgreement(), _StockLaneAgreement()]
+    self._yield_lane = [False, False]
+
+  def _update_stock_context(self, md, lane_lines, l_prob, r_prob, car_state):
+    if car_state is None:
+      self._yield_lane = [False, False]
+      return
+    stamp = int(getattr(car_state, "rmtaStockLaneMonoTime", 0) or 0)
+    if stamp <= 0:
+      if self._agreements[0].stamp or self._agreements[1].stamp:
+        self._clear_stock_agreement()
+      return
+    model_ns = int(getattr(md, "timestampEof", 0) or 0)
+    if model_ns > 0 and abs(stamp - model_ns) > CLAMP_MODEL_MAX_AGE_NS:
+      self._clear_stock_agreement()
+      return
+    probs = (l_prob, r_prob)
+    for side, (ll_idx, prefix) in enumerate(((1, "Left"), (2, "Right"))):
+      outward = -1.0 if side == 0 else 1.0
+      valid = bool(getattr(car_state, f"rmtaStock{prefix}Valid", False))
+      stock_pos = getattr(car_state, f"rmtaStock{prefix}PositionM", None)
+      xs = lane_lines[ll_idx].x
+      ys = lane_lines[ll_idx].y
+      if (valid and probs[side] > CLAMP_STEER_PROB_ON and len(xs) >= 2 and xs[0] <= 0.0 <= xs[-1]
+          and isinstance(stock_pos, (int, float)) and math.isfinite(stock_pos)
+          and (stock_pos < 0.0 if side == 0 else stock_pos > 0.0)):
+        model_0 = outward * float(np.interp(0.0, xs, ys))
+        stock_0 = outward * float(stock_pos)
+        model_10 = stock_10 = None
+        if getattr(car_state, f"rmtaStock{prefix}ShapeValid", False) and xs[-1] >= CLAMP_CONTEXT_LOOKAHEAD_M:
+          hdg = getattr(car_state, f"rmtaStock{prefix}HeadingRad", None)
+          curv = getattr(car_state, f"rmtaStock{prefix}CurvatureInvM", None)
+          if isinstance(hdg, (int, float)) and isinstance(curv, (int, float)) and math.isfinite(hdg) and math.isfinite(curv):
+            x = CLAMP_CONTEXT_LOOKAHEAD_M
+            stock_10 = outward * (float(stock_pos) + float(hdg) * x + 0.5 * float(curv) * x * x)
+            model_10 = outward * float(np.interp(x, xs, ys))
+        conflict = self._agreements[side].update(stamp, model_0, stock_0, model_ahead_m=model_10, stock_ahead_m=stock_10)
+      else:
+        if self._agreements[side].stamp:
+          self._agreements[side] = _StockLaneAgreement()
+        conflict = False
+      bsd = bool(getattr(car_state, ("left" if side == 0 else "right") + "Blindspot", False))
+      self._yield_lane[side] = (not bsd) and conflict
+
+  def update(self, md, v_ego, lane_changing, car_state=None, *, avoidance_active=False):
     """모델 곡률에 더할 곡률 보정(1/m)을 계산한다. 양수 = 우회전.
 
     반환되는 보정 크기에 따라 알림 상태(alert_active)도 함께 갱신한다.
@@ -325,23 +510,25 @@ class ClampSteerCorrector:
     관리). 모든 early return 경로가 이 래퍼를 거치므로 알림 상태가
     stale로 남지 않는다.
     """
-    kappa = self._update_impl(md, v_ego, lane_changing)
-    kappa = self._slew_limit(kappa)
+    kappa = self._update_impl(md, v_ego, lane_changing, car_state=car_state, avoidance_active=avoidance_active)
+    # 순정 카메라와 충돌로 차선을 양보(yield)한 쪽의 잔류 보정은 즉시 풀어줌 (연석/순정 폴백 방향은 유지)
+    if self._yield_lane[0] and not self.stock_fallback_active:
+      self._prev_kappa = min(self._prev_kappa, max(kappa, 0.0))
+    if self._yield_lane[1] and not self.stock_fallback_active:
+      self._prev_kappa = max(self._prev_kappa, min(kappa, 0.0))
+    if car_state is not None and bool(getattr(car_state, "steeringPressed", False)):
+      self._prev_kappa = 0.0
+      self.last_correction = 0.0
+      self._update_alert(0.0)
+      return 0.0
+    slew_rate = STOCK_GUARD_SLEW_RATE if self.stock_fallback_active else CLAMP_STEER_SLEW_RATE
+    kappa = self._slew_limit(kappa, slew_rate=slew_rate)
     self.last_correction = kappa
     self._update_alert(kappa)
     return kappa
 
-  def _slew_limit(self, kappa):
-    """보정 곡률의 변화율을 제한한다 (급조향 방지).
-
-    목표 보정과 이전 출력의 차이를 CLAMP_STEER_SLEW_RATE * dt 이내로 자른다.
-    차선변경 종료 직후처럼 큰 위반이 갑자기 나타나는 경우에도 보정이 0에서
-    최대까지 약 0.5초에 걸쳐 점진적으로 올라간다. 정상 주행에서는 차가 선에
-    서서히 다가가므로 목표 보정의 변화가 느려 제한에 걸리지 않는다.
-    첫 호출이거나 0.5초 이상 호출이 없었으면(보정기가 안 돌던 구간) 이전
-    출력을 버리고 0에서 시작한다. dt는 0.1초로 상한을 두어 긴 간격이
-    제한을 무력화하지 못하게 한다.
-    """
+  def _slew_limit(self, kappa, slew_rate=CLAMP_STEER_SLEW_RATE):
+    """보정 곡률의 변화율을 제한한다 (급조향 방지)."""
     now = time.monotonic()
     if self._prev_time is None or (now - self._prev_time) > 0.5:
       self._prev_time = now
@@ -349,47 +536,266 @@ class ClampSteerCorrector:
       return 0.0
     dt = min(max(now - self._prev_time, 0.0), 0.1)
     self._prev_time = now
-    max_delta = CLAMP_STEER_SLEW_RATE * dt
+    max_delta = slew_rate * dt
     self._prev_kappa += float(np.clip(kappa - self._prev_kappa, -max_delta, max_delta))
     return self._prev_kappa
 
-  def _update_impl(self, md, v_ego, lane_changing):
+  def _update_impl(self, md, v_ego, lane_changing, car_state=None, *, avoidance_active=False):
     """update()의 본체. 보정 곡률만 계산하고 알림 상태는 건드리지 않는다."""
     self.last_correction = 0.0
+    self.stock_fallback_active = False
+    self.dual_blind_alert_active = False
+    now = time.monotonic()
+    dt = 0.05 if self._sg_prev_now is None else min(max(now - self._sg_prev_now, 0.0), 0.1)
+    self._sg_prev_now = now
+
+    # Step 52: 0x1B5 스텝 점프 감시 (매 신규 CAN 샘플 기준, 100Hz 안전)
+    if car_state is not None:
+      stamp = int(getattr(car_state, "rmtaStockLaneMonoTime", 0) or 0)
+      if stamp > 0 and stamp != self._sg_last_stock_stamp:
+        self._sg_last_stock_stamp = stamp
+        lp = getattr(car_state, "rmtaStockLeftPositionM", None)
+        rp = getattr(car_state, "rmtaStockRightPositionM", None)
+        lv = bool(getattr(car_state, "rmtaStockLeftValid", False))
+        rv = bool(getattr(car_state, "rmtaStockRightValid", False))
+        if lv and isinstance(lp, (int, float)) and math.isfinite(lp):
+          if self._sg_prev_lp is not None and abs(float(lp) - self._sg_prev_lp) > STOCK_GUARD_STEP_JUMP_M:
+            self._sg_jump_block_until[0] = now + STOCK_GUARD_STEP_SETTLE_SEC
+          self._sg_prev_lp = float(lp)
+        else:
+          self._sg_prev_lp = None
+        if rv and isinstance(rp, (int, float)) and math.isfinite(rp):
+          if self._sg_prev_rp is not None and abs(float(rp) - self._sg_prev_rp) > STOCK_GUARD_STEP_JUMP_M:
+            self._sg_jump_block_until[1] = now + STOCK_GUARD_STEP_SETTLE_SEC
+          self._sg_prev_rp = float(rp)
+        else:
+          self._sg_prev_rp = None
+      if bool(getattr(car_state, "steeringPressed", False)):
+        self._sg_sp_holdoff_until = now + STOCK_GUARD_SP_HOLDOFF_SEC
+
     enabled, min_lane, min_edge, gain = self._read_settings()
-    if not enabled or gain <= 0.0:
+    stock_guard_enabled = self._read_stock_guard_enabled()
+    if (not enabled or gain <= 0.0) and not stock_guard_enabled:
       self.left_active = False
       self.right_active = False
       self._correction_active = False
+      self._clear_stock_agreement()
+      self._reset_stock_guard()
       return 0.0
-    # 차선변경 중에는 선을 넘는 것이 의도된 동작이므로 보정하지 않는다.
-    # 차선변경이 끝난 뒤에도 홀드오프(2초) 동안은 보정하지 않는다. desire/
-    # laneChangeState가 꺼지는 시점은 타이머 기준이라 차가 새 차선에 안착하기
-    # 전일 수 있고, 그때 큰 위반이 남아 있으면 보정이 0에서 최대까지 단번에
-    # 뛰며 차를 확 틀어버리기 때문이다. 홀드오프 타이머는 차선변경 중 매
-    # 사이클 갱신되므로, 종료 시점부터 정확히 홀드오프 시간만큼 유지된다.
-    now = time.monotonic()
     if lane_changing:
       self.left_active = False
       self.right_active = False
       self._correction_active = False
+      self._clear_stock_agreement()
+      self._reset_stock_guard()
       self._lane_change_holdoff_until = now + CLAMP_STEER_LANE_CHANGE_HOLDOFF_SEC
       return 0.0
     if now < self._lane_change_holdoff_until:
       self._correction_active = False
+      self._reset_stock_guard()
+      return 0.0
+    if car_state is not None and (bool(getattr(car_state, "steeringPressed", False)) or now < self._sg_sp_holdoff_until):
+      self._correction_active = False
+      self._reset_stock_guard()
       return 0.0
     # 저속 페이드인: 5km/h 이하 0, 10km/h 이상 100% (경로 클램프와 동일 구간)
     strength = float(np.interp(v_ego * 3.6, [5.0, 10.0], [0.0, 1.0]))
     if strength <= 0.0:
       self._correction_active = False
+      self._reset_stock_guard()
       return 0.0
     try:
-      return self._compute(md, v_ego, min_lane, min_edge, gain, strength)
+      kappa_model = 0.0
+      if enabled and gain > 0.0:
+        kappa_model = self._compute(md, v_ego, min_lane, min_edge, gain, strength, car_state=car_state)
+      else:
+        self._correction_active = False
+      kappa_stock = 0.0
+      if stock_guard_enabled and car_state is not None:
+        kappa_stock = self._compute_stock_fallback(md, v_ego, min_lane, gain, car_state, now, dt,
+                                                   avoidance_active=avoidance_active)
+      else:
+        self._reset_stock_guard()
+      if kappa_stock != 0.0:
+        self.stock_fallback_active = True
+        if kappa_model != 0.0 and kappa_model * kappa_stock > 0.0:
+          return kappa_stock if abs(kappa_stock) >= abs(kappa_model) else kappa_model
+        return kappa_stock
+      return kappa_model
     except Exception:
       self._correction_active = False
+      self._reset_stock_guard()
       return 0.0
 
-  def _compute(self, md, v_ego, min_lane, min_edge, gain, strength):
+  def _compute_stock_fallback(self, md, v_ego, min_lane, gain, car_state, now, dt, *, avoidance_active=False):
+    """Step 52: 순정 카메라 차선이탈 보정 (K8RmtAStockLaneGuard).
+    모델 붕괴(저신뢰·고표준편차·5m 유령 차선) 시에만 K8 순정 0x1B5로
+    Mode A(경계 이탈 방어) + Mode B(양측 비포화 시 약한 중앙 유지)를 단조 합성한다."""
+    v_kph = v_ego * 3.6
+    spd_fade = float(np.interp(v_kph, [25.0, 35.0], [0.0, 1.0]))
+    if spd_fade <= 0.0:
+      self._reset_stock_guard()
+      return 0.0
+    lane_lines = md.laneLines
+    if (len(lane_lines) < 3 or len(lane_lines[1].y) < 1 or len(lane_lines[2].y) < 1
+        or len(md.laneLineProbs) < 3 or len(md.position.x) < 2 or len(md.position.y) < 2):
+      self._reset_stock_guard()
+      return 0.0
+
+    p_l = float(md.laneLineProbs[1])
+    p_r = float(md.laneLineProbs[2])
+    stds = getattr(md, "laneLineStds", None)
+    std_l = float(stds[1]) if stds is not None and len(stds) >= 3 else 0.15
+    std_r = float(stds[2]) if stds is not None and len(stds) >= 3 else 0.15
+    ly0 = float(lane_lines[1].y[0])
+    ry0 = float(lane_lines[2].y[0])
+    if not all(math.isfinite(x) for x in (p_l, p_r, std_l, std_r, ly0, ry0)):
+      self._reset_stock_guard()
+      return 0.0
+    mw = ry0 - ly0
+
+    stamp = int(getattr(car_state, "rmtaStockLaneMonoTime", 0) or 0)
+    model_ns = int(getattr(md, "timestampEof", 0) or 0)
+    stock_fresh = (stamp > 0 and (model_ns <= 0 or abs(stamp - model_ns) <= CLAMP_MODEL_MAX_AGE_NS))
+
+    lq = int(getattr(car_state, "rmtaStockLeftQual", 0) or 0)
+    rq = int(getattr(car_state, "rmtaStockRightQual", 0) or 0)
+    lldw = int(getattr(car_state, "rmtaStockLeftLdw", 0) or 0)
+    rldw = int(getattr(car_state, "rmtaStockRightLdw", 0) or 0)
+    lv = bool(getattr(car_state, "rmtaStockLeftValid", False))
+    rv = bool(getattr(car_state, "rmtaStockRightValid", False))
+    lsv = bool(getattr(car_state, "rmtaStockLeftShapeValid", False))
+    rsv = bool(getattr(car_state, "rmtaStockRightShapeValid", False))
+    lpos = float(getattr(car_state, "rmtaStockLeftPositionM", 0.0) or 0.0)
+    rpos = float(getattr(car_state, "rmtaStockRightPositionM", 0.0) or 0.0)
+    lhdg = float(getattr(car_state, "rmtaStockLeftHeadingRad", 0.0) or 0.0)
+    rhdg = float(getattr(car_state, "rmtaStockRightHeadingRad", 0.0) or 0.0)
+    lcurv = float(getattr(car_state, "rmtaStockLeftCurvatureInvM", 0.0) or 0.0)
+    rcurv = float(getattr(car_state, "rmtaStockRightCurvatureInvM", 0.0) or 0.0)
+    lsat = bool(getattr(car_state, "rmtaStockLeftSaturated", False))
+    rsat = bool(getattr(car_state, "rmtaStockRightSaturated", False))
+    fork_near = bool(getattr(car_state, "rmtaForkNearActive", False))
+    # 이전 빌드(Qual 필드 미전달) 호환: Valid=True인데 Qual==0이면 qual=3으로 간주하지 않고 보수적 2로 처리
+    if lv and lq == 0:
+      lq = 2
+    if rv and rq == 0:
+      rq = 2
+
+    l_unsat = (stock_fresh and now >= self._sg_jump_block_until[0] and lv and lsv
+               and lq in (2, 3) and (-1.98 < lpos < -0.10) and abs(lhdg) < 0.15)
+    r_unsat = (stock_fresh and now >= self._sg_jump_block_until[1] and rv and rsv
+               and rq in (2, 3) and (0.10 < rpos < 1.98) and abs(rhdg) < 0.15)
+    sw_ok = (2.7 <= (rpos - lpos) <= 4.1) if (l_unsat and r_unsat) else True
+    l_ok = l_unsat and (sw_ok if r_unsat else (lq == 3 and (rsat or abs(lpos) < 1.35)))
+    r_ok = r_unsat and (sw_ok if l_unsat else (rq == 3 and (lsat or abs(rpos) < 1.35)))
+
+    # Step 50의 안쪽 점프 양보(stock_out - model_out >= 0.55)와 정반대 방향(바깥 유령 차선)만 감지
+    out_l = l_ok and (not self._yield_lane[0]) and ((-ly0) - (-lpos) >= STOCK_GUARD_OUTWARD_DIFF_M)
+    out_r = r_ok and (not self._yield_lane[1]) and ((ry0) - (rpos) >= STOCK_GUARD_OUTWARD_DIFF_M)
+    self._sg_outward_s[0] = (self._sg_outward_s[0] + dt) if out_l else 0.0
+    self._sg_outward_s[1] = (self._sg_outward_s[1] + dt) if out_r else 0.0
+
+    wide_bad = (mw > 4.0 and (min(p_l, p_r) < 0.60 or max(std_l, std_r) > 0.35))
+    for idx, (p, st, oc) in enumerate(((p_l, std_l, self._sg_outward_s[0]), (p_r, std_r, self._sg_outward_s[1]))):
+      raw_bad = (p < 0.48 or st > 0.42 or wide_bad or oc >= STOCK_GUARD_OUTWARD_CONFIRM_SEC)
+      healthy = (p > 0.62 and st < 0.28 and mw < 3.85 and oc == 0.0)
+      if self._sg_bad_state[idx]:
+        if healthy:
+          self._sg_ok_hold_s[idx] += dt
+          if self._sg_ok_hold_s[idx] >= STOCK_GUARD_EXIT_SEC:
+            self._sg_bad_state[idx] = False
+            self._sg_ok_hold_s[idx] = 0.0
+            self._sg_bad_enter_s[idx] = 0.0
+        else:
+          self._sg_ok_hold_s[idx] = 0.0
+      else:
+        if raw_bad:
+          self._sg_bad_enter_s[idx] += dt
+          if self._sg_bad_enter_s[idx] >= STOCK_GUARD_ENTER_SEC or oc >= STOCK_GUARD_OUTWARD_CONFIRM_SEC:
+            self._sg_bad_state[idx] = True
+            self._sg_ok_hold_s[idx] = 0.0
+        else:
+          self._sg_bad_enter_s[idx] = 0.0
+
+    # 이중 실명 주의 알림 (고속 >= 65kph, 모델+0x1B5 동시 소실 누수 적분 2.0초, 15초 쿨다운)
+    if v_kph >= STOCK_GUARD_DUAL_BLIND_MIN_KPH and self._sg_bad_state[0] and self._sg_bad_state[1] and (not l_ok and not r_ok):
+      self._sg_db_accum_s += dt
+      if self._sg_db_accum_s >= STOCK_GUARD_DUAL_BLIND_ACCUM_SEC and now >= self._sg_db_cooldown_until:
+        self._sg_db_alert_until = now + 0.6
+        self._sg_db_cooldown_until = now + STOCK_GUARD_DUAL_BLIND_COOLDOWN_SEC
+        self._sg_db_accum_s = 0.0
+    else:
+      self._sg_db_accum_s = max(0.0, self._sg_db_accum_s - 0.5 * dt)
+    self.dual_blind_alert_active = (now < self._sg_db_alert_until)
+
+    lookahead = float(np.clip(v_ego * STOCK_GUARD_LOOKAHEAD_TIME,
+                              STOCK_GUARD_LOOKAHEAD_MIN, STOCK_GUARD_LOOKAHEAD_MAX))
+    path_y = float(np.interp(lookahead, md.position.x, md.position.y))
+    if not math.isfinite(path_y):
+      return 0.0
+
+    # Mode A: 순정 0x1B5 경계 이탈 방어
+    lo = -np.inf
+    if self._sg_bad_state[0] and l_ok:
+      s_ly = lpos + lhdg * lookahead + 0.5 * lcurv * (lookahead ** 2)
+      lo = s_ly + min_lane
+    hi = np.inf
+    if self._sg_bad_state[1] and r_ok:
+      s_ry = rpos + rhdg * lookahead + 0.5 * rcurv * (lookahead ** 2)
+      hi = s_ry - min_lane
+
+    k_a = 0.0
+    if math.isfinite(lo) or math.isfinite(hi):
+      target_y = (lo + hi) * 0.5 if (math.isfinite(lo) and math.isfinite(hi) and lo > hi) else float(np.clip(path_y, lo, hi))
+      viol = abs(target_y - path_y)
+      ldw_hit = ((self._sg_bad_state[0] and l_ok and lldw > 0 and abs(lpos) < 1.35)
+                 or (self._sg_bad_state[1] and r_ok and rldw > 0 and abs(rpos) < 1.35))
+      db_on = STOCK_GUARD_MODE_A_DEADBAND_LDW if ldw_hit else STOCK_GUARD_MODE_A_DEADBAND_ON
+      if self._sg_a_active:
+        if viol < STOCK_GUARD_MODE_A_DEADBAND_OFF:
+          self._sg_a_active = False
+      elif viol > db_on:
+        self._sg_a_active = True
+      if self._sg_a_active:
+        eff_gain = max(gain, STOCK_GUARD_MODE_A_GAIN_MIN)
+        y_corr = (target_y - path_y) * spd_fade
+        k_a = 2.0 * y_corr / (lookahead ** 2) * eff_gain
+        max_ka = min(STOCK_GUARD_MODE_A_MAX_LAT_ACCEL / max(v_ego, MIN_SPEED) ** 2, STOCK_GUARD_MODE_A_MAX_CURV)
+        k_a = float(np.clip(k_a, -max_ka, max_ka))
+    else:
+      self._sg_a_active = False
+
+    # Mode B: 심각한 모델 붕괴 + 양측 비포화 정상 폭일 때만 부드러운 중앙 유지 (대형차 회피/분기 확장부 제외)
+    severe_collapse = (min(p_l, p_r) < 0.45 or max(std_l, std_r) > 0.45 or wide_bad
+                       or self._sg_outward_s[0] >= STOCK_GUARD_OUTWARD_CONFIRM_SEC
+                       or self._sg_outward_s[1] >= STOCK_GUARD_OUTWARD_CONFIRM_SEC)
+    k_b = 0.0
+    if ((self._sg_bad_state[0] or self._sg_bad_state[1]) and severe_collapse
+        and l_unsat and r_unsat and sw_ok and (not avoidance_active) and (not fork_near)):
+      s_ly = lpos + lhdg * lookahead + 0.5 * lcurv * (lookahead ** 2)
+      s_ry = rpos + rhdg * lookahead + 0.5 * rcurv * (lookahead ** 2)
+      s_ctr = 0.5 * (s_ly + s_ry)
+      err_c = s_ctr - path_y
+      if self._sg_b_active:
+        if abs(err_c) < STOCK_GUARD_MODE_B_DEADBAND_OFF:
+          self._sg_b_active = False
+      elif abs(err_c) > STOCK_GUARD_MODE_B_DEADBAND_ON:
+        self._sg_b_active = True
+      if self._sg_b_active:
+        eff = math.copysign(max(0.0, abs(err_c) - STOCK_GUARD_MODE_B_DEADBAND_OFF), err_c) * spd_fade
+        k_b = 2.0 * eff / (lookahead ** 2) * STOCK_GUARD_MODE_B_GAIN
+        max_kb = min(STOCK_GUARD_MODE_B_MAX_LAT_ACCEL / max(v_ego, MIN_SPEED) ** 2, STOCK_GUARD_MODE_B_MAX_CURV)
+        k_b = float(np.clip(k_b, -max_kb, max_kb))
+    else:
+      self._sg_b_active = False
+
+    if k_a != 0.0 and k_b != 0.0:
+      if k_a * k_b > 0.0:
+        return k_a if abs(k_a) >= abs(k_b) else k_b
+      return k_a
+    return k_a if k_a != 0.0 else k_b
+
+  def _compute(self, md, v_ego, min_lane, min_edge, gain, strength, car_state=None):
     lane_lines = md.laneLines
     edges = md.roadEdges
     lines_ok = (len(lane_lines) >= 4 and len(lane_lines[1].y) >= 2
@@ -412,9 +818,11 @@ class ClampSteerCorrector:
         self.right_active = True
       elif r_prob < CLAMP_STEER_PROB_OFF:
         self.right_active = False
+      self._update_stock_context(md, lane_lines, l_prob, r_prob, car_state)
     else:
       self.left_active = False
       self.right_active = False
+      self._yield_lane = [False, False]
 
     # 룩어헤드 거리: 1초 앞 지점 (5~30m). 고속일수록 멀리 보고 미리 조향한다.
     lookahead = float(np.clip(v_ego * CLAMP_STEER_LOOKAHEAD_TIME,
@@ -423,10 +831,10 @@ class ClampSteerCorrector:
     if not math.isfinite(path_y):
       return 0.0
 
-    # 좌측 하한: 경로는 이 값보다 우측(+y)이어야 한다. 차선이 보이면 차선 기준,
+    # 좌측 하한: 경로는 이 값보다 우측(+y)이어야 한다. 차선이 보이면 차선 기준(단 0x1B5 충돌 양보 시 연석 폴백),
     # 안 보이면 도로경계 기준(연석 std가 작을 때만). 경로 클램프와 동일 로직.
     lo = -np.inf
-    if self.left_active:
+    if self.left_active and not self._yield_lane[0]:
       left_y = float(np.interp(lookahead, lane_lines[1].x, lane_lines[1].y))
       lo = left_y + min_lane
     elif edges_ok:
@@ -436,7 +844,7 @@ class ClampSteerCorrector:
         lo = left_edge_y + min_edge
     # 우측 하한: 경로는 이 값보다 좌측(-y)이어야 한다.
     hi = np.inf
-    if self.right_active:
+    if self.right_active and not self._yield_lane[1]:
       right_y = float(np.interp(lookahead, lane_lines[2].x, lane_lines[2].y))
       hi = right_y - min_lane
     elif edges_ok:
@@ -631,9 +1039,14 @@ class LaneCenterCorrector:
       gain = LANE_CENTER_GAIN_DEFAULT
     return bool(enabled), threshold, gain
 
-  def update(self, md, v_ego, lane_changing, *, avoidance=None):
+  def update(self, md, v_ego, lane_changing, *, avoidance=None, car_state=None, stock_fallback_active=False):
     """모델 곡률에 더할 곡률 보정(1/m)을 계산한다. 양수 = 우회전."""
-    kappa = self._update_impl(md, v_ego, lane_changing)
+    if stock_fallback_active:
+      self._reset_entry()
+      kappa = self._slew_limit(0.0)
+      self.last_correction = kappa
+      return kappa
+    kappa = self._update_impl(md, v_ego, lane_changing, car_state=car_state)
     if avoidance is not None and kappa * avoidance.side > 0.0:
       lookahead = float(np.clip(v_ego * LANE_CENTER_LOOKAHEAD_TIME,
                                 LANE_CENTER_LOOKAHEAD_MIN, LANE_CENTER_LOOKAHEAD_MAX))
@@ -656,7 +1069,18 @@ class LaneCenterCorrector:
     self._prev_kappa += float(np.clip(kappa - self._prev_kappa, -max_delta, max_delta))
     return self._prev_kappa
 
-  def _update_impl(self, md, v_ego, lane_changing):
+  def _read_stock_guard_enabled(self):
+    try:
+      v = self.params.get("K8RmtAStockLaneGuard", return_default=True)
+    except Exception:
+      return True
+    if v is None:
+      return True
+    if isinstance(v, str):
+      return v.strip().lower() in ("1", "true", "on", "yes")
+    return bool(v)
+
+  def _update_impl(self, md, v_ego, lane_changing, car_state=None):
     """update()의 본체. 보정 곡률만 계산한다."""
     self.last_correction = 0.0
     enabled, threshold, gain = self._read_settings()
@@ -690,12 +1114,12 @@ class LaneCenterCorrector:
       min_speed_kph = 0.0
     min_speed = min(max(min_speed_kph, 0.0), LANE_CENTER_MIN_SPEED_MAX_KPH) / 3.6
     try:
-      return self._compute(md, v_ego, threshold, gain, strength, speed_eligible=v_ego >= min_speed)
+      return self._compute(md, v_ego, threshold, gain, strength, speed_eligible=v_ego >= min_speed, car_state=car_state)
     except Exception:
       self._reset_entry()
       return 0.0
 
-  def _compute(self, md, v_ego, threshold, gain, strength, *, speed_eligible):
+  def _compute(self, md, v_ego, threshold, gain, strength, *, speed_eligible, car_state=None):
     lane_lines = md.laneLines
     lines_ok = (len(lane_lines) >= 4 and len(lane_lines[1].y) >= 2
                 and len(lane_lines[2].y) >= 2 and len(md.laneLineProbs) >= 3)
@@ -740,6 +1164,19 @@ class LaneCenterCorrector:
     if not speed_eligible or not (self.left_active and self.right_active):
       self._reset_entry()
       return 0.0
+    # Step 52: 순정 0x1B5 양측 비포화 정상 폭일 때 모델 중앙과 0.35m 이상 괴리되면 오인식 쏠림 방지를 위해 양보
+    if car_state is not None and self._read_stock_guard_enabled():
+      stamp_s = int(getattr(car_state, "rmtaStockLaneMonoTime", 0) or 0)
+      if stamp_s > 0 and (stamp <= 0 or abs(stamp_s - stamp) <= CLAMP_MODEL_MAX_AGE_NS):
+        if bool(getattr(car_state, "rmtaStockLeftValid", False)) and bool(getattr(car_state, "rmtaStockRightValid", False)):
+          lp_s = float(getattr(car_state, "rmtaStockLeftPositionM", 0.0) or 0.0)
+          rp_s = float(getattr(car_state, "rmtaStockRightPositionM", 0.0) or 0.0)
+          if -1.98 < lp_s < -0.10 and 0.10 < rp_s < 1.98 and 2.7 <= (rp_s - lp_s) <= 4.1:
+            mdl_ctr_0 = 0.5 * (float(lane_lines[1].y[0]) + float(lane_lines[2].y[0]))
+            stock_ctr_0 = 0.5 * (lp_s + rp_s)
+            if abs(mdl_ctr_0 - stock_ctr_0) > STOCK_GUARD_LC_AGREE_M:
+              self._reset_entry()
+              return 0.0
     offset = path_y - center_y  # 양수면 경로가 중앙보다 우측
     y_corr = -offset * strength * self._entry_scale(stamp, offset, threshold)
     if y_corr == 0.0:

@@ -243,6 +243,7 @@ class CarrotServ:
     self.k8StockCurveSpeedControl = self.params.get_int("K8StockCurveSpeedControl") == 1
     self.k8StockRampCurvePreview = self.params.get_int("K8StockRampCurvePreview") == 1
     self.k8RmtACurveSpeedControl = self.params.get_bool("K8RmtACurveSpeedControl")
+    self.k8RmtACornerSpeedControl = self.params.get_bool("K8RmtACornerSpeedControl")
     self.k8RmtAAutoOvertake = self.params.get_bool("K8RmtAAutoOvertake")
     self.k8PhantomBrakeFilter = self.params.get_bool("K8PhantomBrakeFilter")
     self.k8OvertakeAccelMargin = self.k8RmtAAutoOvertake and self.params.get_bool("K8OvertakeAccelMargin")
@@ -1397,7 +1398,7 @@ class CarrotServ:
     return None
 
   def update_navi(self, remote_ip, sm, pm, vturn_speed, coords, distances, route_speed, gps_service, *,
-                  stock_ramp_cap=None, stock_curve_cap=None, refresh_params=True):
+                  stock_ramp_cap=None, stock_curve_cap=None, rmta_corner_cap=None, rmta_corner_sharp=False, refresh_params=True):
 
     self.debugText = ""
     if refresh_params:
@@ -1493,11 +1494,14 @@ class CarrotServ:
     if vehicle_speed_camera_active:
       cam_lc = int(getattr(CS, "rmtaLinkClass", 0))
       cam_ghost_cap = 40.0 if cam_lc == 1 else (30.0 if cam_lc == 5 else 0.0)
+      rmta_cam_eff = float(getattr(CS, "rmtaEffectiveSpeedLimit", 0.0))
+      rmta_cam_cd = bool(getattr(CS, "rmtaForkCountdownActive", False)) and ((cam_lc == 1) or (cam_lc == 5 and rmta_cam_eff >= 80.0))
       rmta_phantom_cam_block = (
         self.k8PhantomBrakeFilter
         and cam_ghost_cap > 0.0
-        and float(getattr(CS, "rmtaEffectiveSpeedLimit", 0.0)) >= 70.0
+        and rmta_cam_eff >= 70.0
         and not (getattr(CS, "rmtaForkPairActive", False) and int(getattr(CS, "rmtaStubBranchType", 0)) == 0x49)
+        and not rmta_cam_cd
         and 0.0 < float(CS.speedLimit) <= cam_ghost_cap
         and v_ego_kph >= 65.0
       )
@@ -1568,7 +1572,7 @@ class CarrotServ:
       (vehicle_section_zone_speed, "hda_section"),
       (limit_speed, "road"),
     ]
-    if self.turnSpeedControlMode in [1,2]:
+    if self.turnSpeedControlMode in [1,2] and not getattr(self, "k8RmtACornerSpeedControl", False):
       speed_n_sources.append((max(abs(vturn_speed), self.autoCurveSpeedLowerLimit), "vturn"))
 
     route_speed = max(route_speed * self.mapTurnSpeedFactor, self.autoCurveSpeedLowerLimit)
@@ -1591,13 +1595,18 @@ class CarrotServ:
     elif rmta_lc not in (1, 5):
       self._rmta_link5_expressway_seen = False
     rmta_fork_road_ok = (rmta_lc == 1) or (rmta_lc == 5 and (rmta_eff >= 80.0 or (self._rmta_link5_expressway_seen and rmta_eff >= 60.0)))
+    # Step 50: Frwinfo==0 구간에서도 0x4BF 350m 카운트다운은 고속도로(LinkClass=1) 및 80km/h+ 전용도로(LinkClass=5, 70km/h 시내간선 s36~s38 차단)에서만 활성
+    rmta_fork_countdown_ok = bool(getattr(CS, "rmtaForkCountdownActive", False)) and ((rmta_lc == 1) or (rmta_lc == 5 and rmta_eff >= 80.0))
     rmta_fork_gate = (
       self.k8RmtACurveSpeedControl and CS is not None and not (CS.gasPressed or CS.brakePressed)
       and not getattr(CS, "rmtaNaviToll", False)
-      and rmta_fork_road_ok
-      and getattr(CS, "rmtaForkPairActive", False)
-      and int(getattr(CS, "rmtaStubBranchType", 0)) == 0x49
-      and int(getattr(CS, "rmtaForkType", 0)) == 2
+      and (
+        (rmta_fork_road_ok
+         and getattr(CS, "rmtaForkPairActive", False)
+         and int(getattr(CS, "rmtaStubBranchType", 0)) == 0x49
+         and int(getattr(CS, "rmtaForkType", 0)) == 2)
+        or rmta_fork_countdown_ok
+      )
     )
     v_cruise_ref = self._rmta_v_cruise_kph(CS, base_spd)
     if (stock_curve_cap is not None and math.isfinite(stock_curve_cap) and 0 < stock_curve_cap < 250
@@ -1626,12 +1635,20 @@ class CarrotServ:
       fork_coast_cap = max(70.0, fork_ref_spd - 15.0, self.autoCurveSpeedLowerLimit)
       speed_n_sources.append((fork_coast_cap, "rmta_fork"))
 
+    # rmtA Exp Toggle 5 (Step 54): K8RmtACornerSpeedControl (3-layer vision corner speed control; placed after base_spd to prevent rmta_fork double-subtraction)
+    if (getattr(self, "k8RmtACornerSpeedControl", False)
+        and rmta_corner_cap is not None and math.isfinite(rmta_corner_cap) and 0.0 < rmta_corner_cap < 249.5):
+      speed_n_sources.append((float(rmta_corner_cap), "rmta_curve"))
+
     desired_speed, source = min(speed_n_sources, key=lambda x: x[0])
-    self._set_rmta_curve_decel_shm(bool(self.k8RmtACurveSpeedControl and source == "hda_curve"))
+    self._set_rmta_curve_decel_shm(bool(
+      (self.k8RmtACurveSpeedControl and source == "hda_curve")
+      or (getattr(self, "k8RmtACornerSpeedControl", False) and rmta_corner_sharp and source == "rmta_curve")
+    ))
 
     # rmtA Exp Toggle 2: K8OvertakeAccelMargin (+14 km/h from laneChangeStarting; strictly blocked on curve/ramp/fork/toll/camera)
     if (self.k8OvertakeAccelMargin and CS is not None and not CS.brakePressed
-        and source not in ("vturn", "route", "hda_ramp", "hda_curve", "rmta_fork", "cam", "sdi", "rear_cam", "hda", "hda_section", "school")
+        and source not in ("vturn", "rmta_curve", "route", "hda_ramp", "hda_curve", "rmta_fork", "cam", "sdi", "rear_cam", "hda", "hda_section", "school")
         and self.xSpdType < 0 and self.nSdiBlockType < 0 and self.nSdiPlusBlockType < 0):
       rmta_ot_active = False
       try:
@@ -1641,7 +1658,7 @@ class CarrotServ:
             rmta_ot_active = (fp.read(1) == "1")
       except OSError:
         rmta_ot_active = False
-      if rmta_ot_active and not getattr(CS, "rmtaForkPairActive", False) and not getattr(CS, "rmtaNaviToll", False):
+      if rmta_ot_active and not getattr(CS, "rmtaForkPairActive", False) and not rmta_fork_countdown_ok and not getattr(CS, "rmtaNaviToll", False):
         base_ot_spd = desired_speed
         desired_speed = desired_speed + 14.0
         if stock_curve_cap is not None and math.isfinite(stock_curve_cap) and 0 < stock_curve_cap < 250:

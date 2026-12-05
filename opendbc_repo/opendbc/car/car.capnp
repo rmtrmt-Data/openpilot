@@ -314,6 +314,25 @@ struct CarState {
   rmtaMergeStabilizing @130 :Bool;
   rmtaEffectiveSpeedLimit @131 :Float32;
   rmtaTunnelHold @132 :Bool;
+  rmtaForkCountdownActive @133 :Bool;
+  rmtaStockLaneMonoTime @134 :UInt64;
+  rmtaStockLeftValid @135 :Bool;
+  rmtaStockLeftPositionM @136 :Float32;
+  rmtaStockLeftShapeValid @137 :Bool;
+  rmtaStockLeftHeadingRad @138 :Float32;
+  rmtaStockLeftCurvatureInvM @139 :Float32;
+  rmtaStockRightValid @140 :Bool;
+  rmtaStockRightPositionM @141 :Float32;
+  rmtaStockRightShapeValid @142 :Bool;
+  rmtaStockRightHeadingRad @143 :Float32;
+  rmtaStockRightCurvatureInvM @144 :Float32;
+  rmtaStockLeftQual @145 :UInt8;
+  rmtaStockRightQual @146 :UInt8;
+  rmtaStockLeftLdw @147 :UInt8;
+  rmtaStockRightLdw @148 :UInt8;
+  rmtaStockLeftSaturated @149 :Bool;
+  rmtaStockRightSaturated @150 :Bool;
+  rmtaForkNearActive @151 :Bool;
 
   struct K8DisplayIcon {
     zone @0 :UInt8; # 0 front, 1 alternate front, 2 left front, 3 right front, 4 left rear, 5 right rear

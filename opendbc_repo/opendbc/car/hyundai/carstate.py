@@ -397,6 +397,13 @@ class CarState(CarStateBase):
     self.rmta_merge_stub_until = 0.0
     self.rmta_4b9_last_ts = 0
     self.rmta_4bf_last_ts = 0
+    self.rmta_4b4_last_ts = 0
+    self.rmta_4b4_last_alive_s = -1e9
+    self.rmta_4b4_seen = False
+    self.rmta_odometer_m = 0.0
+    self.rmta_fork_target_odom_m = None
+    self.rmta_1b5_last_counter = None
+    self.rmta_1b5_rx_ns = 0
 
   def _get_legacy_cruise_buttons(self, cp):
     if self.CRUISE_BUTTON_LFA and cp.vl["CRUISE_BUTTON_LFA"]["CruiseSwLfa"] > 0:
@@ -1483,6 +1490,7 @@ class CarState(CarStateBase):
     self.rmta_phantom_brake_filter = self.op_params.get_bool("K8PhantomBrakeFilter")
     self.rmta_any_enabled = (
       self.op_params.get_bool("K8RmtACurveSpeedControl") or
+      self.op_params.get_bool("K8RmtACornerSpeedControl") or
       self.op_params.get_bool("K8RmtAJunctionLaneChange") or
       self.op_params.get_bool("K8RmtAAutoOvertake") or
       self.rmta_phantom_brake_filter or
@@ -1517,12 +1525,33 @@ class CarState(CarStateBase):
       if self.rmta_toll_post_s >= 15.0 and self.rmta_toll_post_dist_m >= 300.0:
         self.rmta_toll_active = False
 
+    gear_str = str(getattr(ret, "gearShifter", "drive"))
+    if gear_str in ("reverse", "park", "unknown"):
+      self.rmta_fork_target_odom_m = None
+    else:
+      self.rmta_odometer_m += max(0.0, float(ret.vEgo)) * DT_CTRL
+
     if self.rmta_prev_link_class == 2 and link_class in (1, 5):
       self.rmta_merge_stabilize_until = now + 6.0
     if link_class == 2:
       self.rmta_fork_pair_until = 0.0
       self.rmta_exit_stub_until = 0.0
+      self.rmta_fork_target_odom_m = None
     self.rmta_prev_link_class = link_class
+
+    # Step 50 (4cea2d0): 0x4B4 ADASIS Position heartbeat (10Hz, path&31==8, offset!=8191)
+    # 0x4B4가 살아 있으면 경로 활성(rmta_route_state==1)을 240s까지 안전하게 연장하고, 2.5s 침묵 시 즉시 해제
+    dat_4b4 = cp.dat.get(0x4B4, b"")
+    ts_4b4 = self._vehicle_navi_message_timestamp(cp, "NEW_MSG_4B4")
+    if ts_4b4 > self.rmta_4b4_last_ts:
+      self.rmta_4b4_last_ts = ts_4b4
+      if len(dat_4b4) == 8 and dat_4b4 != b"\xff" * 8:
+        bits_4b4 = int.from_bytes(dat_4b4, "little")
+        off_4b4 = bits_4b4 & 0x1FFF
+        path_4b4 = (bits_4b4 >> 13) & 0x3F
+        if off_4b4 != 8191 and (path_4b4 & 31) == 8:
+          self.rmta_4b4_last_alive_s = now
+          self.rmta_4b4_seen = True
 
     # rmtA: 0x4B9 경로 상태 독립 추적 (VehicleNaviCanControl=1에서도 0xFF*8 패딩 무시)
     dat_4b9 = cp.dat.get(0x4B9, b"")
@@ -1548,9 +1577,27 @@ class CarState(CarStateBase):
         self.rmta_route_state_ts = now
         if calc_route != 1:
           self.rmta_exit_stub_until = 0.0
-    elif self.rmta_route_state == 1 and (now - self.rmta_route_state_ts) > 90.0:
-      self.rmta_route_state = 0
-      self.rmta_exit_stub_until = 0.0
+          self.rmta_fork_target_odom_m = None
+    elif self.rmta_route_state == 1:
+      route_age = now - self.rmta_route_state_ts
+      if self.rmta_4b4_seen:
+        # 0x4B4 하트비트가 확인된 K8 실차: 하트비트 2.5s 단절 또는 240s 경과 시 경로 해제
+        if (now - self.rmta_4b4_last_alive_s) > 2.5 or route_age > 240.0:
+          self.rmta_route_state = 0
+          self.rmta_exit_stub_until = 0.0
+          self.rmta_fork_target_odom_m = None
+      elif route_age > 90.0:
+        self.rmta_route_state = 0
+        self.rmta_exit_stub_until = 0.0
+        self.rmta_fork_target_odom_m = None
+
+    countdown_rem_m = (self.rmta_fork_target_odom_m - self.rmta_odometer_m) if self.rmta_fork_target_odom_m is not None else None
+    countdown_lock = (
+      countdown_rem_m is not None
+      and -25.0 <= countdown_rem_m <= 350.0
+      and self.rmta_route_state == 1
+      and link_class in (1, 5)
+    )
 
     dat_4bf = cp.dat.get(0x4BF, b"")
     ts_4bf = self._vehicle_navi_message_timestamp(cp, "NEW_MSG_4BF")
@@ -1559,11 +1606,18 @@ class CarState(CarStateBase):
       if len(dat_4bf) == 8 and dat_4bf != b"\xff" * 8:
         self.rmta_fork_4bf_ts = now
         raw_b3 = dat_4bf[3]
-        exit_latched = (now < self.rmta_exit_stub_until and fork_type == 2 and self.rmta_stub_branch_type == 0x49)
+        exit_latched = ((now < self.rmta_exit_stub_until and fork_type == 2) or countdown_lock) and self.rmta_stub_branch_type == 0x49
         if raw_b3 in (0x49, 0xA9):
+          bits_4bf = int.from_bytes(dat_4bf, "little")
+          off_4bf_m = bits_4bf & 0x1FFF
           ang_s8 = dat_4bf[5] if dat_4bf[5] < 128 else (dat_4bf[5] - 256)
+          # Step 50: 우측 진출 스텁(0x49/0xA9, ang>=+8, 50~2500m) 오도미터 카운트다운 앵커링
+          if self.rmta_route_state == 1 and ang_s8 >= 8 and 50 <= off_4bf_m <= 2500 and link_class in (1, 5):
+            new_target = self.rmta_odometer_m + float(off_4bf_m)
+            if self.rmta_fork_target_odom_m is None or new_target < self.rmta_fork_target_odom_m + 50.0:
+              self.rmta_fork_target_odom_m = new_target
           # 0x49(고속도로)/0xA9(국도전용도로 LinkClass=5) 진출 스텁 + 비패딩 0x4B9 경로 활성(rmta_route_state==1) + 우측 분기 각도(>=+5) -> 0x49 통일
-          # 진출 확정 후 직진 후속 스텁(예: ang=+3)은 Frwinfo==2 분기 구간 내 0x49 래치를 지우지 않음
+          # 진출 확정 또는 350m 카운트다운 중 직진/좌측 후속 스텁(예: ang=-12)은 0x49 래치를 지우지 않음
           if self.rmta_route_state == 1 and ang_s8 >= 5:
             self.rmta_stub_branch_type = 0x49
             self.rmta_exit_stub_until = now + 8.0
@@ -1576,6 +1630,18 @@ class CarState(CarStateBase):
               self.rmta_stub_branch_type = 0x01
         elif not exit_latched:
           self.rmta_stub_branch_type = raw_b3
+
+    # Step 50: 350m 오도미터 카운트다운 판정 (-25m ~ 350m 활성, 통과 후 -25m 미만 자동 해제)
+    fork_countdown_active = False
+    fork_near_active = False
+    if self.rmta_fork_target_odom_m is not None:
+      rem_m = self.rmta_fork_target_odom_m - self.rmta_odometer_m
+      if rem_m < -25.0 or self.rmta_route_state != 1 or link_class not in (1, 5):
+        self.rmta_fork_target_odom_m = None
+      elif -25.0 <= rem_m <= 350.0:
+        fork_countdown_active = True
+        fork_near_active = (rem_m <= 100.0)
+        self.rmta_stub_branch_type = 0x49
 
     if link_class != 2 and abs(self.rmta_fork_4b9_ts - self.rmta_fork_4bf_ts) <= 1.2 and (now - max(self.rmta_fork_4b9_ts, self.rmta_fork_4bf_ts)) <= 1.2:
       self.rmta_fork_pair_until = now + 6.0
@@ -1624,6 +1690,61 @@ class CarState(CarStateBase):
     ret.rmtaStubBranchType = self.rmta_stub_branch_type
     ret.rmtaMergeStabilizing = now < self.rmta_merge_stabilize_until
     ret.rmtaEffectiveSpeedLimit = float(self.rmta_eff_speed_limit_kph)
+    ret.rmtaForkCountdownActive = bool(fork_countdown_active)
+    ret.rmtaForkNearActive = bool(fork_near_active)
+
+  def _update_k8_stock_lane_1b5(self, cp, ret):
+    """Step 50 (676b7b4+5629910): Decode K8 PE CCNC_0x1B5 (Bus 0, 20Hz) stock camera lane geometry.
+    Always runs on K8 regardless of rmtA toggles so ClampSteerCorrector gets 0m+10m protection."""
+    vl_1b5 = cp.vl.get("CCNC_0x1B5")
+    if not vl_1b5:
+      return
+    ts_1b5 = self._vehicle_navi_message_timestamp(cp, "CCNC_0x1B5")
+    now_ns = int(getattr(cp, "_last_update_nanos", 0) or 0)
+    if ts_1b5 <= 0:
+      return
+    counter = int(vl_1b5.get("COUNTER", -1))
+    if counter != self.rmta_1b5_last_counter:
+      self.rmta_1b5_last_counter = counter
+      self.rmta_1b5_rx_ns = ts_1b5
+    if self.rmta_1b5_rx_ns <= 0:
+      return
+    if now_ns > 0 and not (0 <= now_ns - self.rmta_1b5_rx_ns <= 150_000_000):
+      return
+    sat_p = 511.0 * 0.0039625
+    sat_h = 511.0 * 0.000976563
+    sat_c = 32767.0 * 1e-6
+    ret.rmtaStockLaneMonoTime = int(self.rmta_1b5_rx_ns)
+    lq = int(vl_1b5.get("LEFT_QUAL", 0))
+    lldw = int(vl_1b5.get("LEFT_LDW", 0))
+    lp = float(vl_1b5.get("LEFT_POSITION", 0.0))
+    lh = float(vl_1b5.get("LEFT_HEADING", 0.0))
+    lc = float(vl_1b5.get("LEFT_CURVATURE", 0.0))
+    ret.rmtaStockLeftQual = max(0, min(7, lq))
+    ret.rmtaStockLeftLdw = max(0, min(3, lldw))
+    ret.rmtaStockLeftSaturated = bool(lq in (2, 3) and math.isfinite(lp) and lp <= -1.98)
+    if lq in (2, 3) and math.isfinite(lp) and -sat_p < lp < 0.0:
+      ret.rmtaStockLeftValid = True
+      ret.rmtaStockLeftPositionM = lp
+      if math.isfinite(lh) and math.isfinite(lc) and abs(lh) < sat_h and abs(lc) < sat_c:
+        ret.rmtaStockLeftShapeValid = True
+        ret.rmtaStockLeftHeadingRad = lh
+        ret.rmtaStockLeftCurvatureInvM = lc
+    rq = int(vl_1b5.get("RIGHT_QUAL", 0))
+    rldw = int(vl_1b5.get("RIGHT_LDW", 0))
+    rp = float(vl_1b5.get("RIGHT_POSITION", 0.0))
+    rh = float(vl_1b5.get("RIGHT_HEADING", 0.0))
+    rc = float(vl_1b5.get("RIGHT_CURVATURE", 0.0))
+    ret.rmtaStockRightQual = max(0, min(7, rq))
+    ret.rmtaStockRightLdw = max(0, min(3, rldw))
+    ret.rmtaStockRightSaturated = bool(rq in (2, 3) and math.isfinite(rp) and rp >= 1.98)
+    if rq in (2, 3) and math.isfinite(rp) and 0.0 < rp < sat_p:
+      ret.rmtaStockRightValid = True
+      ret.rmtaStockRightPositionM = rp
+      if math.isfinite(rh) and math.isfinite(rc) and abs(rh) < sat_h and abs(rc) < sat_c:
+        ret.rmtaStockRightShapeValid = True
+        ret.rmtaStockRightHeadingRad = rh
+        ret.rmtaStockRightCurvatureInvM = rc
 
   def update_canfd(self, can_parsers) -> structs.CarState:
     cp = can_parsers[Bus.pt]
@@ -1958,8 +2079,10 @@ class CarState(CarStateBase):
 
     self.paddle_button_prev = paddle_button
 
-    if self.CP.carFingerprint == CAR.KIA_K8_HEV_1ST_GEN and self.rmta_any_enabled:
-      self._update_k8_rmta_signals(cp, ret)
+    if self.CP.carFingerprint == CAR.KIA_K8_HEV_1ST_GEN:
+      self._update_k8_stock_lane_1b5(cp, ret)
+      if self.rmta_any_enabled:
+        self._update_k8_rmta_signals(cp, ret)
 
     return ret
 
@@ -1989,6 +2112,10 @@ class CarState(CarStateBase):
       # Display-only while the signal is fleet-validated: checksum and freshness
       # gate the value without making a counter/alive fault disable controls.
       pt_parser._add_message(EV_MODE_STATUS_MSG, math.nan, ignore_counter=True)
+    if CP.carFingerprint == CAR.KIA_K8_HEV_1ST_GEN:
+      # Step 50 (676b7b4): Checksum-checked optional stock camera lane geometry (Bus 0, 20Hz);
+      # ignore_counter=True prevents missed frames from tripping CAN validity faults.
+      pt_parser._add_message("CCNC_0x1B5", math.nan, ignore_counter=True)
 
     return {
       Bus.pt: pt_parser,

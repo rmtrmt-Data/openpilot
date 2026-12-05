@@ -823,7 +823,8 @@
           "params": [
             "K8RmtACurveSpeedControl",
             "K8RmtAJunctionLaneChange",
-            "K8RmtAAutoOvertake"
+            "K8RmtAAutoOvertake",
+            "K8RmtAStockLaneGuard"
           ]
         },
         {
@@ -835,7 +836,8 @@
             "K8PhantomBrakeFilter",
             "K8OvertakeAccelMargin",
             "K8KeepRightLane1Return",
-            "K8LaneEndMergeAssist"
+            "K8LaneEndMergeAssist",
+            "K8RmtACornerSpeedControl"
           ]
         }
       ]
@@ -5605,6 +5607,42 @@
       "cgroup": "rmtA",
       "ctitle": "车道消失提前汇入辅助",
       "cdescr": "检测真实车道收窄消失时提前汇入，受阻则在终点前10米减速停车并请求接管。\n设置：默认关闭。护柱实线及夜间低置信度自动抑制，请谨慎测试。",
+      "min": 0,
+      "max": 1,
+      "default": 0,
+      "unit": 1,
+      "control": "toggle",
+      "risk": "high"
+    },
+    {
+      "group": "rmtA",
+      "name": "K8RmtAStockLaneGuard",
+      "title": "순정 카메라 차선이탈 보정",
+      "descr": "야간·빗길 등에서 모델 차선 인식이 무너질 때(신뢰도 저하·유령 차선) K8 순정 전방 카메라(0x1B5)로 차선 이탈을 부드럽게 방어하고 중앙 안착을 보조합니다. 맑은 주행·차선변경·네비 기동 시에는 개입하지 않으며, 양쪽 카메라가 모두 차선을 놓치면 주의 알림을 울립니다.",
+      "egroup": "RMTA",
+      "etitle": "Stock camera lane departure guard",
+      "edescr": "Uses the K8 stock front camera (0x1B5) as a fallback boundary clamp and gentle centering assist only when the driving model loses lane confidence or hallucinates wide lanes in rain/darkness. Yields during normal driving, lane changes, driver steering, and navigation maneuvers.",
+      "cgroup": "rmtA",
+      "ctitle": "原厂摄像头车道偏离修正",
+      "cdescr": "在夜间雨天等模型车道识别失效时，利用K8原厂前视摄像头(0x1B5)柔和防止车道偏离并辅助居中；正常行驶、变道及导航机动时自动让行。",
+      "min": 0,
+      "max": 1,
+      "default": 1,
+      "unit": 1,
+      "control": "toggle",
+      "risk": "low"
+    },
+    {
+      "group": "rmtA",
+      "name": "K8RmtACornerSpeedControl",
+      "title": "코너 감속 제어 고도화",
+      "descr": "내비 경로 유무와 무관하게 비전 3단 코너 감속(베테랑 균형형 1.68→1.90 m/s², K8+MPC 1.35초 지연보상, 원거리 35~125m 굽이 선행 감지 및 재가속 억제, 1차로 램프 사전 코스팅, 내리막 추가 마진, 소형 회전교차로 20km/h 선형 테이퍼·핸들각 45° 홀드)으로 기존 vturn을 대체합니다. 조향·레인모드 전환 및 순정 차선보정에는 영향을 주지 않으며, OFF 시 순정 ej와 100% 동일하게 동작합니다.",
+      "egroup": "RMTA",
+      "etitle": "Enhanced corner speed control",
+      "edescr": "Replaces stock vision vturn with a 3-layer veteran-balanced corner speed controller (1.68-1.90 m/s^2, K8 MPC lag compensation, far heading sweep anti-surge, 1-lane ramp pre-coast, downhill tight-curve margin, and roundabout 20 kph linear taper + steering-angle release hold). Works with or without navigation without affecting steering or lane-mode switching.",
+      "cgroup": "rmtA",
+      "ctitle": "弯道减速控制增强",
+      "cdescr": "无论是否开启导航，使用三层视觉弯道减速（1.68→1.90 m/s²、K8 MPC延迟补偿、远距35-125m弯道预检防加速、单车道匝道预滑行、下坡急弯余量及小型环岛20km/h线性下限与方向盘转角保持）替代原vturn，不影响转向及车道保持模式。",
       "min": 0,
       "max": 1,
       "default": 0,

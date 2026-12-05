@@ -213,11 +213,17 @@ class LongitudinalPlanner:
       base_vc_kph = self.v_cruise_kph
       carrot_man_rmta = get_carrot_man(sm)
       ext_des_kph = float(carrot_man_rmta.desiredSpeed) if carrot_man_rmta is not None else 250.0
+      rmta_lc_lp = int(getattr(cs_rmta, 'rmtaLinkClass', 0))
+      rmta_eff_lp = float(getattr(cs_rmta, 'rmtaEffectiveSpeedLimit', 0.0))
+      rmta_fork_cd_lp = bool(getattr(cs_rmta, 'rmtaForkCountdownActive', False)) and (
+        rmta_lc_lp == 1 or (rmta_lc_lp == 5 and rmta_eff_lp >= 80.0)
+      )
       cam_or_event_slow = (
         ext_des_kph < (v_cruise_kph - 1.0)
         or (carrot_man_rmta is not None and int(getattr(carrot_man_rmta, 'xSpdType', -1)) >= 0)
         or bool(getattr(cs_rmta, 'rmtaNaviToll', False))
         or bool(getattr(cs_rmta, 'rmtaForkPairActive', False))
+        or rmta_fork_cd_lp
       )
       ot_active_now = False
       try:

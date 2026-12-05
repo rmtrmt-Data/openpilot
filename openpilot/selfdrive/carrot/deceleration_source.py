@@ -25,6 +25,7 @@ DECELERATION_SOURCE_LABELS = {
   "school": "school",
   "gas": "gas",
   "vturn": "vturn",
+  "rmta_curve": "curve",
   "model": "model",
   "turn": "turn",
 }
