@@ -611,7 +611,8 @@ class ClampSteerCorrector:
     try:
       kappa_model = 0.0
       if enabled and gain > 0.0:
-        kappa_model = self._compute(md, v_ego, min_lane, min_edge, gain, strength, car_state=car_state)
+        kappa_model = self._compute(md, v_ego, min_lane, min_edge, gain, strength, car_state=car_state,
+                                    stock_guard_enabled=stock_guard_enabled)
       else:
         self._correction_active = False
       kappa_stock = 0.0
@@ -799,7 +800,7 @@ class ClampSteerCorrector:
       return k_a
     return k_a if k_a != 0.0 else k_b
 
-  def _compute(self, md, v_ego, min_lane, min_edge, gain, strength, car_state=None):
+  def _compute(self, md, v_ego, min_lane, min_edge, gain, strength, car_state=None, stock_guard_enabled=False):
     lane_lines = md.laneLines
     edges = md.roadEdges
     lines_ok = (len(lane_lines) >= 4 and len(lane_lines[1].y) >= 2
@@ -822,11 +823,14 @@ class ClampSteerCorrector:
         self.right_active = True
       elif r_prob < CLAMP_STEER_PROB_OFF:
         self.right_active = False
-      self._update_stock_context(md, lane_lines, l_prob, r_prob, car_state)
+      if stock_guard_enabled:
+        self._update_stock_context(md, lane_lines, l_prob, r_prob, car_state)
+      else:
+        self._clear_stock_agreement()
     else:
       self.left_active = False
       self.right_active = False
-      self._yield_lane = [False, False]
+      self._clear_stock_agreement()
 
     # 룩어헤드 거리: 1초 앞 지점 (5~30m). 고속일수록 멀리 보고 미리 조향한다.
     lookahead = float(np.clip(v_ego * CLAMP_STEER_LOOKAHEAD_TIME,

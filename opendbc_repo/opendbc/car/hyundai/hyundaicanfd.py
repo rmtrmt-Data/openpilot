@@ -969,6 +969,8 @@ def _dashed_lane_line(color, lane_line, car=None):
 
 def _apply_k8_hud_lane_styles(values, CS):
   """Step 50 (ee8223d): K8 HEV PE ccNC HUD/cluster dashed vs solid lane style from fresh CAM_0x362."""
+  if not bool(getattr(CS, "rmta_any_enabled", False)):
+    return
   if not getattr(CS.out, "canValid", False):
     return
   lanes = getattr(CS, "cam_0x362", None)

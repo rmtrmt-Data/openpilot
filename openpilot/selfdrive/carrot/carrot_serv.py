@@ -1335,8 +1335,10 @@ class CarrotServ:
     if self._rmta_curve_shm_last == val and (not active or (now_m - self._rmta_curve_shm_ts) < 0.25):
       return
     try:
-      with open("/dev/shm/rmta_curve_decel_active", "w", encoding="ascii") as fp:
+      tmp_p = "/dev/shm/rmta_curve_decel_active.tmp"
+      with open(tmp_p, "w", encoding="ascii") as fp:
         fp.write(val)
+      os.replace(tmp_p, "/dev/shm/rmta_curve_decel_active")
       self._rmta_curve_shm_last = val
       self._rmta_curve_shm_ts = now_m
     except OSError:

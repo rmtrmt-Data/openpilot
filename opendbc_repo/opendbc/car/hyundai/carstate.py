@@ -1497,7 +1497,8 @@ class CarState(CarStateBase):
       self.rmta_phantom_brake_filter or
       self.op_params.get_bool("K8OvertakeAccelMargin") or
       self.op_params.get_bool("K8KeepRightLane1Return") or
-      self.op_params.get_bool("K8LaneEndMergeAssist")
+      self.op_params.get_bool("K8LaneEndMergeAssist") or
+      self.op_params.get_bool("K8RmtAStockLaneGuard")
     )
 
   def _update_k8_rmta_signals(self, cp, ret):

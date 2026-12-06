@@ -9,19 +9,39 @@ ROAD_TIMEOUT = 10.0  # v2 JSON stream's advertised stale_timeout_ms
 CARSTATE_TIMEOUT = 2.0
 _PARAM_CACHE_TTL = 1.0
 
+# K8 LinkClass=5 expressway latch timeouts & Schmitt hysteresis (F14 audit fix)
+# - eff == 70 (real urban arterial / national road transition): release after 20.0s
+# - eff <= 60 (ramp-sign 40/50/60 misread or missing limit): cap at 65.0s (covers 60s SEG 53-54 misread without infinite latch)
+# - velocity hysteresis while latched on eff < 80: enter >= 72.0 kph, release <= 67.0 kph (zero 50ms chatter)
+LC5_EFF70_LATCH_TIMEOUT = 20.0
+LC5_LOW_EFF_LATCH_TIMEOUT = 65.0
+LC5_LATCH_V_ENTER_KPH = 72.0
+LC5_LATCH_V_EXIT_KPH = 67.0
+
 _params_instance = None
 _phantom_filter_cached = False
 _phantom_filter_cache_ts = -1e9
 
-# K8 LinkClass=5 expressway cruise latch state (protects against long eff=40 ramp-sign misreads while cruising >=65 kph)
+# K8 LinkClass=5 expressway cruise latch state
 _k8_lc5_expressway_latch = False
+_k8_lc5_low_eff_since = None
+_k8_lc5_latch_hold_active = False
 _k8_policy_prev_now = None
 
 
 def _reset_k8_policy_state():
-  global _k8_lc5_expressway_latch, _k8_policy_prev_now
+  global _k8_lc5_expressway_latch, _k8_lc5_low_eff_since, _k8_lc5_latch_hold_active, _k8_policy_prev_now
   _k8_lc5_expressway_latch = False
+  _k8_lc5_low_eff_since = None
+  _k8_lc5_latch_hold_active = False
   _k8_policy_prev_now = None
+
+
+def _clear_lc5_latch():
+  global _k8_lc5_expressway_latch, _k8_lc5_low_eff_since, _k8_lc5_latch_hold_active
+  _k8_lc5_expressway_latch = False
+  _k8_lc5_low_eff_since = None
+  _k8_lc5_latch_hold_active = False
 
 
 def _k8_phantom_filter_enabled(now: float) -> bool:
@@ -38,7 +58,7 @@ def _k8_phantom_filter_enabled(now: float) -> bool:
 
 
 def signal_detection_suspended(sm, now=None):
-  global _k8_lc5_expressway_latch, _k8_policy_prev_now
+  global _k8_lc5_expressway_latch, _k8_lc5_low_eff_since, _k8_lc5_latch_hold_active, _k8_policy_prev_now
   now = time.monotonic() if now is None else now
 
   # 1) External vNavi (carrotNavi) always has strict priority when connected & fresh.
@@ -66,14 +86,14 @@ def signal_detection_suspended(sm, now=None):
 
   try:
     if _k8_policy_prev_now is not None and (now < _k8_policy_prev_now or (now - _k8_policy_prev_now) > CARSTATE_TIMEOUT):
-      _k8_lc5_expressway_latch = False
+      _clear_lc5_latch()
     _k8_policy_prev_now = now
 
     if not (sm.seen['carState'] and sm.valid['carState'] and sm.alive['carState']):
-      _k8_lc5_expressway_latch = False
+      _clear_lc5_latch()
       return False
     if not (0 <= now - sm.recv_time['carState'] <= CARSTATE_TIMEOUT):
-      _k8_lc5_expressway_latch = False
+      _clear_lc5_latch()
       return False
 
     cs = sm['carState']
@@ -89,22 +109,39 @@ def signal_detection_suspended(sm, now=None):
     # LinkClass=1 (Highway): suspend signal detection except tollgate, brake, <60 kph, or leaving highway.
     # Do NOT drop on fcd/fk (avoids phantom stops 350m before IC/JC while rmta_fork slows 100->75 kph).
     if lc == 1:
-      _k8_lc5_expressway_latch = False
+      _clear_lc5_latch()
       return not (toll or brake or v_ego_kph < 60.0)
 
-    # LinkClass=5 (Expressway): require vk>=65 and (eff>=80 or expressway cruise latch >=72); drop immediately on <60/brake/toll/near-exit-decel.
+    # LinkClass=5 (Expressway): require vk>=65 and eff>=80, or bounded cruise latch with 72/67 kph hysteresis.
     if lc == 5:
       if toll or brake or v_ego_kph < 60.0 or near_decel:
-        _k8_lc5_expressway_latch = False
+        _clear_lc5_latch()
         return False
-      if eff >= 80.0 and v_ego_kph >= 65.0:
-        _k8_lc5_expressway_latch = True
-      if v_ego_kph >= 65.0 and (eff >= 80.0 or (_k8_lc5_expressway_latch and v_ego_kph >= 72.0)):
-        return True
+      if eff >= 80.0:
+        _k8_lc5_low_eff_since = None
+        if v_ego_kph >= 65.0:
+          _k8_lc5_expressway_latch = True
+          _k8_lc5_latch_hold_active = (v_ego_kph >= LC5_LATCH_V_EXIT_KPH)
+          return True
+        _k8_lc5_latch_hold_active = False
+        return False
+      # eff < 80.0 while latched: apply bounded timeout (20s for eff>=65/70kph road, 65s for eff<=60 ramp misread) + 72/67 hysteresis
+      if _k8_lc5_expressway_latch:
+        if _k8_lc5_low_eff_since is None:
+          _k8_lc5_low_eff_since = now
+        timeout_s = LC5_EFF70_LATCH_TIMEOUT if eff >= 65.0 else LC5_LOW_EFF_LATCH_TIMEOUT
+        if (now - _k8_lc5_low_eff_since) >= timeout_s:
+          _clear_lc5_latch()
+          return False
+        if v_ego_kph >= LC5_LATCH_V_ENTER_KPH:
+          _k8_lc5_latch_hold_active = True
+        elif v_ego_kph <= LC5_LATCH_V_EXIT_KPH:
+          _k8_lc5_latch_hold_active = False
+        return _k8_lc5_latch_hold_active and v_ego_kph >= 65.0
       return False
 
-    _k8_lc5_expressway_latch = False
+    _clear_lc5_latch()
     return False
   except (AttributeError, KeyError, TypeError):
-    _k8_lc5_expressway_latch = False
+    _clear_lc5_latch()
     return False

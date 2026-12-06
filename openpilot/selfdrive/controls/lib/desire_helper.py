@@ -502,8 +502,10 @@ class DesireHelper:
     if self._rmta_overtake_flag_written == val and (not active or (now_m - self._rmta_overtake_shm_ts) < 0.25):
       return
     try:
-      with open("/dev/shm/rmta_overtake_active", "w", encoding="ascii") as fp:
+      tmp_p = "/dev/shm/rmta_overtake_active.tmp"
+      with open(tmp_p, "w", encoding="ascii") as fp:
         fp.write(val)
+      os.replace(tmp_p, "/dev/shm/rmta_overtake_active")
       self._rmta_overtake_flag_written = val
       self._rmta_overtake_shm_ts = now_m
     except OSError:
@@ -630,15 +632,16 @@ class DesireHelper:
       blk_overtake = (not receding_sat) and (sat_s < 7.5)
       blk_urgent = (not receding_sat) and (sat_s < 4.5)
       return dist, vel_ema, zero_s, sat_s, rec_s, rec_sat_s, receding_sat, blk_overtake, blk_urgent
+    was_in_sat = (sat_s > 0.0)
     sat_s = 0.0
     rec_sat_s = 0.0
-    if 0.05 < prev_dist < 24.8:
-      inst_v = (dist - prev_dist) / DT_MDL
-      vel_ema = 0.15 * inst_v + 0.85 * vel_ema
-    elif prev_dist >= 24.8:
-      # Dropped cleanly below 24.4m hysteresis from saturation -> immediate approach velocity cue
+    if was_in_sat or prev_dist >= 24.8:
+      # Dropped cleanly below 24.4m hysteresis from saturation (incl. 24.4~24.7m exit) -> immediate approach velocity cue
       inst_v = (dist - prev_dist) / DT_MDL
       vel_ema = min(-0.5, 0.15 * inst_v)
+    elif 0.05 < prev_dist < 24.8:
+      inst_v = (dist - prev_dist) / DT_MDL
+      vel_ema = 0.15 * inst_v + 0.85 * vel_ema
     else:
       vel_ema = 0.0
     if dist >= 16.0 and vel_ema >= 0.5:
