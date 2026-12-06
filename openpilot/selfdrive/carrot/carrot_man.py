@@ -338,6 +338,7 @@ class CarrotMan:
 
     self.vision_curve_speed = VisionCurveSpeed()
     self.rmta_corner_speed = RmtaCornerSpeedController()
+    self._rmta_corner_error_logged = False
     self.carrot_curve_speed_params()
 
     self.is_running = True
@@ -605,6 +606,7 @@ class CarrotMan:
         traceback.print_exc()
         queue_carrot_exception_tmux_send("broadcast_version_info")
         time.sleep(1)
+        rk = Ratekeeper(20, print_delay_threshold=None)
 
 
   def _select_navigation_route(self, carrot_navi):
@@ -1471,19 +1473,28 @@ class CarrotMan:
   def rmta_corner_speed_cap(self, sm):
     if not getattr(self.carrot_serv, "k8RmtACornerSpeedControl", False):
       self.rmta_corner_speed.reset()
+      self._rmta_corner_error_logged = False
       return None, False
-    if not all(sm.alive[name] and sm.valid[name] for name in ('carState', 'modelV2')):
+    try:
+      if not all(sm.alive[name] and sm.valid[name] for name in ('carState', 'modelV2')):
+        return self.rmta_corner_speed.update_from_messages(
+          None, None, time.monotonic(),
+          sensitivity=self.autoCurveSpeedFactor,
+          lower_limit_kph=self.carrot_serv.autoCurveSpeedLowerLimit,
+        )
       return self.rmta_corner_speed.update_from_messages(
-        None, None, time.monotonic(),
+        sm['carState'], sm['modelV2'], time.monotonic(),
+        model_time=sm.logMonoTime['modelV2'],
         sensitivity=self.autoCurveSpeedFactor,
         lower_limit_kph=self.carrot_serv.autoCurveSpeedLowerLimit,
       )
-    return self.rmta_corner_speed.update_from_messages(
-      sm['carState'], sm['modelV2'], time.monotonic(),
-      model_time=sm.logMonoTime['modelV2'],
-      sensitivity=self.autoCurveSpeedFactor,
-      lower_limit_kph=self.carrot_serv.autoCurveSpeedLowerLimit,
-    )
+    except Exception:
+      if not getattr(self, "_rmta_corner_error_logged", False):
+        self._rmta_corner_error_logged = True
+        cloudlog.exception("rmta_corner_speed_cap failed; falling back to vturn")
+        traceback.print_exc()
+      self.rmta_corner_speed.reset()
+      return None, False
 
   def carrot_navi_thread(self):
     self.carrot_navi_tcp_server(7712)

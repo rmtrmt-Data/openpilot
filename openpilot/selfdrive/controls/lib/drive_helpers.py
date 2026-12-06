@@ -407,13 +407,17 @@ class ClampSteerCorrector:
     return bool(v)
 
   def _read_stock_guard_enabled(self):
-    """Step 52: K8RmtAStockLaneGuard 파라미터를 읽는다. 기본값 True."""
+    """Step 52: K8RmtAStockLaneGuard 파라미터를 읽는다. 기본값 False (순정 ej 보존)."""
     try:
-      v = self.params.get("K8RmtAStockLaneGuard", return_default=True)
+      if hasattr(self.params, "get_bool"):
+        return bool(self.params.get_bool("K8RmtAStockLaneGuard"))
+      v = self.params.get("K8RmtAStockLaneGuard", return_default=False)
     except Exception:
-      return True
+      return False
     if v is None:
-      return True
+      return False
+    if isinstance(v, bytes):
+      v = v.decode("utf-8", errors="ignore")
     if isinstance(v, str):
       return v.strip().lower() in ("1", "true", "on", "yes")
     return bool(v)
@@ -632,7 +636,7 @@ class ClampSteerCorrector:
     모델 붕괴(저신뢰·고표준편차·5m 유령 차선) 시에만 K8 순정 0x1B5로
     Mode A(경계 이탈 방어) + Mode B(양측 비포화 시 약한 중앙 유지)를 단조 합성한다."""
     v_kph = v_ego * 3.6
-    spd_fade = float(np.interp(v_kph, [25.0, 35.0], [0.0, 1.0]))
+    spd_fade = float(np.interp(v_kph, [45.0, 55.0], [0.0, 1.0]))
     if spd_fade <= 0.0:
       self._reset_stock_guard()
       return 0.0
@@ -1071,11 +1075,15 @@ class LaneCenterCorrector:
 
   def _read_stock_guard_enabled(self):
     try:
-      v = self.params.get("K8RmtAStockLaneGuard", return_default=True)
+      if hasattr(self.params, "get_bool"):
+        return bool(self.params.get_bool("K8RmtAStockLaneGuard"))
+      v = self.params.get("K8RmtAStockLaneGuard", return_default=False)
     except Exception:
-      return True
+      return False
     if v is None:
-      return True
+      return False
+    if isinstance(v, bytes):
+      v = v.decode("utf-8", errors="ignore")
     if isinstance(v, str):
       return v.strip().lower() in ("1", "true", "on", "yes")
     return bool(v)

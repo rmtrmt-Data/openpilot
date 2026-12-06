@@ -194,6 +194,7 @@ class CarrotPlanner:
     self.aChangeCostStarting = 10.0
 
     self.trafficLightDetectMode = 2 # 0: None, 1:Stop, 2:Stop&Go
+    self.k8PhantomBrakeFilter = self.params.get_bool("K8PhantomBrakeFilter")
     self.trafficState_carrot = 0
     self.carrot_stay_stop = False
 
@@ -234,6 +235,7 @@ class CarrotPlanner:
     if self.params_count == 10:
       self.myHighModeFactor = 1.2 #float(self.params.get_int("MyHighModeFactor")) / 100.
       self.trafficLightDetectMode = self.params.get_int("TrafficLightDetectMode") # 0: None, 1:Stop, 2:Stop&Go
+      self.k8PhantomBrakeFilter = self.params.get_bool("K8PhantomBrakeFilter")
     elif self.params_count == 20:
       self.tFollowGap1 = self.params.get_float("TFollowGap1") / 100.
       self.tFollowGap2 = self.params.get_float("TFollowGap2") / 100.
@@ -409,7 +411,13 @@ class CarrotPlanner:
     self.stopSignCount = self.stopSignCount + 1 if stopSign else 0
     self.startSignCount = self.startSignCount + 1 if startSign and not stopSign else 0
 
-    if self.stopSignCount * DT_MDL > 0.0:
+    # K8PhantomBrakeFilter=1: speed-proportional debounce against 1-frame backlit/bridge spikes (keep instant <45 kph or close <50m)
+    if self.k8PhantomBrakeFilter and v_ego_kph >= 45.0 and model_x >= 50.0:
+      min_stop_s = 0.35 if v_ego_kph >= 65.0 else 0.25
+      stop_confirmed = (self.stopSignCount * DT_MDL >= min_stop_s)
+    else:
+      stop_confirmed = (self.stopSignCount * DT_MDL > 0.0)
+    if stop_confirmed:
       self.trafficState = TrafficState.red
     elif self.startSignCount * DT_MDL > 0.2:
       self.trafficState = TrafficState.green

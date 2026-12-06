@@ -207,6 +207,7 @@ class LongitudinalPlanner:
     self.mpc.mode = carrot.mode
 
     # rmtA: K8OvertakeAccelMargin (+14km/h auto-overtake boost + -2.5km/h/s smooth coasting ramp-down on auto & manual overtake)
+    rmta_boost_or_coast_active = False
     if self.rmta_overtake_accel_margin:
       cs_rmta = sm['carState']
       v_ego_kph_rmta = v_ego * CV.MS_TO_KPH
@@ -257,8 +258,9 @@ class LongitudinalPlanner:
         self.v_cruise_kph = max(base_vc_kph, boost_kph)
         self._rmta_coast_kph = self.v_cruise_kph
       else:
-        # Start smooth coasting ramp-down on auto-overtake finish OR manual gas-pedal overtake lift-off
-        if (self._rmta_ot_active_prev and not ot_active_now) or (self._rmta_gas_pressed_prev and not cs_rmta.gasPressed):
+        # Start smooth coasting ramp-down on auto-overtake finish OR manual gas-pedal overtake lift-off (expressway/highway only for manual gas)
+        manual_gas_lift_ok = (self._rmta_gas_pressed_prev and not cs_rmta.gasPressed and rmta_lc_lp in (1, 5))
+        if (self._rmta_ot_active_prev and not ot_active_now) or manual_gas_lift_ok:
           if v_ego_kph_rmta > base_vc_kph + 2.0:
             self._rmta_coast_kph = max(self._rmta_coast_kph, min(V_CRUISE_MAX, v_ego_kph_rmta))
         if self._rmta_coast_kph > base_vc_kph:
@@ -269,6 +271,7 @@ class LongitudinalPlanner:
             self.v_cruise_kph = self._rmta_coast_kph
         else:
           self._rmta_coast_kph = 0.0
+      rmta_boost_or_coast_active = (self.v_cruise_kph > base_vc_kph) and (not cam_or_event_slow)
       self._rmta_ot_active_prev = ot_active_now
       self._rmta_gas_pressed_prev = bool(cs_rmta.gasPressed)
       self._rmta_v_cruise_user_prev = v_cruise_kph
@@ -293,6 +296,16 @@ class LongitudinalPlanner:
     reset_state = long_control_off if self.CP.openpilotLongitudinalControl else not sm['selfdriveState'].enabled
     # PCM cruise speed may be updated a few cycles later, check if initialized
     reset_state = reset_state or not v_cruise_initialized or carrot.soft_hold_active
+    # Sync K8OvertakeAccelMargin (+14 km/h boost & -2.5 km/h/s coast) into carrot.v_cruise (long_mpc.py:446 reads carrot.v_cruise)
+    if (rmta_boost_or_coast_active
+        and carrot.v_cruise > 0.0
+        and carrot.xState.name not in ('e2eStop', 'e2eStopped', 'e2eStopPrepare')
+        and carrot.soft_hold_active == 0
+        and carrot.user_stop_distance < 0
+        and not getattr(carrot, 'prepare_control_active', False)
+        and not force_slow_decel
+        and not reset_state):
+      carrot.v_cruise = max(carrot.v_cruise, v_cruise)
     if getattr(self, 'tesla_traffic_stop', None) is not None:
       self.update_tesla_traffic_stop(sm, carrot, reset_state)
       self.tesla_traffic_blended = self.mpc.mode == 'blended' and self.tesla_traffic_decision.active

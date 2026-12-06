@@ -1572,7 +1572,8 @@ class CarrotServ:
       (vehicle_section_zone_speed, "hda_section"),
       (limit_speed, "road"),
     ]
-    if self.turnSpeedControlMode in [1,2] and not getattr(self, "k8RmtACornerSpeedControl", False):
+    use_rmta_corner = bool(getattr(self, "k8RmtACornerSpeedControl", False)) and (rmta_corner_cap is not None)
+    if self.turnSpeedControlMode in [1,2] and not use_rmta_corner:
       speed_n_sources.append((max(abs(vturn_speed), self.autoCurveSpeedLowerLimit), "vturn"))
 
     route_speed = max(route_speed * self.mapTurnSpeedFactor, self.autoCurveSpeedLowerLimit)
@@ -1598,7 +1599,8 @@ class CarrotServ:
     # Step 50: Frwinfo==0 구간에서도 0x4BF 350m 카운트다운은 고속도로(LinkClass=1) 및 80km/h+ 전용도로(LinkClass=5, 70km/h 시내간선 s36~s38 차단)에서만 활성
     rmta_fork_countdown_ok = bool(getattr(CS, "rmtaForkCountdownActive", False)) and ((rmta_lc == 1) or (rmta_lc == 5 and rmta_eff >= 80.0))
     rmta_fork_gate = (
-      self.k8RmtACurveSpeedControl and CS is not None and not (CS.gasPressed or CS.brakePressed)
+      self.k8RmtACurveSpeedControl and not self.external_navigation_active
+      and CS is not None and not (CS.gasPressed or CS.brakePressed)
       and not getattr(CS, "rmtaNaviToll", False)
       and (
         (rmta_fork_road_ok
@@ -1648,7 +1650,7 @@ class CarrotServ:
 
     # rmtA Exp Toggle 2: K8OvertakeAccelMargin (+14 km/h from laneChangeStarting; strictly blocked on curve/ramp/fork/toll/camera)
     if (self.k8OvertakeAccelMargin and CS is not None and not CS.brakePressed
-        and source not in ("vturn", "rmta_curve", "route", "hda_ramp", "hda_curve", "rmta_fork", "cam", "sdi", "rear_cam", "hda", "hda_section", "school")
+        and source not in ("vturn", "rmta_curve", "route", "hda_ramp", "hda_curve", "rmta_fork", "cam", "sdi", "rear_cam", "hda", "hda_section", "school", "bump", "hda_bump")
         and self.xSpdType < 0 and self.nSdiBlockType < 0 and self.nSdiPlusBlockType < 0):
       rmta_ot_active = False
       try:

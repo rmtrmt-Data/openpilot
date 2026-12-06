@@ -386,6 +386,7 @@ class CarState(CarStateBase):
     self.rmta_fork_pair_until = 0.0
     self.rmta_stub_branch_type = 0
     self.rmta_prev_link_class = 0
+    self._rmta_lc1_to_5_zero_reset = False
     self.rmta_merge_stabilize_until = 0.0
     self.rmta_eff_speed_limit_kph = 0.0
     self.rmta_drop_pending_kph = 0.0
@@ -1537,6 +1538,10 @@ class CarState(CarStateBase):
       self.rmta_fork_pair_until = 0.0
       self.rmta_exit_stub_until = 0.0
       self.rmta_fork_target_odom_m = None
+    if self.rmta_prev_link_class == 1 and link_class == 5:
+      self._rmta_lc1_to_5_zero_reset = True
+    elif link_class != 5:
+      self._rmta_lc1_to_5_zero_reset = False
     self.rmta_prev_link_class = link_class
 
     # Step 50 (4cea2d0): 0x4B4 ADASIS Position heartbeat (10Hz, path&31==8, offset!=8191)
@@ -1673,14 +1678,16 @@ class CarState(CarStateBase):
       if raw_eff > 0:
         self.rmta_eff_speed_limit_kph = raw_eff
         self.rmta_zero_limit_since = None
-      elif link_class in (1, 5) and self.rmta_eff_speed_limit_kph > 0:
-        # K8 LinkClass=1/5(고속도로·22번국도 등) CAN 제한속도 0(미전송) 구간에서도 직전 유효 제한속도 유지
+        self._rmta_lc1_to_5_zero_reset = False
+      elif link_class in (1, 5) and self.rmta_eff_speed_limit_kph > 0 and not self._rmta_lc1_to_5_zero_reset:
+        # K8 LinkClass=1/5(고속도로·22번국도 등) CAN 제한속도 0(미전송) 구간에서도 직전 유효 제한속도 유지 (단 1->5 직결 진출 후 미전송 시 3s 타임아웃)
         self.rmta_zero_limit_since = None
       else:
         if self.rmta_zero_limit_since is None:
           self.rmta_zero_limit_since = now
         elif (now - self.rmta_zero_limit_since) >= 3.0 or link_class == 0:
           self.rmta_eff_speed_limit_kph = 0.0
+          self._rmta_lc1_to_5_zero_reset = False
 
     ret.rmtaLinkClass = link_class
     ret.rmtaForkType = fork_type

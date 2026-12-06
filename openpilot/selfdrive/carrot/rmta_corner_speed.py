@@ -57,6 +57,18 @@ POST_FORK_WINDOW_S = 15.0
 RAMP_COAST_TARGET_KPH = 60.0
 
 
+def _as_float_array(seq) -> np.ndarray:
+  """Convert sequence (including pycapnp _DynamicListReader which forbids slicing) to 1-D float ndarray."""
+  if seq is None:
+    return np.empty(0, dtype=float)
+  if isinstance(seq, np.ndarray):
+    return seq.astype(float, copy=False)
+  try:
+    return np.asarray(list(seq), dtype=float)
+  except (TypeError, ValueError):
+    return np.empty(0, dtype=float)
+
+
 class RmtaCornerSpeedController:
   """Veteran-balanced 3-layer vision corner speed controller for K8 HEV (rmtA Step 54)."""
 
@@ -145,9 +157,9 @@ class RmtaCornerSpeedController:
         pos_x=None, pos_y=None, pos_z=None, vel_x=None, yaw_z=None,
         v_ego=0.0, sensitivity=sensitivity, lower_limit_kph=lower_limit_kph,
       )
-    probs = getattr(model, "laneLineProbs", ())
-    o_l = float(probs[0]) if len(probs) >= 4 and math.isfinite(probs[0]) else 0.5
-    o_r = float(probs[3]) if len(probs) >= 4 and math.isfinite(probs[3]) else 0.5
+    probs = getattr(model, "laneLineProbs", None)
+    o_l = float(probs[0]) if probs is not None and len(probs) >= 4 and math.isfinite(float(probs[0])) else 0.5
+    o_r = float(probs[3]) if probs is not None and len(probs) >= 4 and math.isfinite(float(probs[3])) else 0.5
     meta = getattr(model, "meta", None)
     lc_raw = getattr(meta, "laneChangeState", 0) if meta is not None else 0
     lc_active = str(lc_raw) not in ("0", "off", "LaneChangeState.off")
@@ -266,7 +278,7 @@ class RmtaCornerSpeedController:
 
     new_model_frame = True
     if geom_valid:
-      stamp = now if model_time is None else model_time
+      stamp = now if (model_time is None or model_time <= 0) else model_time
       if self.last_model_time is not None and stamp <= self.last_model_time:
         new_model_frame = False
       else:
@@ -279,9 +291,9 @@ class RmtaCornerSpeedController:
     rotary_confirmed = False
 
     if geom_valid:
-      px_all = np.asarray(pos_x, dtype=float)
-      py_all = np.asarray(pos_y, dtype=float)
-      pz_all = np.asarray(pos_z, dtype=float)
+      px_all = _as_float_array(pos_x)
+      py_all = _as_float_array(pos_y)
+      pz_all = _as_float_array(pos_z)
       if np.all(np.isfinite(px_all)) and np.all(np.isfinite(py_all)) and np.all(np.isfinite(pz_all)):
         dist_all = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(np.vstack([px_all, py_all, pz_all]), axis=1), axis=0))]
         far_sweep_deg, _ = self._far_heading_sweep_deg(px_all, py_all, dist_all)
@@ -289,8 +301,8 @@ class RmtaCornerSpeedController:
         end = int(np.searchsorted(_T_IDXS, MAX_MODEL_TIME, side="right"))
         distance = dist_all[:end]
         pz = pz_all[:end]
-        vx = np.asarray(vel_x[:end], dtype=float)
-        wz = np.asarray(yaw_z[:end], dtype=float)
+        vx = _as_float_array(vel_x)[:end]
+        wz = _as_float_array(yaw_z)[:end]
 
         max_distance = min(MAX_PREVIEW_DISTANCE, max(35.0, v_ego * MAX_MODEL_TIME))
         valid = np.isfinite(vx) & np.isfinite(wz) & (vx >= MIN_MODEL_SPEED)
