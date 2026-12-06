@@ -405,6 +405,14 @@ class CarState(CarStateBase):
     self.rmta_fork_target_odom_m = None
     self.rmta_1b5_last_counter = None
     self.rmta_1b5_rx_ns = 0
+    self.rmta_4b9_fow_events = deque(maxlen=16)
+    self.rmta_4bf_fow_events = deque(maxlen=16)
+    self.rmta_fork_confirmed_exit = False
+    self.rmta_prev_fork_cd = False
+    self.rmta_post_fork_until = 0.0
+    self.rmta_post_fork_end_odom_m = 0.0
+    self.rmta_1fa_unconfirmed_since = None
+    self.rmta_prev_good_limit_kph = 0.0
 
   def _get_legacy_cruise_buttons(self, cp):
     if self.CRUISE_BUTTON_LFA and cp.vl["CRUISE_BUTTON_LFA"]["CruiseSwLfa"] > 0:
@@ -1491,7 +1499,6 @@ class CarState(CarStateBase):
     self.rmta_phantom_brake_filter = self.op_params.get_bool("K8PhantomBrakeFilter")
     self.rmta_any_enabled = (
       self.op_params.get_bool("K8RmtACurveSpeedControl") or
-      self.op_params.get_bool("K8RmtACornerSpeedControl") or
       self.op_params.get_bool("K8RmtAJunctionLaneChange") or
       self.op_params.get_bool("K8RmtAAutoOvertake") or
       self.rmta_phantom_brake_filter or
@@ -1533,6 +1540,10 @@ class CarState(CarStateBase):
     else:
       self.rmta_odometer_m += max(0.0, float(ret.vEgo)) * DT_CTRL
 
+    if self.rmta_prev_link_class == 2 and link_class != 2:
+      self.rmta_fork_confirmed_exit = False
+      self.rmta_post_fork_until = 0.0
+      self.rmta_post_fork_end_odom_m = 0.0
     if self.rmta_prev_link_class == 2 and link_class in (1, 5):
       self.rmta_merge_stabilize_until = now + 6.0
     if link_class == 2:
@@ -1563,27 +1574,36 @@ class CarState(CarStateBase):
     dat_4b9 = cp.dat.get(0x4B9, b"")
     ts_4b9 = self._vehicle_navi_message_timestamp(cp, "NEW_MSG_4B9")
     valid_4b9_raw = None
+    valid_4b9_bytes = None
     if ts_4b9 > self.rmta_4b9_last_ts:
       self.rmta_4b9_last_ts = ts_4b9
       if len(dat_4b9) == 8 and dat_4b9 != b"\xff" * 8:
         valid_4b9_raw = int.from_bytes(dat_4b9, "little")
+        valid_4b9_bytes = bytes(dat_4b9)
       elif "NEW_MSG_4B9" in getattr(cp, "vl_all", {}):
         batch_4b9 = cp.vl_all["NEW_MSG_4B9"]
         n_4b9 = len(batch_4b9.get("BYTE_1", ()))
         for idx in range(n_4b9 - 1, -1, -1):
           b_vals = [int(batch_4b9[f"BYTE_{i + 1}"][idx]) for i in range(8)]
           if any(v != 0xFF for v in b_vals):
-            valid_4b9_raw = sum(v << (i * 8) for i, v in enumerate(b_vals))
+            valid_4b9_bytes = bytes(b_vals)
+            valid_4b9_raw = int.from_bytes(valid_4b9_bytes, "little")
             break
     if valid_4b9_raw is not None:
       self.rmta_fork_4b9_ts = now
       calc_route = (valid_4b9_raw >> 22) & 0x3
-      if calc_route in (0, 1, 2):
-        self.rmta_route_state = calc_route
+      if calc_route in (0, 1, 2, 3):
+        self.rmta_route_state = 1 if calc_route == 1 else (0 if calc_route in (0, 3) else 2)
         self.rmta_route_state_ts = now
         if calc_route != 1:
           self.rmta_exit_stub_until = 0.0
           self.rmta_fork_target_odom_m = None
+          self.rmta_fork_confirmed_exit = False
+      if valid_4b9_bytes is not None and self.rmta_route_state == 1:
+        off_4b9_m = valid_4b9_raw & 0x1FFF
+        fow_4b9 = valid_4b9_bytes[4] & 0x0F
+        if 30 <= off_4b9_m <= 2500:
+          self.rmta_4b9_fow_events.append((now, off_4b9_m, fow_4b9, self.rmta_odometer_m))
     elif self.rmta_route_state == 1:
       route_age = now - self.rmta_route_state_ts
       if self.rmta_4b4_seen:
@@ -1592,10 +1612,12 @@ class CarState(CarStateBase):
           self.rmta_route_state = 0
           self.rmta_exit_stub_until = 0.0
           self.rmta_fork_target_odom_m = None
+          self.rmta_fork_confirmed_exit = False
       elif route_age > 90.0:
         self.rmta_route_state = 0
         self.rmta_exit_stub_until = 0.0
         self.rmta_fork_target_odom_m = None
+        self.rmta_fork_confirmed_exit = False
 
     countdown_rem_m = (self.rmta_fork_target_odom_m - self.rmta_odometer_m) if self.rmta_fork_target_odom_m is not None else None
     countdown_lock = (
@@ -1617,27 +1639,35 @@ class CarState(CarStateBase):
           bits_4bf = int.from_bytes(dat_4bf, "little")
           off_4bf_m = bits_4bf & 0x1FFF
           ang_s8 = dat_4bf[5] if dat_4bf[5] < 128 else (dat_4bf[5] - 256)
-          # Step 50: 우측 진출 스텁(0x49/0xA9, ang>=+8, 50~2500m) 오도미터 카운트다운 앵커링
-          if self.rmta_route_state == 1 and ang_s8 >= 8 and 50 <= off_4bf_m <= 2500 and link_class in (1, 5):
+          fow_4bf = dat_4bf[6] & 0x0F
+          self.rmta_4bf_fow_events.append((now, off_4bf_m, ang_s8, fow_4bf, self.rmta_odometer_m))
+          # Step 56c: 우측 진출 스텁 앵커링은 국도(LinkClass=5) FOW=3 (SlipRoad, 0x23) 확인,
+          # 고속도로(LinkClass=1)는 FOW=3 또는 검증된 원조 0x49 스텁 병행 허용 (고속 IC 누락 방지)
+          slip_road_match = (fow_4bf == 3) or any(
+            (now - ev_t) <= 15.0 and ev_fow == 3 and abs((ev_o + ev_off) - (self.rmta_odometer_m + float(off_4bf_m))) <= 20.0
+            for ev_t, ev_off, ev_fow, ev_o in self.rmta_4b9_fow_events
+          )
+          hwy_049_match = (raw_b3 == 0x49 and link_class == 1 and fork_type == 2)
+          if self.rmta_route_state == 1 and ang_s8 >= 5 and 50 <= off_4bf_m <= 2500 and link_class in (1, 5) and (slip_road_match or hwy_049_match):
             new_target = self.rmta_odometer_m + float(off_4bf_m)
             if self.rmta_fork_target_odom_m is None or new_target < self.rmta_fork_target_odom_m + 50.0:
               self.rmta_fork_target_odom_m = new_target
-          # 0x49(고속도로)/0xA9(국도전용도로 LinkClass=5) 진출 스텁 + 비패딩 0x4B9 경로 활성(rmta_route_state==1) + 우측 분기 각도(>=+5) -> 0x49 통일
-          # 진출 확정 또는 350m 카운트다운 중 직진/좌측 후속 스텁(예: ang=-12)은 0x49 래치를 지우지 않음
-          if self.rmta_route_state == 1 and ang_s8 >= 5:
+              self.rmta_fork_confirmed_exit = True
+          if self.rmta_route_state == 1 and ang_s8 >= 5 and (slip_road_match or hwy_049_match):
             self.rmta_stub_branch_type = 0x49
             self.rmta_exit_stub_until = now + 8.0
           elif not exit_latched:
             self.rmta_stub_branch_type = 0x48
         elif raw_b3 == 0x01:
-          if link_class in (1, 2, 5):
+          off_01_m = int.from_bytes(dat_4bf, "little") & 0x1FFF
+          if link_class in (1, 2, 5) and (0 < off_01_m <= 500):
             self.rmta_merge_stub_until = now + 6.0
             if not exit_latched:
               self.rmta_stub_branch_type = 0x01
         elif not exit_latched:
           self.rmta_stub_branch_type = raw_b3
 
-    # Step 50: 350m 오도미터 카운트다운 판정 (-25m ~ 350m 활성, 통과 후 -25m 미만 자동 해제)
+    # Step 50/56: 350m 오도미터 카운트다운 판정 (-25m ~ 350m 활성, 통과 후 -25m 미만 자동 해제)
     fork_countdown_active = False
     fork_near_active = False
     if self.rmta_fork_target_odom_m is not None:
@@ -1648,6 +1678,22 @@ class CarState(CarStateBase):
         fork_countdown_active = True
         fork_near_active = (rem_m <= 100.0)
         self.rmta_stub_branch_type = 0x49
+
+    # Step 56c: 확정 분기 종료 후 14s/250m 램프 속도 홀드는 국도 진출(LinkClass=5) 및 램프(LinkClass=2)로 한정
+    # (고속도로 본선 JC 직결 LinkClass=1 유지 시 불필요한 68 km/h 저속 고착 방지)
+    if link_class == 2 and self.rmta_fork_confirmed_exit:
+      self.rmta_post_fork_until = max(self.rmta_post_fork_until, now + 14.0)
+      self.rmta_post_fork_end_odom_m = max(self.rmta_post_fork_end_odom_m, self.rmta_odometer_m + 250.0)
+    elif self.rmta_prev_fork_cd and not fork_countdown_active and self.rmta_fork_confirmed_exit:
+      if link_class in (2, 5):
+        self.rmta_post_fork_until = now + 14.0
+        self.rmta_post_fork_end_odom_m = self.rmta_odometer_m + 250.0
+      self.rmta_fork_confirmed_exit = False
+    self.rmta_prev_fork_cd = bool(fork_countdown_active)
+    if link_class not in (2, 5) or bool(ret.gasPressed):
+      self.rmta_post_fork_until = 0.0
+      self.rmta_post_fork_end_odom_m = 0.0
+    post_fork_ramp_hold = (now < self.rmta_post_fork_until and self.rmta_odometer_m < self.rmta_post_fork_end_odom_m)
 
     if link_class != 2 and abs(self.rmta_fork_4b9_ts - self.rmta_fork_4bf_ts) <= 1.2 and (now - max(self.rmta_fork_4b9_ts, self.rmta_fork_4bf_ts)) <= 1.2:
       self.rmta_fork_pair_until = now + 6.0
@@ -1663,11 +1709,16 @@ class CarState(CarStateBase):
       if 0 < raw_b14 < 255 and raw_b14 == raw_b26:
         spd_1fa_confirmed = raw_b14
     raw_eff = spd_4a3 if spd_4a3 > 0 else spd_1fa_confirmed
+    v_ego_kph_rmta = float(ret.vEgo) * CV.MS_TO_KPH
 
     if self.rmta_phantom_brake_filter and link_class in (1, 5) and self.rmta_eff_speed_limit_kph > 0 and raw_eff > 0 and (self.rmta_eff_speed_limit_kph - raw_eff) >= 30.0:
-      # 0x4A3==0 구간(LinkClass=5 등)에서 본선 순항(>=65km/h, LinkClass!=2) 중 IC 램프 표지판(<=50km/h) 0x1FA 오인식(6~7s) 방어
-      v_ego_kph_rmta = float(ret.vEgo) * CV.MS_TO_KPH
-      drop_confirm_s = 10.0 if (spd_4a3 <= 0.0 and raw_eff <= 50.0 and v_ego_kph_rmta >= 65.0) else 2.5
+      # Step 56: 0x4A3==0 본선 정속(>=70km/h) 중 0x1FA<=50 IC 램프 오인식(seg 15 20.95s) 차단: 감속 동반(<65) 아니면 22s 요구
+      if spd_4a3 <= 0.0 and raw_eff <= 50.0 and v_ego_kph_rmta >= 70.0:
+        drop_confirm_s = 22.0
+      elif spd_4a3 <= 0.0 and raw_eff <= 50.0 and v_ego_kph_rmta >= 65.0:
+        drop_confirm_s = 12.0
+      else:
+        drop_confirm_s = 2.5
       if self.rmta_drop_since is None or abs(self.rmta_drop_pending_kph - raw_eff) > 1.0:
         self.rmta_drop_pending_kph = raw_eff
         self.rmta_drop_since = now
@@ -1678,16 +1729,30 @@ class CarState(CarStateBase):
       self.rmta_drop_since = None
       if raw_eff > 0:
         self.rmta_eff_speed_limit_kph = raw_eff
+        if link_class in (1, 5) and raw_eff >= 70.0:
+          self.rmta_prev_good_limit_kph = raw_eff
         self.rmta_zero_limit_since = None
+        self.rmta_1fa_unconfirmed_since = None
         self._rmta_lc1_to_5_zero_reset = False
       elif link_class in (1, 5) and self.rmta_eff_speed_limit_kph > 0 and not self._rmta_lc1_to_5_zero_reset:
-        # K8 LinkClass=1/5(고속도로·22번국도 등) CAN 제한속도 0(미전송) 구간에서도 직전 유효 제한속도 유지 (단 1->5 직결 진출 후 미전송 시 3s 타임아웃)
+        # Step 56: seg 15~18 eLim<=50 고착 방어 — 0x4A3==0 + 0x1FA 미확정 + v>=68 km/h 본선 순항이 12s 지속되면 오인식 해제
+        if self.rmta_eff_speed_limit_kph <= 50.0 and v_ego_kph_rmta >= 68.0:
+          if self.rmta_1fa_unconfirmed_since is None:
+            self.rmta_1fa_unconfirmed_since = now
+          elif (now - self.rmta_1fa_unconfirmed_since) >= 12.0:
+            self.rmta_eff_speed_limit_kph = self.rmta_prev_good_limit_kph if self.rmta_prev_good_limit_kph >= 70.0 else 0.0
+            self.rmta_1fa_unconfirmed_since = None
+        else:
+          self.rmta_1fa_unconfirmed_since = None
         self.rmta_zero_limit_since = None
       else:
+        self.rmta_1fa_unconfirmed_since = None
         if self.rmta_zero_limit_since is None:
           self.rmta_zero_limit_since = now
         elif (now - self.rmta_zero_limit_since) >= 3.0 or link_class == 0:
           self.rmta_eff_speed_limit_kph = 0.0
+          if link_class not in (1, 5):
+            self.rmta_prev_good_limit_kph = 0.0
           self._rmta_lc1_to_5_zero_reset = False
 
     ret.rmtaLinkClass = link_class
@@ -1700,6 +1765,7 @@ class CarState(CarStateBase):
     ret.rmtaEffectiveSpeedLimit = float(self.rmta_eff_speed_limit_kph)
     ret.rmtaForkCountdownActive = bool(fork_countdown_active)
     ret.rmtaForkNearActive = bool(fork_near_active)
+    ret.rmtaPostForkRampHold = bool(post_fork_ramp_hold)
 
   def _update_k8_stock_lane_1b5(self, cp, ret):
     """Step 50 (676b7b4+5629910): Decode K8 PE CCNC_0x1B5 (Bus 0, 20Hz) stock camera lane geometry.

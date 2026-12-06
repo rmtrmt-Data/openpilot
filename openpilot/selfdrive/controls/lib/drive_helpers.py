@@ -407,20 +407,28 @@ class ClampSteerCorrector:
     return bool(v)
 
   def _read_stock_guard_enabled(self):
-    """Step 52: K8RmtAStockLaneGuard 파라미터를 읽는다. 기본값 False (순정 ej 보존)."""
+    """Step 52/56c: K8RmtAStockLaneGuard 파라미터를 1Hz 캐시로 읽는다. 기본값 False (순정 ej 보존)."""
+    now_m = time.monotonic()
+    last_t = getattr(self, "_sg_param_ts", -1e9)
+    if last_t <= now_m < last_t + 1.0:
+      return bool(getattr(self, "_sg_param_val", False))
+    val = False
     try:
       if hasattr(self.params, "get_bool"):
-        return bool(self.params.get_bool("K8RmtAStockLaneGuard"))
-      v = self.params.get("K8RmtAStockLaneGuard", return_default=False)
+        val = bool(self.params.get_bool("K8RmtAStockLaneGuard"))
+      else:
+        v = self.params.get("K8RmtAStockLaneGuard", return_default=False)
+        if isinstance(v, bytes):
+          v = v.decode("utf-8", errors="ignore")
+        if isinstance(v, str):
+          val = v.strip().lower() in ("1", "true", "on", "yes")
+        elif v is not None:
+          val = bool(v)
     except Exception:
-      return False
-    if v is None:
-      return False
-    if isinstance(v, bytes):
-      v = v.decode("utf-8", errors="ignore")
-    if isinstance(v, str):
-      return v.strip().lower() in ("1", "true", "on", "yes")
-    return bool(v)
+      val = False
+    self._sg_param_ts = now_m
+    self._sg_param_val = val
+    return val
 
   def _reset_stock_guard(self, clear_jump=False):
     self.stock_fallback_active = False
@@ -1078,19 +1086,27 @@ class LaneCenterCorrector:
     return self._prev_kappa
 
   def _read_stock_guard_enabled(self):
+    now_m = time.monotonic()
+    last_t = getattr(self, "_sg_param_ts", -1e9)
+    if last_t <= now_m < last_t + 1.0:
+      return bool(getattr(self, "_sg_param_val", False))
+    val = False
     try:
       if hasattr(self.params, "get_bool"):
-        return bool(self.params.get_bool("K8RmtAStockLaneGuard"))
-      v = self.params.get("K8RmtAStockLaneGuard", return_default=False)
+        val = bool(self.params.get_bool("K8RmtAStockLaneGuard"))
+      else:
+        v = self.params.get("K8RmtAStockLaneGuard", return_default=False)
+        if isinstance(v, bytes):
+          v = v.decode("utf-8", errors="ignore")
+        if isinstance(v, str):
+          val = v.strip().lower() in ("1", "true", "on", "yes")
+        elif v is not None:
+          val = bool(v)
     except Exception:
-      return False
-    if v is None:
-      return False
-    if isinstance(v, bytes):
-      v = v.decode("utf-8", errors="ignore")
-    if isinstance(v, str):
-      return v.strip().lower() in ("1", "true", "on", "yes")
-    return bool(v)
+      val = False
+    self._sg_param_ts = now_m
+    self._sg_param_val = val
+    return val
 
   def _update_impl(self, md, v_ego, lane_changing, car_state=None):
     """update()의 본체. 보정 곡률만 계산한다."""

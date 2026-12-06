@@ -134,12 +134,12 @@ class CarrotServ:
     self.goalPosY = 0.0
     self.szGoalName = ""
     # rmtA stock_curve_cap filter state (10% deadzone / 6% release hysteresis / 0.35s debounce)
-    self._rmta_curve_active = False
-    self._rmta_curve_pending_since = None
-    self._rmta_sharp_loop_latched = False
     self._rmta_curve_shm_last = None
     self._rmta_link5_expressway_seen = False
+    self._rmta_fork_decel_active = False
     self._rmta_curve_shm_ts = 0.0
+    self._rmta_ot_shm_mtime_ns = -1
+    self._rmta_ot_shm_val = False
     self.vpPosPointLatNavi = 0.0
     self.vpPosPointLonNavi = 0.0
     self.vpPosPointLat = 0.0
@@ -243,7 +243,6 @@ class CarrotServ:
     self.k8StockCurveSpeedControl = self.params.get_int("K8StockCurveSpeedControl") == 1
     self.k8StockRampCurvePreview = self.params.get_int("K8StockRampCurvePreview") == 1
     self.k8RmtACurveSpeedControl = self.params.get_bool("K8RmtACurveSpeedControl")
-    self.k8RmtACornerSpeedControl = self.params.get_bool("K8RmtACornerSpeedControl")
     self.k8RmtAAutoOvertake = self.params.get_bool("K8RmtAAutoOvertake")
     self.k8PhantomBrakeFilter = self.params.get_bool("K8PhantomBrakeFilter")
     self.k8OvertakeAccelMargin = self.k8RmtAAutoOvertake and self.params.get_bool("K8OvertakeAccelMargin")
@@ -1360,47 +1359,8 @@ class CarrotServ:
     taper = min(1.0, max(0.0, (float(stock_curve_cap) - 45.0) / 10.0))
     return float(stock_curve_cap) * (1.0 + 0.05 * taper)
 
-  def _rmta_filter_stock_curve_cap(self, stock_curve_cap, base_spd, now_t, is_fork_sharp_loop=False):
-    if stock_curve_cap is None or not math.isfinite(stock_curve_cap) or not (0.0 < stock_curve_cap < 250.0):
-      self._rmta_curve_active = False
-      self._rmta_curve_pending_since = None
-      self._rmta_sharp_loop_latched = False
-      return None
-    # Route-confirmed sharp ramp loop (<55 km/h): immediate handoff & no-margin latch until >=60 km/h
-    if is_fork_sharp_loop and stock_curve_cap < 55.0:
-      self._rmta_sharp_loop_latched = True
-      self._rmta_curve_active = True
-      self._rmta_curve_pending_since = None
-      return float(stock_curve_cap)
-    if self._rmta_sharp_loop_latched:
-      if stock_curve_cap >= 60.0:
-        self._rmta_sharp_loop_latched = False
-      else:
-        self._rmta_curve_active = True
-        return float(stock_curve_cap)
-    # Normal curve filter: 45..55 km/h smooth margin, 10% enter deadzone, 6% release hysteresis, 0.35s debounce
-    adj_cap = self._rmta_curve_margin_cap(stock_curve_cap)
-    v_ref = max(float(base_spd), 1.0)
-    enter_thr = v_ref * 0.90
-    release_thr = v_ref * 0.94
-    if self._rmta_curve_active:
-      if adj_cap >= release_thr:
-        self._rmta_curve_active = False
-        self._rmta_curve_pending_since = None
-        return None
-      return adj_cap
-    if adj_cap < enter_thr:
-      if self._rmta_curve_pending_since is None:
-        self._rmta_curve_pending_since = float(now_t)
-      if (float(now_t) - self._rmta_curve_pending_since) >= 0.35:
-        self._rmta_curve_active = True
-        return adj_cap
-      return None
-    self._rmta_curve_pending_since = None
-    return None
-
   def update_navi(self, remote_ip, sm, pm, vturn_speed, coords, distances, route_speed, gps_service, *,
-                  stock_ramp_cap=None, stock_curve_cap=None, rmta_corner_cap=None, rmta_corner_sharp=False, refresh_params=True):
+                  stock_ramp_cap=None, stock_curve_cap=None, refresh_params=True):
 
     self.debugText = ""
     if refresh_params:
@@ -1574,8 +1534,7 @@ class CarrotServ:
       (vehicle_section_zone_speed, "hda_section"),
       (limit_speed, "road"),
     ]
-    use_rmta_corner = bool(getattr(self, "k8RmtACornerSpeedControl", False)) and (rmta_corner_cap is not None)
-    if self.turnSpeedControlMode in [1,2] and not use_rmta_corner:
+    if self.turnSpeedControlMode in [1,2]:
       speed_n_sources.append((max(abs(vturn_speed), self.autoCurveSpeedLowerLimit), "vturn"))
 
     route_speed = max(route_speed * self.mapTurnSpeedFactor, self.autoCurveSpeedLowerLimit)
@@ -1613,56 +1572,57 @@ class CarrotServ:
       )
     )
     v_cruise_ref = self._rmta_v_cruise_kph(CS, base_spd)
+    # Step 56c/56d (F30): aabc88:k8 0% deadzone cTurn + min(cTurn, stock ej vTurn);
+    # when K8RmtACurveSpeedControl is ON, only admit hda_curve below v_cruise_ref + 2.0 kph so non-decel gentle curves
+    # never hijack source="hda_curve" over road=200.0 (preserves pure ej 100% when K8RmtACurveSpeedControl is OFF).
     if (stock_curve_cap is not None and math.isfinite(stock_curve_cap) and 0 < stock_curve_cap < 250
         and (self.k8StockCurveSpeedControl or self.k8StockRampCurvePreview or self.k8RmtACurveSpeedControl)
         and self.vehicleNaviCanControl > 0 and not self.external_navigation_active
         and CS is not None and not (CS.gasPressed or CS.brakePressed)):
-      if self.k8RmtACurveSpeedControl:
-        filtered_curve_cap = self._rmta_filter_stock_curve_cap(
-          stock_curve_cap, v_cruise_ref, time.monotonic(),
-          is_fork_sharp_loop=(rmta_fork_gate and stock_curve_cap < 55.0),
-        )
-        if filtered_curve_cap is not None:
-          speed_n_sources.append((max(filtered_curve_cap, self.autoCurveSpeedLowerLimit), "hda_curve"))
-      else:
-        self._rmta_curve_active = False
-        self._rmta_curve_pending_since = None
-        self._rmta_sharp_loop_latched = False
-        speed_n_sources.append((max(stock_curve_cap, self.autoCurveSpeedLowerLimit), "hda_curve"))
-    else:
-      self._rmta_curve_active = False
-      self._rmta_curve_pending_since = None
-      self._rmta_sharp_loop_latched = False
-    # rmtA Core Toggle 1: K8RmtACurveSpeedControl (2-stage mainline protection max(70.0, min(base_spd, vCruise) - 15.0) + sharp-loop <55km/h link)
-    if rmta_fork_gate and v_ego_kph > 70.0:
+      eff_curve_cap = max(stock_curve_cap, self.autoCurveSpeedLowerLimit)
+      if (not self.k8RmtACurveSpeedControl) or (eff_curve_cap < (v_cruise_ref + 2.0)):
+        speed_n_sources.append((eff_curve_cap, "hda_curve"))
+    # rmtA Core Toggle 1: K8RmtACurveSpeedControl (72/67 hysteresis + chatter-free postFork 68 hold on LC=2/5)
+    if not rmta_fork_gate:
+      self._rmta_fork_decel_active = False
+    elif v_ego_kph >= 72.0:
+      self._rmta_fork_decel_active = True
+    elif v_ego_kph <= 67.0:
+      self._rmta_fork_decel_active = False
+    if rmta_fork_gate and self._rmta_fork_decel_active:
       fork_ref_spd = min(base_spd, v_cruise_ref)
       fork_coast_cap = max(70.0, fork_ref_spd - 15.0, self.autoCurveSpeedLowerLimit)
       speed_n_sources.append((fork_coast_cap, "rmta_fork"))
-
-    # rmtA Exp Toggle 5 (Step 54): K8RmtACornerSpeedControl (3-layer vision corner speed control; placed after base_spd to prevent rmta_fork double-subtraction)
-    if (getattr(self, "k8RmtACornerSpeedControl", False)
-        and rmta_corner_cap is not None and math.isfinite(rmta_corner_cap) and 0.0 < rmta_corner_cap < 249.5):
-      speed_n_sources.append((float(rmta_corner_cap), "rmta_curve"))
+    elif (self.k8RmtACurveSpeedControl and not self.external_navigation_active
+          and CS is not None and not (CS.gasPressed or CS.brakePressed)
+          and getattr(CS, "rmtaPostForkRampHold", False)):
+      speed_n_sources.append((max(68.0, self.autoCurveSpeedLowerLimit), "rmta_fork"))
 
     desired_speed, source = min(speed_n_sources, key=lambda x: x[0])
     self._set_rmta_curve_decel_shm(bool(
-      (self.k8RmtACurveSpeedControl and source == "hda_curve")
-      or (getattr(self, "k8RmtACornerSpeedControl", False) and rmta_corner_sharp and source == "rmta_curve")
+      self.k8RmtACurveSpeedControl and source == "hda_curve"
+      and desired_speed < (v_cruise_ref - 2.0)
     ))
 
     # rmtA Exp Toggle 2: K8OvertakeAccelMargin (+14 km/h from laneChangeStarting; strictly blocked on curve/ramp/fork/toll/camera)
     if (self.k8OvertakeAccelMargin and CS is not None and not CS.brakePressed
-        and source not in ("vturn", "rmta_curve", "route", "hda_ramp", "hda_curve", "rmta_fork", "cam", "sdi", "rear_cam", "hda", "hda_section", "school", "bump", "hda_bump")
+        and source not in ("vturn", "route", "hda_ramp", "hda_curve", "rmta_fork", "cam", "sdi", "rear_cam", "hda", "hda_section", "school", "bump", "hda_bump")
         and self.xSpdType < 0 and self.nSdiBlockType < 0 and self.nSdiPlusBlockType < 0):
       rmta_ot_active = False
       try:
         ot_p = "/dev/shm/rmta_overtake_active"
-        if (time.time() - os.path.getmtime(ot_p)) <= 1.0:
-          with open(ot_p, "r", encoding="ascii") as fp:
-            rmta_ot_active = (fp.read(1) == "1")
+        st = os.stat(ot_p)
+        if (time.time() - st.st_mtime) <= 1.0:
+          if st.st_mtime_ns != self._rmta_ot_shm_mtime_ns:
+            with open(ot_p, "r", encoding="ascii") as fp:
+              self._rmta_ot_shm_val = (fp.read(1) == "1")
+            self._rmta_ot_shm_mtime_ns = st.st_mtime_ns
+          rmta_ot_active = self._rmta_ot_shm_val
       except OSError:
         rmta_ot_active = False
-      if rmta_ot_active and not getattr(CS, "rmtaForkPairActive", False) and not rmta_fork_countdown_ok and not getattr(CS, "rmtaNaviToll", False):
+      if (rmta_ot_active and not getattr(CS, "rmtaForkPairActive", False) and not rmta_fork_countdown_ok
+          and not getattr(CS, "rmtaNaviToll", False) and not getattr(CS, "rmtaPostForkRampHold", False)
+          and not getattr(CS, "naviRoundabout", False)):
         base_ot_spd = desired_speed
         desired_speed = desired_speed + 14.0
         if stock_curve_cap is not None and math.isfinite(stock_curve_cap) and 0 < stock_curve_cap < 250:

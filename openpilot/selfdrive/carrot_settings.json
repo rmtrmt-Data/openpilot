@@ -836,8 +836,7 @@
             "K8PhantomBrakeFilter",
             "K8OvertakeAccelMargin",
             "K8KeepRightLane1Return",
-            "K8LaneEndMergeAssist",
-            "K8RmtACornerSpeedControl"
+            "K8LaneEndMergeAssist"
           ]
         }
       ]
@@ -5492,13 +5491,13 @@
       "group": "rmtA",
       "name": "K8RmtACurveSpeedControl",
       "title": "분기·코너 속도 제어",
-      "descr": "고속도로·전용도로 분기점(IC/JC) 본선 보호 사전감속(max 70, -15km/h), 초입 급루프(<55km/h) 즉시 연동, 순정 커브 10% 진입/6% 해제 데드존·45~55km/h 선형 마진 필터, 0x1FA=30 오감속 제거를 적용합니다.\n[함께 켜기] ej 탭 'K8 순정 내비 램프 감속 보조' ON, VehicleNaviCanControl 1~3 (순정 커브 토글 OFF 상태에서도 단독 동작)\n[꺼두기] ej 탭 'K8 램프 급커브 선행 감속' OFF (직진 통과 유령감속 방지)",
+      "descr": "전 도로(고속도로·전용도로·국도·시내·회전교차로)에서 순정 내비 0x4BA 곡률 선행 감속(횡가속 1.90m/s², 감속 0.95m/s², 2점 넛 필터, 0% 데드존)과 순정 비전 vTurn의 최솟값을 조합하고, 고속도로·전용도로 확정 분기(FOW=3/0x49) 본선 보호 사전감속(72/67 히스테리시스) 및 국도·램프 진출 후 68km/h 홀드를 적용합니다.\n[함께 켜기] ej 탭 'K8 순정 내비 램프 감속 보조' ON, VehicleNaviCanControl 1~3 (순정 커브 토글 OFF 상태에서도 단독 동작)\n[꺼두기] ej 탭 'K8 램프 급커브 선행 감속' OFF (직진 통과 유령감속 방지)",
       "egroup": "RMTA",
       "etitle": "Fork & corner speed control",
-      "edescr": "Applies 2-stage highway fork (IC/JC) pre-deceleration, smooth ramp/corner coasting and jerk-limited speed control, and K8 0x1FA=30 fallback speed-limit filtering. Does not control surface intersection turns.\nSetup: Off by default (keeps pure ej). Enable after first-drive verification. Works with VehicleNaviCanControl 1-3; external navigation keeps priority.",
+      "edescr": "Runs all-road 0x4BA cTurn curve/roundabout preview (1.90 m/s^2 lat accel, 0.95 m/s^2 decel, 2-point knot filter, 0% deadzone) combined via min(cTurn, stock vTurn), plus confirmed FOW=3/0x49 fork pre-deceleration (72/67 hysteresis) and post-fork 68 kph hold on national roads/ramps.",
       "cgroup": "rmtA",
       "ctitle": "分岔·弯道速度控制",
-      "cdescr": "应用高速分岔(IC/JC)两级预减速、匝道/弯道平顺滑行减速及 K8 0x1FA=30 限速修正，不包含普通平交路口转弯。\n设置：默认关闭（保持原 ej）。首航正常后开启，配合 VehicleNaviCanControl 1~3 使用。",
+      "cdescr": "在全道路启用原厂导航0x4BA弯道/环岛提前减速（1.90m/s²、2点节点滤波、0%死区）并与原厂视觉vTurn取最小值，同时提供FOW=3/0x49分岔预减速及国道/匝道68km/h保持。",
       "min": 0,
       "max": 1,
       "default": 0,
@@ -5631,24 +5630,6 @@
       "unit": 1,
       "control": "toggle",
       "risk": "low"
-    },
-    {
-      "group": "rmtA",
-      "name": "K8RmtACornerSpeedControl",
-      "title": "코너 감속 제어 고도화",
-      "descr": "내비 경로 유무와 무관하게 비전 3단 코너 감속(베테랑 균형형 1.68→1.90 m/s², K8+MPC 1.35초 지연보상, 원거리 35~125m 굽이 선행 감지 및 재가속 억제, 1차로 램프 사전 코스팅, 내리막 추가 마진, 소형 회전교차로 20km/h 선형 테이퍼·핸들각 45° 홀드)으로 기존 vturn을 대체합니다. 조향·레인모드 전환 및 순정 차선보정에는 영향을 주지 않으며, OFF 시 순정 ej와 100% 동일하게 동작합니다.",
-      "egroup": "RMTA",
-      "etitle": "Enhanced corner speed control",
-      "edescr": "Replaces stock vision vturn with a 3-layer veteran-balanced corner speed controller (1.68-1.90 m/s^2, K8 MPC lag compensation, far heading sweep anti-surge, 1-lane ramp pre-coast, downhill tight-curve margin, and roundabout 20 kph linear taper + steering-angle release hold). Works with or without navigation without affecting steering or lane-mode switching.",
-      "cgroup": "rmtA",
-      "ctitle": "弯道减速控制增强",
-      "cdescr": "无论是否开启导航，使用三层视觉弯道减速（1.68→1.90 m/s²、K8 MPC延迟补偿、远距35-125m弯道预检防加速、单车道匝道预滑行、下坡急弯余量及小型环岛20km/h线性下限与方向盘转角保持）替代原vturn，不影响转向及车道保持模式。",
-      "min": 0,
-      "max": 1,
-      "default": 0,
-      "unit": 1,
-      "control": "toggle",
-      "risk": "high"
     }
   ]
 }

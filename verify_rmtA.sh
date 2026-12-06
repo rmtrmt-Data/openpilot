@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
-# [rmtA] 콤마4(Comma 4) 차량 적용 직전 원클릭 문법·런타임 스모크·빌드 검증 스크립트
+# [rmtA Step 56d] 콤마4(Comma 4) 차량 적용 직전 원클릭 문법·정적 무결성·빌드 검증 스크립트
 # 사용법: cd /data/openpilot && bash verify_rmtA.sh
-
 set -euo pipefail
 
-OPENPILOT_DIR="/data/openpilot"
-if [ -d "$OPENPILOT_DIR" ]; then
-  cd "$OPENPILOT_DIR"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [ -d "/data/openpilot" ] && [ -d "/data/openpilot/opendbc_repo" ]; then
+  cd "/data/openpilot"
+else
+  cd "$SCRIPT_DIR"
 fi
 
 on_error() {
@@ -19,134 +20,122 @@ on_error() {
 trap on_error ERR
 
 echo "=========================================="
-echo " [rmtA] 차량 적용 전 문법·런타임·빌드 검증 시작"
+echo " [rmtA Step 56d] 차량 적용 전 검증 시작"
 echo "=========================================="
 
 if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   CURRENT_BRANCH="$(git rev-parse --abbrev-ref HEAD)"
-  echo "[1/4] 현재 브랜치: $CURRENT_BRANCH"
+  echo "[1/3] 현재 브랜치: $CURRENT_BRANCH"
   if [ "$CURRENT_BRANCH" = "ej" ]; then
     echo "❌ 현재 원본 백업 브랜치(ej)에 있습니다. ej-rmtA 브랜치로 전환 후 다시 실행하세요:"
     echo "   git checkout ej-rmtA"
     exit 1
   fi
 else
-  echo "[1/4] 로컬 디렉터리 검증 모드"
+  echo "[1/3] 로컬 디렉터리 검증 모드"
 fi
 
-echo "[2/4] 파이썬 문법 검사 (py_compile) 실행 중..."
-PY_TARGETS=()
-MISSING_TARGETS=()
-
-add_exact_py() {
-  local f="$1"
-  if [ -f "$f" ]; then
-    PY_TARGETS+=("$f")
-  else
-    MISSING_TARGETS+=("$f")
-  fi
-}
-
-add_selfdrive_py() {
-  local rel="$1"
-  if [ -f "openpilot/$rel" ]; then
-    PY_TARGETS+=("openpilot/$rel")
-  elif [ -f "$rel" ]; then
-    PY_TARGETS+=("$rel")
-  else
-    MISSING_TARGETS+=("openpilot/$rel (or $rel)")
-  fi
-}
-
-add_exact_py "opendbc_repo/opendbc/car/hyundai/carstate.py"
-add_exact_py "opendbc_repo/opendbc/car/hyundai/hyundaicanfd.py"
-add_exact_py "opendbc_repo/opendbc/car/hyundai/values.py"
-add_selfdrive_py "selfdrive/carrot/carrot_functions.py"
-add_selfdrive_py "selfdrive/carrot/carrot_man.py"
-add_selfdrive_py "selfdrive/carrot/carrot_serv.py"
-add_selfdrive_py "selfdrive/carrot/deceleration_source.py"
-add_selfdrive_py "selfdrive/carrot/rmta_corner_speed.py"
-add_selfdrive_py "selfdrive/carrot/signal_road_policy.py"
-add_selfdrive_py "selfdrive/carrot/stock_navi_ramp.py"
-add_selfdrive_py "selfdrive/controls/controlsd.py"
-add_selfdrive_py "selfdrive/controls/lib/desire_helper.py"
-add_selfdrive_py "selfdrive/controls/lib/drive_helpers.py"
-add_selfdrive_py "selfdrive/controls/lib/longitudinal_planner.py"
-add_selfdrive_py "selfdrive/modeld/modeld.py"
-
-if [ "${#PY_TARGETS[@]}" -lt 15 ]; then
-  echo "❌ 파이썬 검증 대상 누락 (${#PY_TARGETS[@]}/15개만 발견): ${MISSING_TARGETS[*]}"
-  exit 1
+if [ -d "./opendbc_repo/opendbc" ]; then
+  DBC_ROOT="opendbc_repo"
+else
+  DBC_ROOT="."
+fi
+if [ -d "./openpilot/selfdrive" ]; then
+  OP_ROOT="openpilot"
+else
+  OP_ROOT="."
 fi
 
-python3 -m py_compile "${PY_TARGETS[@]}"
-echo "✅ 파이썬 문법 검사 통과 (${#PY_TARGETS[@]}/15개 파일)"
-
-echo "[3/4] pycapnp 비-슬라이스 런타임 스모크 테스트 실행 중..."
 PY_BIN="python3"
 if [ -x "/data/openpilot/.venv/bin/python" ]; then
   PY_BIN="/data/openpilot/.venv/bin/python"
 elif [ -x ".venv/bin/python" ]; then
   PY_BIN=".venv/bin/python"
 fi
-if ! "$PY_BIN" -c "import numpy" 2>/dev/null; then
-  echo "ℹ️ 현재 터미널($PY_BIN)에 numpy가 없어 런타임 스모크는 콤마4(.venv)에서 수행됩니다."
-else
-"$PY_BIN" - << 'PYEOF'
-import importlib.util, os, sys
 
-for cand in ("openpilot/selfdrive/carrot/rmta_corner_speed.py", "selfdrive/carrot/rmta_corner_speed.py"):
-  if os.path.isfile(cand):
-    mod_path = cand
-    break
-else:
-  raise SystemExit("rmta_corner_speed.py not found")
-
-spec = importlib.util.spec_from_file_location("rmta_corner_speed_smoke", mod_path)
-mod = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(mod)
-
-class _NonSliceableCapnpList:
-  def __init__(self, data):
-    self._data = list(data)
-  def __len__(self):
-    return len(self._data)
-  def __iter__(self):
-    return iter(self._data)
-  def __getitem__(self, idx):
-    if isinstance(idx, slice):
-      raise TypeError("an integer is required")
-    return self._data[idx]
-
-ctrl = mod.RmtaCornerSpeedController()
-n = 33
-px = _NonSliceableCapnpList([i * 5.0 for i in range(n)])
-py = _NonSliceableCapnpList([0.0 for _ in range(n)])
-pz = _NonSliceableCapnpList([0.0 for _ in range(n)])
-vx = _NonSliceableCapnpList([20.0 for _ in range(n)])
-wz = _NonSliceableCapnpList([0.05 for _ in range(n)])
-probs = _NonSliceableCapnpList([0.9, 0.9, 0.9, 0.9])
-cap, sharp = ctrl.update(
-  now=100.0, v_ego=20.0, speed_ratio=1.03,
-  pos_x=px, pos_y=py, pos_z=pz, vel_x=vx, yaw_z=wz,
-  model_time=100.0, outer_left_prob=float(probs[0]), outer_right_prob=float(probs[3]),
-  lower_limit_kph=30.0, sensitivity=1.0,
+FILES=(
+  "${DBC_ROOT}/opendbc/car/hyundai/carstate.py"
+  "${DBC_ROOT}/opendbc/car/hyundai/hyundaicanfd.py"
+  "${DBC_ROOT}/opendbc/car/hyundai/values.py"
+  "${OP_ROOT}/selfdrive/carrot/carrot_functions.py"
+  "${OP_ROOT}/selfdrive/carrot/carrot_man.py"
+  "${OP_ROOT}/selfdrive/carrot/carrot_serv.py"
+  "${OP_ROOT}/selfdrive/carrot/deceleration_source.py"
+  "${OP_ROOT}/selfdrive/carrot/signal_road_policy.py"
+  "${OP_ROOT}/selfdrive/carrot/stock_navi_ramp.py"
+  "${OP_ROOT}/selfdrive/controls/controlsd.py"
+  "${OP_ROOT}/selfdrive/controls/lib/desire_helper.py"
+  "${OP_ROOT}/selfdrive/controls/lib/drive_helpers.py"
+  "${OP_ROOT}/selfdrive/controls/lib/longitudinal_planner.py"
+  "${OP_ROOT}/selfdrive/modeld/modeld.py"
 )
-assert cap is not None and 20.0 <= cap <= 250.0, f"unexpected cap={cap}"
-assert len(mod._as_float_array(None)) == 0
-print(f"✅ pycapnp 비-슬라이스 런타임 스모크 테스트 통과 (cap={cap:.1f} km/h, sharp={sharp})")
-PYEOF
-fi
 
-echo "[4/4] scons 빌드 환경 확인 중..."
+echo "[2/3] 파이썬 문법 검사 (${#FILES[@]}개 파일)..."
+for f in "${FILES[@]}"; do
+  [ -f "$f" ] || { echo "❌ Missing file: $f"; exit 1; }
+  "$PY_BIN" -m py_compile "$f"
+done
+echo "✅ py_compile ${#FILES[@]}/${#FILES[@]} PASS"
+
+echo "[3/3] Step 56d 정적·스키마·토글 무결성 스모크 검사..."
+"$PY_BIN" - "$DBC_ROOT" "$OP_ROOT" << 'PYEOF'
+import json, os, re, sys
+dbc_root, op_root = sys.argv[1], sys.argv[2]
+
+assert not os.path.exists(f"{op_root}/selfdrive/carrot/rmta_corner_speed.py"), "rmta_corner_speed.py must be removed (run: git rm -f openpilot/selfdrive/carrot/rmta_corner_speed.py)"
+for rel in [
+  f"{op_root}/common/params_keys.h",
+  f"{op_root}/selfdrive/carrot_settings.json",
+  f"{op_root}/selfdrive/carrot/carrot_man.py",
+  f"{op_root}/selfdrive/carrot/carrot_serv.py",
+  f"{dbc_root}/opendbc/car/hyundai/carstate.py",
+  f"{op_root}/selfdrive/carrot/signal_road_policy.py",
+  f"{op_root}/selfdrive/controls/lib/desire_helper.py",
+]:
+  txt = open(rel, encoding="utf-8").read()
+  assert "K8RmtACornerSpeedControl" not in txt, f"Dangling K8RmtACornerSpeedControl in {rel}"
+  assert "rmtaRoundabout" not in txt, f"Dangling rmtaRoundabout in {rel}"
+
+pk = open(f"{op_root}/common/params_keys.h", encoding="utf-8").read()
+csj_data = json.load(open(f"{op_root}/selfdrive/carrot_settings.json", encoding="utf-8"))
+k8_pk = set(re.findall(r'"(K8[A-Za-z0-9_]+)"', pk))
+k8_csj = {}
+def walk(o):
+  if isinstance(o, dict):
+    nm = o.get("name", "")
+    if nm.startswith("K8"):
+      k8_csj[nm] = o.get("default")
+    for v in o.values(): walk(v)
+  elif isinstance(o, list):
+    for x in o: walk(x)
+walk(csj_data)
+assert k8_pk == set(k8_csj.keys()) and len(k8_pk) == 12, f"K8* key mismatch: {k8_pk ^ set(k8_csj.keys())}"
+assert all(v == 0 for v in k8_csj.values()), f"Non-zero K8* default: {k8_csj}"
+
+cap = open(f"{dbc_root}/opendbc/car/car.capnp", encoding="utf-8").read()
+assert "rmtaForkNearActive @151 :Bool;" in cap and "rmtaPostForkRampHold @152 :Bool;" in cap
+assert "@153" not in cap.split("struct CarState")[1].split("struct RadarData")[0]
+
+hfd = open(f"{dbc_root}/opendbc/car/hyundai/hyundaicanfd.py", encoding="utf-8").read()
+assert "dashed_styles = {2: 8, 6: 10}" not in hfd, "HUD 8/10 bug still present"
+
+csv_txt = open(f"{op_root}/selfdrive/carrot/carrot_serv.py", encoding="utf-8").read()
+assert "eff_curve_cap < (v_cruise_ref + 2.0)" in csv_txt, "F30 fix 1 missing in carrot_serv.py"
+assert "desired_speed < (v_cruise_ref - 2.0)" in csv_txt, "F30 fix 2 missing in carrot_serv.py"
+
+print("✅ Step 56d Integrity Smoke PASS (12/12 K8* OFF, contiguous capnp @152, zero dangling refs, HUD 1684bb8 + F30 fixed)")
+PYEOF
+
 if [ -x "/data/openpilot/.venv/bin/scons" ]; then
+  echo "[Build] scons --minimal 실행 중..."
   /data/openpilot/.venv/bin/scons --minimal -j"$(nproc)"
-elif command -v scons >/dev/null 2>&1 && python3 -c "import libjpeg" 2>/dev/null; then
+elif command -v scons >/dev/null 2>&1 && "$PY_BIN" -c "import libjpeg" 2>/dev/null; then
+  echo "[Build] scons --minimal 실행 중..."
   scons --minimal -j"$(nproc)"
 else
-  echo "ℹ️ 터미널 기본 파이썬에 빌드 가상환경이 없어 scons는 재부팅 시 콤마4 자체 부팅 스크립트가 자동 수행합니다."
+  echo "ℹ️ 현재 환경에 빌드 가상환경이 없어 scons는 콤마4 재부팅 시 자동 수행됩니다."
 fi
 echo ""
 echo "=========================================="
-echo "✅ [rmtA] 문법·런타임·빌드 검증 통과!"
+echo "✅ [rmtA Step 56d] 전체 검증 통과!"
 echo "=========================================="

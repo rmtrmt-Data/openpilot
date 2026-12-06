@@ -968,27 +968,9 @@ def _dashed_lane_line(color, lane_line, car=None):
 
 
 def _apply_k8_hud_lane_styles(values, CS):
-  """Step 50 (ee8223d): K8 HEV PE ccNC HUD/cluster dashed vs solid lane style from fresh CAM_0x362."""
-  if not bool(getattr(CS, "rmta_any_enabled", False)):
-    return
-  if not getattr(CS.out, "canValid", False):
-    return
-  lanes = getattr(CS, "cam_0x362", None)
-  if lanes is None:
-    return
-  lane_ts = int(getattr(CS.out, "laneLineInfoMonoTime", 0) or 0)
-  cp = getattr(CS, "cp", None)
-  now_ns = int(getattr(cp, "_last_update_nanos", 0) or 0) if cp is not None else 0
-  if lane_ts > 0 and now_ns > 0 and not (0 <= now_ns - lane_ts <= 150_000_000):
-    return
-  dashed_styles = {2: 8, 6: 10}
-  for side in ("LEFT", "RIGHT"):
-    field = "LANELINE_" + side
-    if (values.get(field) in dashed_styles
-        and int(lanes.get(side + "_LANE_COLOR", 0)) in (1, 2, 3)
-        and int(lanes.get(side + "_LANE_LINE", 0)) in (2, 3)
-        and int(lanes.get(side + "_LANE_TYPE", -1)) in (0, 5)):
-      values[field] = dashed_styles[values[field]]
+  """Step 56c (aabc88:k8 1684bb8): Disabled on 2026 K8 HEV PE because non-standard dashed HUD codes (8/10)
+  hide real lane lines on the K8 PE HUD (standard 0/2 only)."""
+  return
 
 
 # CcncTrafficBackground: red light -> steady red 5, green light -> steady green 8 (Ioniq 5 PE, 10-20; not DBC values)

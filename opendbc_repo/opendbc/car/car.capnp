@@ -333,6 +333,7 @@ struct CarState {
   rmtaStockLeftSaturated @149 :Bool;
   rmtaStockRightSaturated @150 :Bool;
   rmtaForkNearActive @151 :Bool;
+  rmtaPostForkRampHold @152 :Bool;
 
   struct K8DisplayIcon {
     zone @0 :UInt8; # 0 front, 1 alternate front, 2 left front, 3 right front, 4 left rear, 5 right rear

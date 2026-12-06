@@ -9,8 +9,8 @@ from openpilot.selfdrive.carrot.stock_curve_forks import StockCurveForks
 from openpilot.selfdrive.carrot.stock_navi_shadow import PASSED_TOLERANCE_M
 
 
-ROAD, PROFILE, BRANCH_PROFILE = 0x4A3, 0x4BA, 0x4DC
-RAMP_ADDRESSES = frozenset((ROAD, PROFILE, BRANCH_PROFILE, SEGMENT, STUB))
+ROAD, POSITION, PROFILE, BRANCH_PROFILE = 0x4A3, 0x4B4, 0x4BA, 0x4DC
+RAMP_ADDRESSES = frozenset((ROAD, POSITION, PROFILE, BRANCH_PROFILE, SEGMENT, STUB))
 MOTION_TIMEOUT_NS = 200_000_000
 ROAD_TIMEOUT_NS = 2 * NS
 PROFILE_TIMEOUT_NS = 240 * NS
@@ -33,7 +33,12 @@ PREVIEW_MAX_DISTANCE_M = 500
 PREVIEW_DECEL_LIMIT = 0.8  # m/s² used for the approach envelope, not a brake command
 PREVIEW_TARGET_LEAD_S = 3.0  # EV4 preview reaches the target before the curve
 PREVIEW_LINKS = (1, 2, 3)
-RMTA_PREVIEW_LINKS = (1, 2, 3, 5)
+RMTA_PREVIEW_LINKS = (0, 1, 2, 3, 5, 6)
+RMTA_ROUTE_TIMEOUT_S = 240
+RMTA_POSITION_TIMEOUT_NS = 2_500_000_000
+RMTA_TARGET_LAT_ACCEL = 1.90
+RMTA_PREVIEW_DECEL_LIMIT = 0.95
+RMTA_PREVIEW_TARGET_LEAD_S = 1.5
 PROFILE_MATCH_M = 35  # Path-9 and re-issued path-8 anchors use independent offsets.
 
 
@@ -83,8 +88,9 @@ class StockNaviRamp:
     self._route_key = None
     self._exits = deque(maxlen=16)
     self._curves = deque(maxlen=64)
-    self._preview_curves = deque(maxlen=96)
+    self._preview_curves = deque(maxlen=128)
     self._preview_route_ns = None
+    self._position_ns = None
     self._branch_profiles = deque(maxlen=64)
     self._confirmed = deque(maxlen=16)
     self._forks = StockCurveForks()
@@ -167,10 +173,13 @@ class StockNaviRamp:
       self._road = road
       if (road.link, road.fork) != (2, 0) or previous is None or ns - previous.ns > ROAD_TIMEOUT_NS:
         self._confirmed.clear()
-      if road.fork or road.link not in self._preview_links() or (
-        previous is not None and (previous.fork or previous.link != road.link or ns - previous.ns > ROAD_TIMEOUT_NS)
-      ):
-        # Avoid carrying a pre-fork profile through a road/path transition.
+      if not self._allow_link5:
+        if road.fork or road.link not in self._preview_links() or (
+          previous is not None and (previous.fork or previous.link != road.link or ns - previous.ns > ROAD_TIMEOUT_NS)
+        ):
+          # Avoid carrying a pre-fork profile through a road/path transition.
+          self._preview_curves.clear()
+      elif road.link not in self._preview_links() or (previous is not None and ns - previous.ns > ROAD_TIMEOUT_NS):
         self._preview_curves.clear()
       if (self._preview_fork is not None and road.link == 2 and previous is not None
           and (previous.link, previous.fork) in ((0, 1), (1, 2)) and ns - previous.ns <= ROAD_TIMEOUT_NS
@@ -186,6 +195,10 @@ class StockNaviRamp:
 
     bits = int.from_bytes(data, 'little')
     offset, path = bits & 8191, bits >> 13 & 63
+    if address == POSITION:
+      if offset != 8191 and (path & 31) == 8:
+        self._position_ns = ns
+      return
     if address == SEGMENT:
       key = (path, bits >> 22 & 3)
       if offset != 8191 and path in (0, 8):
@@ -194,6 +207,8 @@ class StockNaviRamp:
         if offset != 8191 and path in (0, 8):
           self._preview_route_ns = None
           self._preview_curves.clear()
+          if self._allow_link5:
+            self._route_key = None
         return
       if key != self._route_key:
         self._clear_intent()
@@ -224,13 +239,18 @@ class StockNaviRamp:
         self._branch_profiles.append(row)
       elif address == PROFILE and path == 8:
         self._confirm_profile(row, distance)
+    if self._allow_link5 and self._route_key == (8, 1) and address == PROFILE and path == 8:
+      if (kind == 1 and 10 <= span <= 500 and 0 < code < 1023 and 25 <= 3.8 * abs(code - 511) < 800
+          and self._preview_route_ns is not None and 0 <= ns - self._preview_route_ns <= RMTA_ROUTE_TIMEOUT_S * NS):
+        self._remember(self._preview_curves, row)
     if address != PROFILE or self._route_key != (8, 1) or path != 8:
       return
     if kind == 16 and code == 1 and 10 <= span <= 250:
       self._remember(self._exits, row)
     elif kind == 1 and 10 <= span <= 250 and 55 <= 3.8 * (511 - code) <= 300:
       self._remember(self._curves, row)
-    if (not self.preview_missed_fork and kind == 1 and 10 <= span <= 250 and 0 < code < 1023 and 25 <= 3.8 * abs(code - 511) < 800
+    if (not self._allow_link5 and not self.preview_missed_fork and kind == 1 and 10 <= span <= 250 and 0 < code < 1023
+        and 25 <= 3.8 * abs(code - 511) < 800
         and self._preview_route_ns is not None and 0 <= ns - self._preview_route_ns <= ROUTE_TIMEOUT_S * NS
         and self._road is not None and self._road.link in self._preview_links() and not self._road.fork
         and 0 <= ns - self._road.ns <= ROAD_TIMEOUT_NS):
@@ -337,28 +357,35 @@ class StockNaviRamp:
       if self._preview_fork is None or anchor < self._preview_fork:
         self._preview_fork = anchor
 
-  def preview_speed_cap(self, now_ns, shadow, *, enabled, ramp_enabled=False, decel_rate, minimum_kph):
+  def preview_speed_cap(self, now_ns, shadow, *, enabled, ramp_enabled=False, decel_rate, minimum_kph, post_fork_active=False):
     """Distance envelope for current-route curves and re-confirmed ramp curves."""
     if not self._motion or not 0 <= now_ns - self._motion[-1].ns <= MOTION_TIMEOUT_NS:
       return None
     sample = self._motion[-1]
     distance = sample.distance + sample.speed * (now_ns - sample.ns) / NS
-    if self._route_key == (8, 1) and not self.preview_missed_fork:
+    if not self._allow_link5 and self._route_key == (8, 1) and not self.preview_missed_fork:
       self._track_preview_fork(distance, shadow)
     road = self._road
-    if not ((enabled or ramp_enabled) and not self.preview_missed_fork and isfinite(decel_rate) and 0. < decel_rate <= 4.
+    if not ((enabled or ramp_enabled) and isfinite(decel_rate) and 0. < decel_rate <= 4.
             and isfinite(minimum_kph) and 0. < minimum_kph < 250.
-            and road is not None and road.link in self._preview_links() and not road.fork
+            and road is not None and road.link in self._preview_links()
             and 0 <= now_ns - road.ns <= ROAD_TIMEOUT_NS):
       return None
-    outer = distance + PREVIEW_MAX_DISTANCE_M
-    if self._preview_fork is not None:
+    if not self._allow_link5 and (self.preview_missed_fork or road.fork):
+      return None
+    if self._allow_link5 and self._position_ns is not None and not (0 <= now_ns - self._position_ns <= RMTA_POSITION_TIMEOUT_NS):
+      return None
+    allow_past_fork = self._allow_link5 or bool(post_fork_active) or (road.link == 2)
+    outer = distance + (350.0 if self._allow_link5 else PREVIEW_MAX_DISTANCE_M)
+    if self._preview_fork is not None and not allow_past_fork:
       outer = min(outer, self._preview_fork)
-    active_route = enabled and self._preview_route_ns is not None and 0 <= now_ns - self._preview_route_ns <= ROUTE_TIMEOUT_S * NS
+    route_ttl_ns = (RMTA_ROUTE_TIMEOUT_S if self._allow_link5 else ROUTE_TIMEOUT_S) * NS
+    active_route = enabled and self._preview_route_ns is not None and 0 <= now_ns - self._preview_route_ns <= route_ttl_ns
     nearby = [r for r in self._preview_curves if active_route and 0 <= now_ns - r.ns <= PROFILE_TIMEOUT_NS
               and distance <= r.anchor + r.span and r.anchor <= outer
-              and (self._preview_fork is None or r.anchor + r.span <= self._preview_fork)]
-    decel_rate = min(decel_rate, PREVIEW_DECEL_LIMIT)
+              and (allow_past_fork or self._preview_fork is None or r.anchor + r.span <= self._preview_fork)]
+    eff_decel = min(decel_rate, RMTA_PREVIEW_DECEL_LIMIT if self._allow_link5 else PREVIEW_DECEL_LIMIT)
+    eff_lead = RMTA_PREVIEW_TARGET_LEAD_S if self._allow_link5 else PREVIEW_TARGET_LEAD_S
     caps = []
     if (ramp_enabled and road.link == 2 and self._profile_route_ns is not None and
         0 <= now_ns - self._profile_route_ns <= ROUTE_TIMEOUT_S * NS):
@@ -367,7 +394,7 @@ class StockNaviRamp:
         if (0 <= now_ns - row.ns <= PROFILE_TIMEOUT_NS and distance < curve.end_m and row.anchor <= outer
             and (self._preview_fork is None or curve.end_m <= self._preview_fork)):
           target = max(minimum_kph, self._curve_kph(3.8 * abs(row.code - 511))) / 3.6
-          caps.append(self._approach_kph(target, row.anchor - distance, decel_rate))
+          caps.append(self._approach_kph(target, row.anchor - distance, eff_decel))
     for row in nearby:
       radius = 3.8 * abs(row.code - 511)
       # Tight bends and short map knots need nearby evidence of the same sign.
@@ -377,8 +404,13 @@ class StockNaviRamp:
         and .5 <= abs(other.code - 511) / abs(row.code - 511) <= 2 for other in nearby
       ):
         continue
-      target = max(minimum_kph, self._curve_kph(radius, PREVIEW_RADII, PREVIEW_SPEEDS)) / 3.6
-      caps.append(self._approach_kph(target, row.anchor - distance, decel_rate))
+      if self._allow_link5:
+        target = max(minimum_kph / 3.6, sqrt(RMTA_TARGET_LAT_ACCEL * radius))
+        braking_distance = max(0., row.anchor - distance - eff_lead * target)
+        caps.append(3.6 * sqrt(target ** 2 + 2. * eff_decel * braking_distance))
+      else:
+        target = max(minimum_kph, self._curve_kph(radius, PREVIEW_RADII, PREVIEW_SPEEDS)) / 3.6
+        caps.append(self._approach_kph(target, row.anchor - distance, eff_decel))
     result = min(caps, default=250.)
     return result if result < 250. else None
 

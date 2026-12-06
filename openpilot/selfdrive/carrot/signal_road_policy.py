@@ -105,6 +105,7 @@ def signal_detection_suspended(sm, now=None):
     toll = bool(getattr(cs, 'rmtaNaviToll', False))
     fork_near = bool(getattr(cs, 'rmtaForkNearActive', False))
     near_decel = fork_near and (a_ego < -0.2 or v_ego_kph < 70.0)
+    rnd_near = bool(getattr(cs, 'naviRoundabout', False))
 
     # LinkClass=1 (Highway): suspend signal detection except tollgate, brake, <60 kph, or leaving highway.
     # Do NOT drop on fcd/fk (avoids phantom stops 350m before IC/JC while rmta_fork slows 100->75 kph).
@@ -114,7 +115,7 @@ def signal_detection_suspended(sm, now=None):
 
     # LinkClass=5 (Expressway): require vk>=65 and eff>=80, or bounded cruise latch with 72/67 kph hysteresis.
     if lc == 5:
-      if toll or brake or v_ego_kph < 60.0 or near_decel:
+      if toll or brake or v_ego_kph < 60.0 or near_decel or rnd_near:
         _clear_lc5_latch()
         return False
       if eff >= 80.0:

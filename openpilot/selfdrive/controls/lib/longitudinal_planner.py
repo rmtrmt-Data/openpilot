@@ -115,6 +115,9 @@ class LongitudinalPlanner:
     self._rmta_gas_pressed_prev = False
     self._rmta_v_cruise_user_prev = 0.0
     self._rmta_coast_kph = 0.0
+    self._rmta_ot_shm_mtime_ns = -1
+    self._rmta_ot_shm_val = False
+    self._k8_lead_restart_enabled = False
     self.tesla_traffic_stop = create_tesla_traffic_stop(CP)
     self.tesla_traffic_decision = None
     self.tesla_traffic_blended = False
@@ -193,6 +196,7 @@ class LongitudinalPlanner:
       self.rmta_overtake_accel_margin = (
         self.params.get_bool('K8RmtAAutoOvertake') and self.params.get_bool('K8OvertakeAccelMargin')
       )
+      self._k8_lead_restart_enabled = self.params.get_bool('K8LeadRestart')
     self.mpc.mode = 'blended' if sm['selfdriveState'].experimentalMode else 'acc'
 
     if len(sm['carControl'].orientationNED) == 3:
@@ -224,14 +228,20 @@ class LongitudinalPlanner:
         or (carrot_man_rmta is not None and int(getattr(carrot_man_rmta, 'xSpdType', -1)) >= 0)
         or bool(getattr(cs_rmta, 'rmtaNaviToll', False))
         or bool(getattr(cs_rmta, 'rmtaForkPairActive', False))
+        or bool(getattr(cs_rmta, 'rmtaPostForkRampHold', False))
+        or bool(getattr(cs_rmta, 'naviRoundabout', False))
         or rmta_fork_cd_lp
       )
       ot_active_now = False
       try:
         ot_p = "/dev/shm/rmta_overtake_active"
-        if (time.time() - os.path.getmtime(ot_p)) <= 1.0:
-          with open(ot_p, "r", encoding="ascii") as fp:
-            ot_active_now = (fp.read(1) == "1")
+        st = os.stat(ot_p)
+        if (time.time() - st.st_mtime) <= 1.0:
+          if st.st_mtime_ns != self._rmta_ot_shm_mtime_ns:
+            with open(ot_p, "r", encoding="ascii") as fp:
+              self._rmta_ot_shm_val = (fp.read(1) == "1")
+            self._rmta_ot_shm_mtime_ns = st.st_mtime_ns
+          ot_active_now = self._rmta_ot_shm_val
       except OSError:
         ot_active_now = False
       lead_rmta = sm['radarState'].leadOne
@@ -575,7 +585,7 @@ class LongitudinalPlanner:
     cs = sm['carState']
     services = ('carState', 'carControl', 'controlsState', 'radarState', 'modelV2')
     enabled = (
-      self.params.get_bool('K8LeadRestart') and not blocked and self.allow_throttle
+      self._k8_lead_restart_enabled and not blocked and self.allow_throttle
       and self.mpc.mode == 'acc' and self.mpc.solution_status == 0 and not self.mpc.crash_cnt
       and sm['carControl'].longActive and cs.canValid and cs.gearShifter == 'drive'
       and not (cs.brakePressed or cs.gasPressed or cs.parkingBrake or cs.brakeHoldActive or carrot.soft_hold_active)
