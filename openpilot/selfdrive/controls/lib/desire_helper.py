@@ -141,6 +141,7 @@ class DesireHelper:
     self.rmta_overtake_accel_margin = False
     self.rmta_keep_right_lane1_return = False
     self.rmta_lane_end_merge = False
+    self.rmta_stock_lane_guard = False
     self.rmta_overtake_active = False
     self.rmta_fork_takeover = False
     self.rmta_merge_stop_takeover = False
@@ -200,6 +201,8 @@ class DesireHelper:
     self._rmta_climb_locked = False
     self._rmta_merge_hold_s = 0.0
     self._rmta_fork_prepos_s = 0.0
+    self._rmta_meta_r_narrow_s = 0.0
+    self._rmta_meta_r_open_s = 0.0
     self._rmta_lr_prev_dist = 0.0
     self._rmta_rr_prev_dist = 0.0
     self._rmta_lr_vel_ema = 0.0
@@ -268,6 +271,7 @@ class DesireHelper:
       self.rmta_overtake_accel_margin = self.rmta_auto_overtake and self.params.get_bool("K8OvertakeAccelMargin")
       self.rmta_keep_right_lane1_return = self.params.get_bool("K8KeepRightLane1Return")
       self.rmta_lane_end_merge = self.params.get_bool("K8LaneEndMergeAssist")
+      self.rmta_stock_lane_guard = self.params.get_bool("K8RmtAStockLaneGuard")
       if not (self.rmta_junction_lane_change or self.rmta_auto_overtake or self.rmta_keep_right_lane1_return or self.rmta_lane_end_merge):
         self._reset_rmta_state()
 
@@ -581,6 +585,8 @@ class DesireHelper:
     self._rmta_climb_locked = False
     self._rmta_merge_hold_s = 0.0
     self._rmta_fork_prepos_s = 0.0
+    self._rmta_meta_r_narrow_s = 0.0
+    self._rmta_meta_r_open_s = 0.0
     self._rmta_lr_prev_dist = 0.0
     self._rmta_rr_prev_dist = 0.0
     self._rmta_lr_vel_ema = 0.0
@@ -747,7 +753,7 @@ class DesireHelper:
     # 자동 차선변경(추월·1차로복귀)만 2초 보류 (운전자 수동 깜빡이 차선변경은 절대 잠그지 않음)
     if self._rmta_stock_guard_hold_s > 0.0:
       self._rmta_stock_guard_hold_s = max(0.0, self._rmta_stock_guard_hold_s - DT_MDL)
-    if self.params.get_bool("K8RmtAStockLaneGuard"):
+    if self.rmta_stock_lane_guard:
       mdl_bad = (avg_p < 0.55 or min(p_l, p_r) < 0.45 or (ly0 is not None and ry0 is not None and (ry0 - ly0) > 4.0))
       outward_hit = False
       ldw_hit = False
@@ -887,6 +893,37 @@ class DesireHelper:
       max_lata_far = max(abs(float(oz[i])) for i in range(n_near, n_far)) * v_pos if n_far > n_near else 0.0
     return p_l, p_r, ly0, ry0, max_lata_near, max_lata_far
 
+  def _rmta_target_meta_geometry(self, modeldata, target_side: SideState):
+    """Step 58: Extract target adjacent lane (laneWidth, distanceToRoadEdge) from modelV2.meta.
+    Fail-open (None, None) when meta/fields are unavailable, non-finite, or <= 0."""
+    meta = getattr(modeldata, "meta", None) if modeldata is not None else None
+    if meta is None:
+      return None, None
+    if target_side is self.left:
+      lw_raw = getattr(meta, "laneWidthLeft", None)
+      re_raw = getattr(meta, "distanceToRoadEdgeLeft", None)
+    else:
+      lw_raw = getattr(meta, "laneWidthRight", None)
+      re_raw = getattr(meta, "distanceToRoadEdgeRight", None)
+    lw = float(lw_raw) if isinstance(lw_raw, (int, float)) and math.isfinite(lw_raw) and lw_raw > 0.0 else None
+    re = float(re_raw) if isinstance(re_raw, (int, float)) and math.isfinite(re_raw) and re_raw > 0.0 else None
+    return lw, re
+
+  def _rmta_target_meta_ok(self, modeldata, target_side: SideState, *, abort_hyst: bool = False, fork_or_merge: bool = False) -> bool:
+    """Step 58: Target adjacent lane width & road-edge safety gate (0.30m hysteresis for pre-blink, fail-open when absent)."""
+    lw, re = self._rmta_target_meta_geometry(modeldata, target_side)
+    if fork_or_merge:
+      lw_min, re_min = 2.40, 2.10
+    elif abort_hyst:
+      lw_min, re_min = 2.20, 1.90
+    else:
+      lw_min, re_min = 2.50, 2.20
+    if lw is not None and lw < lw_min:
+      return False
+    if re is not None and re < re_min:
+      return False
+    return True
+
   def _rmta_optional_lc_env_ok(self, carstate, modeldata, target_side: SideState, *, abort_hyst: bool = False, lane1_return: bool = False):
     """Step 51: Speed-adaptive steer + quality-adaptive 2-zone curve + wet/low-conf + wide-lane + 0x1B5 guard
     for optional LCs (K8RmtAAutoOvertake entry/return & K8KeepRightLane1Return). Fail-open when model/0x1B5 absent."""
@@ -935,6 +972,8 @@ class DesireHelper:
     if getattr(carstate, "rmtaStockRightShapeValid", False):
       curv_vals.append(abs(float(getattr(carstate, "rmtaStockRightCurvatureInvM", 0.0))))
     if curv_vals and (sum(curv_vals) / len(curv_vals)) * (v_ego ** 2) > curv_lata_max:
+      return False, False
+    if not self._rmta_target_meta_ok(modeldata, target_side, abort_hyst=abort_hyst):
       return False, False
     return True, False
 
@@ -1265,9 +1304,27 @@ class DesireHelper:
       right_dashed = self.right.lane_line_info_mod in (0, 5)
       right_solid_blocked = self.right.lane_line_info_mod in (1, 3, 4, 8)
       right_prob_ok = (p_r_m is None) or (p_r_m >= 0.50)
+      right_meta_ok = self._rmta_target_meta_ok(modeldata, self.right, fork_or_merge=True)
+      lw_r_meta, re_r_meta = self._rmta_target_meta_geometry(modeldata, self.right)
+      meta_right_opening = False
+      if lw_r_meta is not None and re_r_meta is not None:
+        if lw_r_meta <= 2.10 or re_r_meta <= 2.00:
+          self._rmta_meta_r_narrow_s = min(5.0, self._rmta_meta_r_narrow_s + DT_MDL)
+          self._rmta_meta_r_open_s = 0.0
+        elif self._rmta_meta_r_narrow_s >= 0.30 and lw_r_meta >= 2.75 and re_r_meta >= 2.75:
+          self._rmta_meta_r_open_s += DT_MDL
+          if self._rmta_meta_r_open_s >= 0.15:
+            meta_right_opening = True
+            self._rmta_meta_r_narrow_s = 0.0
+            self._rmta_meta_r_open_s = 0.0
+        else:
+          self._rmta_meta_r_open_s = 0.0
+      else:
+        self._rmta_meta_r_open_s = 0.0
       right_safety_ok = (
         self.right.lane_change_available
         and self.right.edge_available
+        and right_meta_ok
         and right_non_yellow
         and (not right_solid_blocked)
         and right_prob_ok
@@ -1277,7 +1334,7 @@ class DesireHelper:
         and not self._rmta_rf_cutin
         and right_front_ok
       )
-      right_opening = bool(self.right.lane_appeared or self.right.lane_available_trigger)
+      right_opening = bool(self.right.lane_appeared or self.right.lane_available_trigger or meta_right_opening)
       left_fork_opening = bool(
         self.left.lane_available_trigger
         or (self.left.lane_available and not self.left.lane_available_last)
@@ -1299,10 +1356,12 @@ class DesireHelper:
             return
       else:
         self._rmta_fork_prepos_s = 0.0
-        if right_opening and not left_fork_opening:
+        if right_opening and right_meta_ok and not left_fork_opening:
           self.rmta_fork_takeover = True
     else:
       self._rmta_fork_prepos_s = 0.0
+      self._rmta_meta_r_narrow_s = 0.0
+      self._rmta_meta_r_open_s = 0.0
 
     # 1-b) Experimental Toggle 4: K8LaneEndMergeAssist (LinkClass=1/2/5 early merge assist on ending lane; placed before expressway_road return)
     # Step 53: 0x1B5 asymmetric taper cross-check (suppress parallel continuing mainline false merge; allow night/rain merge when 0x1B5 q3/3 confirms 0.5s taper + dashed inner line; fail-open if 0x1B5 unavailable)
@@ -1319,7 +1378,7 @@ class DesireHelper:
       lead_r_m = radarState.leadRight
       if self._is_last_lane(self.right) and self._rmta_side_strict_clear(self.left, urgent=True):
         blind_rain_l = self._rmta_wiper_blocked and (merge_mdl_avg_p < 0.50 or (p_l_m is not None and p_l_m < 0.45))
-        left_merge_ok = (not blind_rain_l) and self._rmta_target_lane_front_safe(lead_l_m, v_ego, max(40.0, v_ego * 1.5), min_speed_kph=30.0, min_ttc=4.0)
+        left_merge_ok = (not blind_rain_l) and self._rmta_target_meta_ok(modeldata, self.left, fork_or_merge=True) and self._rmta_target_lane_front_safe(lead_l_m, v_ego, max(40.0, v_ego * 1.5), min_speed_kph=30.0, min_ttc=4.0)
         if left_merge_ok:
           self._clear_rmta_overtake_all()
           self._start_rmta_lc(BLINKER_LEFT, "merge", carstate=carstate, target_lead=lead_l_m, opening=True)
@@ -1329,7 +1388,7 @@ class DesireHelper:
           self.rmta_merge_stop_takeover = True
       elif self._is_last_lane(self.left) and self._rmta_side_strict_clear(self.right, urgent=True):
         blind_rain_r = self._rmta_wiper_blocked and (merge_mdl_avg_p < 0.50 or (p_r_m is not None and p_r_m < 0.45))
-        right_merge_ok = (not blind_rain_r) and self._rmta_target_lane_front_safe(lead_r_m, v_ego, max(40.0, v_ego * 1.5), min_speed_kph=30.0, min_ttc=4.0)
+        right_merge_ok = (not blind_rain_r) and self._rmta_target_meta_ok(modeldata, self.right, fork_or_merge=True) and self._rmta_target_lane_front_safe(lead_r_m, v_ego, max(40.0, v_ego * 1.5), min_speed_kph=30.0, min_ttc=4.0)
         if right_merge_ok:
           self._clear_rmta_overtake_all()
           self._start_rmta_lc(BLINKER_RIGHT, "merge", carstate=carstate, target_lead=lead_r_m, opening=True)

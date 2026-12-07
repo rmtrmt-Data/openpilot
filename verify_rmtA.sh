@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# [rmtA Step 56d] 콤마4(Comma 4) 차량 적용 직전 원클릭 문법·정적 무결성·빌드 검증 스크립트
+# [rmtA Step 58] 콤마4(Comma 4) 차량 적용 직전 원클릭 문법·정적 무결성·빌드 검증 스크립트
 # 사용법: cd /data/openpilot && bash verify_rmtA.sh
 set -euo pipefail
 
@@ -20,7 +20,7 @@ on_error() {
 trap on_error ERR
 
 echo "=========================================="
-echo " [rmtA Step 56d] 차량 적용 전 검증 시작"
+echo " [rmtA Step 58] 차량 적용 전 검증 시작"
 echo "=========================================="
 
 if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
@@ -77,7 +77,7 @@ for f in "${FILES[@]}"; do
 done
 echo "✅ py_compile ${#FILES[@]}/${#FILES[@]} PASS"
 
-echo "[3/3] Step 56d 정적·스키마·토글 무결성 스모크 검사..."
+echo "[3/3] Step 58 정적·스키마·토글 무결성 스모크 검사..."
 "$PY_BIN" - "$DBC_ROOT" "$OP_ROOT" << 'PYEOF'
 import json, os, re, sys
 dbc_root, op_root = sys.argv[1], sys.argv[2]
@@ -123,7 +123,15 @@ csv_txt = open(f"{op_root}/selfdrive/carrot/carrot_serv.py", encoding="utf-8").r
 assert "eff_curve_cap < (v_cruise_ref + 2.0)" in csv_txt, "F30 fix 1 missing in carrot_serv.py"
 assert "desired_speed < (v_cruise_ref - 2.0)" in csv_txt, "F30 fix 2 missing in carrot_serv.py"
 
-print("✅ Step 56d Integrity Smoke PASS (12/12 K8* OFF, contiguous capnp @152, zero dangling refs, HUD 1684bb8 + F30 fixed)")
+dh_txt = open(f"{op_root}/selfdrive/controls/lib/desire_helper.py", encoding="utf-8").read()
+assert 'self.rmta_stock_lane_guard = self.params.get_bool("K8RmtAStockLaneGuard")' in dh_txt, "Step 58 cache missing"
+assert 'if self.rmta_stock_lane_guard:' in dh_txt, "Step 58 hot-path guard missing"
+assert 'if self.params.get_bool("K8RmtAStockLaneGuard"):' not in dh_txt, "Step 58 uncached hot-path still present"
+
+assert "def _rmta_target_meta_geometry(" in dh_txt, "Step 58 helper missing"
+assert "def _rmta_target_meta_ok(" in dh_txt, "Step 58 gate missing"
+assert "meta_right_opening" in dh_txt, "Step 58 fork ramp opening missing"
+print("✅ Step 58 Integrity Smoke PASS (12/12 K8* OFF, contiguous capnp @152, zero dangling refs, HUD 1684bb8 + F30 + Step 57 cache + Step 58 meta laneWidth/roadEdge gate)")
 PYEOF
 
 if [ -x "/data/openpilot/.venv/bin/scons" ]; then
@@ -137,5 +145,5 @@ else
 fi
 echo ""
 echo "=========================================="
-echo "✅ [rmtA Step 56d] 전체 검증 통과!"
+echo "✅ [rmtA Step 58] 전체 검증 통과!"
 echo "=========================================="
