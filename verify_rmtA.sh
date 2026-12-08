@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# [rmtA Step 58] 콤마4(Comma 4) 차량 적용 직전 원클릭 문법·정적 무결성·빌드 검증 스크립트
+# [rmtA Step 59i] 콤마4(Comma 4) 차량 적용 직전 원클릭 문법·정적 무결성·빌드 검증 스크립트
 # 사용법: cd /data/openpilot && bash verify_rmtA.sh
 set -euo pipefail
 
@@ -20,7 +20,7 @@ on_error() {
 trap on_error ERR
 
 echo "=========================================="
-echo " [rmtA Step 58] 차량 적용 전 검증 시작"
+echo " [rmtA Step 59i] 차량 적용 전 검증 시작"
 echo "=========================================="
 
 if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
@@ -77,7 +77,7 @@ for f in "${FILES[@]}"; do
 done
 echo "✅ py_compile ${#FILES[@]}/${#FILES[@]} PASS"
 
-echo "[3/3] Step 58 정적·스키마·토글 무결성 스모크 검사..."
+echo "[3/3] Step 59i 정적·스키마·토글 무결성 스모크 검사..."
 "$PY_BIN" - "$DBC_ROOT" "$OP_ROOT" << 'PYEOF'
 import json, os, re, sys
 dbc_root, op_root = sys.argv[1], sys.argv[2]
@@ -109,18 +109,20 @@ def walk(o):
   elif isinstance(o, list):
     for x in o: walk(x)
 walk(csj_data)
-assert k8_pk == set(k8_csj.keys()) and len(k8_pk) == 12, f"K8* key mismatch: {k8_pk ^ set(k8_csj.keys())}"
+assert k8_pk == set(k8_csj.keys()) and len(k8_pk) == 13, f"K8* key mismatch: {k8_pk ^ set(k8_csj.keys())}"
 assert all(v == 0 for v in k8_csj.values()), f"Non-zero K8* default: {k8_csj}"
 
 cap = open(f"{dbc_root}/opendbc/car/car.capnp", encoding="utf-8").read()
-assert "rmtaForkNearActive @151 :Bool;" in cap and "rmtaPostForkRampHold @152 :Bool;" in cap
-assert "@153" not in cap.split("struct CarState")[1].split("struct RadarData")[0]
+assert "rmtaForkNearActive @151 :Bool;" in cap and "rmtaPostForkRampHold @152 :Bool;" in cap and "rmtaForkOvertakeLock @153 :Bool;" in cap and "rmtaNumLanes @154 :UInt8;" in cap
+assert "@155" not in cap.split("struct CarState")[1].split("struct RadarData")[0]
 
 hfd = open(f"{dbc_root}/opendbc/car/hyundai/hyundaicanfd.py", encoding="utf-8").read()
 assert "dashed_styles = {2: 8, 6: 10}" not in hfd, "HUD 8/10 bug still present"
 
 csv_txt = open(f"{op_root}/selfdrive/carrot/carrot_serv.py", encoding="utf-8").read()
 assert "eff_curve_cap < (v_cruise_ref + 2.0)" in csv_txt, "F30 fix 1 missing in carrot_serv.py"
+assert "eff_vturn_cap < (v_cruise_ref + 2.0)" in csv_txt, "Step 59i fake vturn gate missing in carrot_serv.py"
+assert "_rmta_unified_curve_kph" in csv_txt, "Step 59i unified bumpless curve arbitrator missing in carrot_serv.py"
 assert "desired_speed < (v_cruise_ref - 2.0)" in csv_txt, "F30 fix 2 missing in carrot_serv.py"
 
 dh_txt = open(f"{op_root}/selfdrive/controls/lib/desire_helper.py", encoding="utf-8").read()
@@ -131,7 +133,21 @@ assert 'if self.params.get_bool("K8RmtAStockLaneGuard"):' not in dh_txt, "Step 5
 assert "def _rmta_target_meta_geometry(" in dh_txt, "Step 58 helper missing"
 assert "def _rmta_target_meta_ok(" in dh_txt, "Step 58 gate missing"
 assert "meta_right_opening" in dh_txt, "Step 58 fork ramp opening missing"
-print("✅ Step 58 Integrity Smoke PASS (12/12 K8* OFF, contiguous capnp @152, zero dangling refs, HUD 1684bb8 + F30 + Step 57 cache + Step 58 meta laneWidth/roadEdge gate)")
+assert "l1_true_lane1" in dh_txt and "lw_l_meta < 2.20" in dh_txt, "Step 59i Lane-1-only gate missing"
+assert "rmtaForkOvertakeLock" in dh_txt and "_rmta_cam_tunnel_active" in dh_txt, "Step 59i 1500m fork lock / camExp tunnel missing"
+assert "_rmta_ot_escape_clear_s" in dh_txt and "30.0" in dh_txt, "Step 59i OT pass-confirm / F35 30s cooldown missing"
+assert "_rmta_cam_tunnel_elapsed_s" in dh_txt and "base_ce <= 6.0" in dh_txt and "self._rmta_cam_exp_hist.clear()" in dh_txt, "F36 fix missing"
+assert "v_esc_req" in dh_txt and "self._rmta_overtake_elapsed_s >= 60.0" in dh_txt, "F37 fix missing"
+assert "down_rate = 5.4 + 5.4 *" in csv_txt, "F38 continuous variable slew missing"
+cs_txt = open(f"{dbc_root}/opendbc/car/hyundai/carstate.py", encoding="utf-8").read()
+assert "hwy_049_match" not in cs_txt, "F34 false-positive hwy_049_match still present"
+assert "link_class in (1, 2, 5)" in cs_txt, "F39 fix missing in carstate.py"
+assert "self.rmta_num_lanes_pending[:24]" in cs_txt and "self.rmta_num_lanes_pending[-24:]" not in cs_txt, "F40 fix missing in carstate.py"
+assert "rmta_num_lanes" in cs_txt and "2000.0" in cs_txt, "Step 59i 0x4B9 numLanes / 2000m lock missing in carstate.py"
+assert "K8MultiLaneOvertakeFilter" in dh_txt and "self._rmta_ot_lead_reaccel_s" in dh_txt and "self._rmta_ot_left_brake_s" in dh_txt, "Step 59i multi-lane filter missing in desire_helper.py"
+assert "rmta_route_calc2_since" in cs_txt and "4.8" in cs_txt and "(dat_4bf[4] & 0x08)" in cs_txt, "Step 59i calc=2 4.8s grace / b4.bit3 lock missing"
+assert "rmtaForkOvertakeLock" in cs_txt and "rmta_fork_is_right_exit" in cs_txt, "Step 59i F34 + 1500m fork lock missing in carstate.py"
+print("✅ Step 59i Integrity Smoke PASS (13/13 K8* OFF, contiguous capnp @154, F34+F35, unified bumpless curve, 1500m fork OT lock, camExp tunnel, Lane-1-only, OT boost hold)")
 PYEOF
 
 if [ -x "/data/openpilot/.venv/bin/scons" ]; then
@@ -145,5 +161,23 @@ else
 fi
 echo ""
 echo "=========================================="
-echo "✅ [rmtA Step 58] 전체 검증 통과!"
+echo "✅ [rmtA Step 59i] 전체 검증 통과!"
 echo "=========================================="
+
+# [Step 59i] F39/F40/Step 59g/F42 핵심 심볼 스모크 검사
+python3 - << 'PYEOF'
+cs = open("opendbc_repo/opendbc/car/hyundai/carstate.py", encoding="utf-8").read()
+dh = open("openpilot/selfdrive/controls/lib/desire_helper.py", encoding="utf-8").read()
+checks = [
+    ("F40 carstate [:24]", "[:24]" in cs),
+    ("F39 carstate link_class in (1, 2, 5)", "link_class in (1, 2, 5)" in cs),
+    ("59g desire_helper dyn_req_m", "dyn_req_m" in dh),
+    ("59g desire_helper _rmta_lane1_from_ot_timeout", "_rmta_lane1_from_ot_timeout" in dh),
+    ("F42 desire_helper _rmta_lane1_ot_boost_s >= 60.0", "_rmta_lane1_ot_boost_s >= 60.0" in dh),
+    ("F42 desire_helper _rmta_prev_v_cruise_kph", "_rmta_prev_v_cruise_kph" in dh),
+    ("F42 desire_helper or l1_close_lead", "or l1_close_lead" in dh),
+]
+for name, ok in checks:
+    assert ok, f"SMOKE FAIL: {name}"
+print(f"[PASS] Step 59i F39/F40/59g/F42 smoke checks: {len(checks)}/{len(checks)} PASS")
+PYEOF

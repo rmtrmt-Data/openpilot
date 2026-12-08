@@ -262,6 +262,7 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"K8KeepRightLane1Return", {PERSISTENT, BOOL, "0"}},
     {"K8LaneEndMergeAssist", {PERSISTENT, BOOL, "0"}},
     {"K8RmtAStockLaneGuard", {PERSISTENT, BOOL, "0"}},
+    {"K8MultiLaneOvertakeFilter", {PERSISTENT, BOOL, "0"}},
     {"VehicleNaviSchoolZoneControl", {PERSISTENT, BOOL, "0"}},
     {"VehicleNaviDecelCancel", {PERSISTENT, BOOL, "0"}},
     {"VehicleNaviDecelCancelBox", {PERSISTENT, BOOL, "1"}},

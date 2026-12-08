@@ -227,7 +227,6 @@ class LongitudinalPlanner:
         ext_des_kph < (v_cruise_kph - 1.0)
         or (carrot_man_rmta is not None and int(getattr(carrot_man_rmta, 'xSpdType', -1)) >= 0)
         or bool(getattr(cs_rmta, 'rmtaNaviToll', False))
-        or bool(getattr(cs_rmta, 'rmtaForkPairActive', False))
         or bool(getattr(cs_rmta, 'rmtaPostForkRampHold', False))
         or bool(getattr(cs_rmta, 'naviRoundabout', False))
         or rmta_fork_cd_lp

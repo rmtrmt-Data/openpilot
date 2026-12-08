@@ -140,6 +140,11 @@ class CarrotServ:
     self._rmta_curve_shm_ts = 0.0
     self._rmta_ot_shm_mtime_ns = -1
     self._rmta_ot_shm_val = False
+    # Step 59: 단일 Bumpless 커브 중재기 상태 (vturn/hda_curve/hda_ramp/rmta_fork 통합)
+    self._rmta_unified_curve_kph = 250.0
+    self._rmta_unified_curve_src = None
+    self._rmta_unified_curve_src_ts = 0.0
+    self._rmta_unified_curve_ts = 0.0
     self.vpPosPointLatNavi = 0.0
     self.vpPosPointLonNavi = 0.0
     self.vpPosPointLat = 0.0
@@ -1534,8 +1539,9 @@ class CarrotServ:
       (vehicle_section_zone_speed, "hda_section"),
       (limit_speed, "road"),
     ]
-    if self.turnSpeedControlMode in [1,2]:
-      speed_n_sources.append((max(abs(vturn_speed), self.autoCurveSpeedLowerLimit), "vturn"))
+    eff_vturn_cap = max(abs(vturn_speed), self.autoCurveSpeedLowerLimit) if self.turnSpeedControlMode in [1, 2] else None
+    if eff_vturn_cap is not None and not self.k8RmtACurveSpeedControl:
+      speed_n_sources.append((eff_vturn_cap, "vturn"))
 
     route_speed = max(route_speed * self.mapTurnSpeedFactor, self.autoCurveSpeedLowerLimit)
     if self.turnSpeedControlMode == 2:
@@ -1545,10 +1551,13 @@ class CarrotServ:
       speed_n_sources.append((route_speed, "route"))
       #speed_n_sources.append((self.calculate_current_speed(dist, speed * self.mapTurnSpeedFactor, 0, 1.2), "route"))
 
+    eff_ramp_cap = None
     if (self.k8StockRampSpeedControl and self.vehicleNaviCanControl > 0 and not self.external_navigation_active and
         self.autoTurnControl in (2, 3) and CS is not None and not (CS.gasPressed or CS.brakePressed) and
         stock_ramp_cap is not None and math.isfinite(stock_ramp_cap) and 0 < stock_ramp_cap < 250):
-      speed_n_sources.append((max(stock_ramp_cap, self.autoCurveSpeedLowerLimit), "hda_ramp"))
+      eff_ramp_cap = max(stock_ramp_cap, self.autoCurveSpeedLowerLimit)
+      if not self.k8RmtACurveSpeedControl:
+        speed_n_sources.append((eff_ramp_cap, "hda_ramp"))
     base_spd = min(s[0] for s in speed_n_sources)
     rmta_lc = int(getattr(CS, "rmtaLinkClass", 0)) if CS is not None else 0
     rmta_eff = float(getattr(CS, "rmtaEffectiveSpeedLimit", 0.0)) if CS is not None else 0.0
@@ -1556,51 +1565,105 @@ class CarrotServ:
       self._rmta_link5_expressway_seen = True
     elif rmta_lc not in (1, 5):
       self._rmta_link5_expressway_seen = False
-    rmta_fork_road_ok = (rmta_lc == 1) or (rmta_lc == 5 and (rmta_eff >= 80.0 or (self._rmta_link5_expressway_seen and rmta_eff >= 60.0)))
-    # Step 50: Frwinfo==0 구간에서도 0x4BF 350m 카운트다운은 고속도로(LinkClass=1) 및 80km/h+ 전용도로(LinkClass=5, 70km/h 시내간선 s36~s38 차단)에서만 활성
+    # Step 59 (F34 통합): 확정 분기 카운트다운(rmtaForkCountdownActive)만 분기 감속 허용 (직진 본선 fork_pair 오감속 제거)
     rmta_fork_countdown_ok = bool(getattr(CS, "rmtaForkCountdownActive", False)) and ((rmta_lc == 1) or (rmta_lc == 5 and rmta_eff >= 80.0))
     rmta_fork_gate = (
       self.k8RmtACurveSpeedControl and not self.external_navigation_active
       and CS is not None and not (CS.gasPressed or CS.brakePressed)
       and not getattr(CS, "rmtaNaviToll", False)
-      and (
-        (rmta_fork_road_ok
-         and getattr(CS, "rmtaForkPairActive", False)
-         and int(getattr(CS, "rmtaStubBranchType", 0)) == 0x49
-         and int(getattr(CS, "rmtaForkType", 0)) == 2)
-        or rmta_fork_countdown_ok
-      )
+      and rmta_fork_countdown_ok
     )
     v_cruise_ref = self._rmta_v_cruise_kph(CS, base_spd)
-    # Step 56c/56d (F30): aabc88:k8 0% deadzone cTurn + min(cTurn, stock ej vTurn);
-    # when K8RmtACurveSpeedControl is ON, only admit hda_curve below v_cruise_ref + 2.0 kph so non-decel gentle curves
-    # never hijack source="hda_curve" over road=200.0 (preserves pure ej 100% when K8RmtACurveSpeedControl is OFF).
+    eff_curve_cap = None
     if (stock_curve_cap is not None and math.isfinite(stock_curve_cap) and 0 < stock_curve_cap < 250
         and (self.k8StockCurveSpeedControl or self.k8StockRampCurvePreview or self.k8RmtACurveSpeedControl)
         and self.vehicleNaviCanControl > 0 and not self.external_navigation_active
         and CS is not None and not (CS.gasPressed or CS.brakePressed)):
       eff_curve_cap = max(stock_curve_cap, self.autoCurveSpeedLowerLimit)
-      if (not self.k8RmtACurveSpeedControl) or (eff_curve_cap < (v_cruise_ref + 2.0)):
+      if not self.k8RmtACurveSpeedControl:
         speed_n_sources.append((eff_curve_cap, "hda_curve"))
-    # rmtA Core Toggle 1: K8RmtACurveSpeedControl (72/67 hysteresis + chatter-free postFork 68 hold on LC=2/5)
+
+    # Step 59: 단일 Bumpless 커브 중재기 (가짜 vturn 150~199kph 직선 하이재킹 차단 + 핑퐁/계단 제거)
     if not rmta_fork_gate:
       self._rmta_fork_decel_active = False
     elif v_ego_kph >= 72.0:
       self._rmta_fork_decel_active = True
     elif v_ego_kph <= 67.0:
       self._rmta_fork_decel_active = False
-    if rmta_fork_gate and self._rmta_fork_decel_active:
-      fork_ref_spd = min(base_spd, v_cruise_ref)
-      fork_coast_cap = max(70.0, fork_ref_spd - 15.0, self.autoCurveSpeedLowerLimit)
-      speed_n_sources.append((fork_coast_cap, "rmta_fork"))
-    elif (self.k8RmtACurveSpeedControl and not self.external_navigation_active
-          and CS is not None and not (CS.gasPressed or CS.brakePressed)
-          and getattr(CS, "rmtaPostForkRampHold", False)):
-      speed_n_sources.append((max(68.0, self.autoCurveSpeedLowerLimit), "rmta_fork"))
+
+    if self.k8RmtACurveSpeedControl:
+      now_c = time.monotonic()
+      dt_c = min(0.25, max(0.02, now_c - self._rmta_unified_curve_ts)) if self._rmta_unified_curve_ts > 0.0 else 0.05
+      self._rmta_unified_curve_ts = now_c
+      pedal_override_c = (CS is not None and bool(CS.gasPressed or CS.brakePressed))
+      curve_cands = []
+      if eff_vturn_cap is not None and eff_vturn_cap < (v_cruise_ref + 2.0):
+        curve_cands.append((eff_vturn_cap, "vturn"))
+      if eff_ramp_cap is not None and eff_ramp_cap < (v_cruise_ref + 2.0):
+        curve_cands.append((eff_ramp_cap, "hda_ramp"))
+      if eff_curve_cap is not None and eff_curve_cap < (v_cruise_ref + 2.0):
+        curve_cands.append((eff_curve_cap, "hda_curve"))
+      if rmta_fork_gate and self._rmta_fork_decel_active:
+        fork_ref_spd = min(base_spd, v_cruise_ref)
+        fork_coast_cap = max(70.0, fork_ref_spd - 15.0, self.autoCurveSpeedLowerLimit)
+        if fork_coast_cap < (v_cruise_ref + 2.0):
+          curve_cands.append((fork_coast_cap, "rmta_fork"))
+      elif (not self.external_navigation_active and CS is not None and not pedal_override_c
+            and getattr(CS, "rmtaPostForkRampHold", False)):
+        post_cap = max(68.0, self.autoCurveSpeedLowerLimit)
+        if post_cap < (v_cruise_ref + 2.0):
+          curve_cands.append((post_cap, "rmta_fork"))
+
+      if pedal_override_c:
+        self._rmta_unified_curve_kph = 250.0
+        self._rmta_unified_curve_src = None
+      elif curve_cands:
+        raw_c_spd, raw_c_src = min(curve_cands, key=lambda x: x[0])
+        # Step 59b (F38): 20 kph 경계 단일 틱 점프 제거 -> 격차 비례 연속 가변 하향 슬루 (-5.4 ~ -10.8 kph/s)
+        gap_c = max(0.0, v_ego_kph - raw_c_spd)
+        down_rate = 5.4 + 5.4 * min(1.0, max(0.0, (gap_c - 15.0) / 10.0))
+        if self._rmta_unified_curve_kph >= 249.0:
+          start_c = min(max(v_ego_kph, raw_c_spd), v_cruise_ref + 2.0)
+          self._rmta_unified_curve_kph = max(raw_c_spd, start_c - down_rate * dt_c)
+          self._rmta_unified_curve_src = raw_c_src
+          self._rmta_unified_curve_src_ts = now_c
+        else:
+          if raw_c_spd < self._rmta_unified_curve_kph:
+            self._rmta_unified_curve_kph = max(raw_c_spd, self._rmta_unified_curve_kph - down_rate * dt_c)
+          else:
+            # 상향 복귀 슬루 +1.2 m/s^2 (+4.32 kph/s), 지연 0초 즉시 완만 복귀
+            self._rmta_unified_curve_kph = min(raw_c_spd, self._rmta_unified_curve_kph + 4.32 * dt_c)
+          # 소스 표기 히스테리시스 1.5s (5 kph 이상 더 강한 감속원 등장 시 즉시 교체)
+          prev_src_cands = [c[0] for c in curve_cands if c[1] == self._rmta_unified_curve_src]
+          if (self._rmta_unified_curve_src is None
+              or raw_c_src == self._rmta_unified_curve_src
+              or (now_c - self._rmta_unified_curve_src_ts) >= 1.5
+              or not prev_src_cands
+              or (raw_c_spd <= prev_src_cands[0] - 5.0)):
+            if raw_c_src != self._rmta_unified_curve_src:
+              self._rmta_unified_curve_src = raw_c_src
+              self._rmta_unified_curve_src_ts = now_c
+        self._rmta_unified_curve_kph = min(self._rmta_unified_curve_kph, v_cruise_ref + 1.9)
+        speed_n_sources.append((self._rmta_unified_curve_kph, self._rmta_unified_curve_src or raw_c_src))
+      else:
+        ceil_rec = min(base_spd, v_cruise_ref)
+        if self._rmta_unified_curve_kph < ceil_rec - 1.0:
+          self._rmta_unified_curve_kph = min(ceil_rec, self._rmta_unified_curve_kph + 4.32 * dt_c)
+          if self._rmta_unified_curve_kph < ceil_rec - 0.5:
+            speed_n_sources.append((self._rmta_unified_curve_kph, self._rmta_unified_curve_src or "hda_curve"))
+          else:
+            self._rmta_unified_curve_kph = 250.0
+            self._rmta_unified_curve_src = None
+        else:
+          self._rmta_unified_curve_kph = 250.0
+          self._rmta_unified_curve_src = None
+    else:
+      self._rmta_unified_curve_kph = 250.0
+      self._rmta_unified_curve_src = None
 
     desired_speed, source = min(speed_n_sources, key=lambda x: x[0])
     self._set_rmta_curve_decel_shm(bool(
-      self.k8RmtACurveSpeedControl and source == "hda_curve"
+      self.k8RmtACurveSpeedControl and source in ("hda_curve", "hda_ramp", "rmta_fork")
       and desired_speed < (v_cruise_ref - 2.0)
     ))
 
@@ -1620,7 +1683,7 @@ class CarrotServ:
           rmta_ot_active = self._rmta_ot_shm_val
       except OSError:
         rmta_ot_active = False
-      if (rmta_ot_active and not getattr(CS, "rmtaForkPairActive", False) and not rmta_fork_countdown_ok
+      if (rmta_ot_active and not rmta_fork_countdown_ok
           and not getattr(CS, "rmtaNaviToll", False) and not getattr(CS, "rmtaPostForkRampHold", False)
           and not getattr(CS, "naviRoundabout", False)):
         base_ot_spd = desired_speed

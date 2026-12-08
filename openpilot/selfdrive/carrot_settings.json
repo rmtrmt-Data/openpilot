@@ -824,6 +824,9 @@
             "K8RmtACurveSpeedControl",
             "K8RmtAJunctionLaneChange",
             "K8RmtAAutoOvertake",
+            "K8OvertakeAccelMargin",
+            "K8MultiLaneOvertakeFilter",
+            "K8PhantomBrakeFilter",
             "K8RmtAStockLaneGuard"
           ]
         },
@@ -833,8 +836,6 @@
           "en": "Experimental",
           "zh": "实验模式",
           "params": [
-            "K8PhantomBrakeFilter",
-            "K8OvertakeAccelMargin",
             "K8KeepRightLane1Return",
             "K8LaneEndMergeAssist"
           ]
@@ -5562,20 +5563,38 @@
     {
       "group": "rmtA",
       "name": "K8OvertakeAccelMargin",
-      "title": "추월 가속 마진",
+      "title": "↳ 추월 가속 마진",
       "descr": "자동 추월 차선변경 시작 시 +14km/h 부드럽게 가속하고, 추월 종료 또는 수동 액셀 추월 후 발을 뗄 때 브레이크 없이 -2.5km/h/s 타력 코스팅으로 복귀합니다. 커브·카메라·램프·분기점·앞차 근접 시 즉시 차단됩니다.\n[필수 함께 켜기] rmtA 탭 '자동 추월' ON (단독 ON 시 미동작)",
       "egroup": "RMTA",
-      "etitle": "Overtake accel margin",
-      "edescr": "Allows +5–10 km/h smooth acceleration during auto-overtake with a 22s timeout and coast release (-0.3 m/s²).\nSetup: Off by default. Active only when Auto overtake is on, strictly clamped to speed limit, camera, and ramp caps.",
+      "etitle": "↳ Overtake accel margin",
+      "edescr": "Allows +14 km/h smooth acceleration during auto-overtake (up to 60s cap) with coast release (-2.5 km/h/s). Strictly blocked on curves, cameras, ramps, forks, and tollgates.\nSetup: Off by default. Active only when Auto overtake is ON.",
       "cgroup": "rmtA",
-      "ctitle": "超车加速余量",
-      "cdescr": "自动超车期间允许+5~10km/h平顺加速，22秒超时并滑行恢复。\n设置：默认关闭。仅在“自动超车”开启时生效，严格遵守限速与摄像头上限。",
+      "ctitle": "↳ 超车加速余量",
+      "cdescr": "自动超车期间允许+14km/h平顺加速（最长60秒上限），结束后滑行恢复(-2.5km/h/s)；弯道、摄像头、匝道、分岔口及收费站即时屏蔽。\n设置：默认关闭，仅在“自动超车”开启时生效。",
       "min": 0,
       "max": 1,
       "default": 0,
       "unit": 1,
       "control": "toggle",
       "risk": "high"
+    },
+    {
+      "group": "rmtA",
+      "name": "K8MultiLaneOvertakeFilter",
+      "title": "↳ 다중차로 추월빈도 보정",
+      "descr": "자동 추월 ON 시 0x4B9 현재 도로 편도 차로 수를 감지해 왕복 6차로 이상(편도 3차로+)에서만 헛추월·갇힘·분기 방해를 줄입니다(왕복 4차로 출퇴근길은 무영향). 앞차 88% 미만 · 좌측 75m/2.7s 무차량(고속 이탈 55m 예외) · 8차로+ 분기 2,000m 잠금 · 앞차 재가속/좌측 감속 보류.\n[필수 함께 켜기] rmtA 탭 '자동 추월' ON (기본값 꺼짐: 기존 Step 59c와 100% 동일)",
+      "egroup": "RMTA",
+      "etitle": "↳ Multi-lane overtake filter",
+      "edescr": "Active only when Auto overtake is ON and road has >=3 one-way lanes (6+ lanes total via 0x4B9). Requires lead <88% cruise, left clear >=75m/2.7s (55m fast-pull exception), 2,000m fork lock on 8+ lanes, and lead re-accel / left braking hold. Zero impact on 4-lane roads.",
+      "cgroup": "rmtA",
+      "ctitle": "↳ 多车道超车频率修正",
+      "cdescr": "仅在自动超车开启且0x4B9检测为双向6车道及以上时生效，过滤无效超车与左侧拥堵受困，8车道以上分岔锁提前至2000m；双向4车道无影响。默认关闭。",
+      "min": 0,
+      "max": 1,
+      "default": 0,
+      "unit": 1,
+      "control": "toggle",
+      "risk": "medium"
     },
     {
       "group": "rmtA",
