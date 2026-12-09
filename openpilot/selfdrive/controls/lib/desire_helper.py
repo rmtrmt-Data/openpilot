@@ -84,6 +84,19 @@ class DesireHelper:
     self.carrot_cmd_index_last = 0
     self.atc_type = ""
     self.atc_active = 0  # 0: 없음, 1: ATC 동작, 2: 충돌
+    # [Step 61 Neon] Pure-CAN Stock-Navi TBT/ATC/NOO
+    self.k8_stock_navi_atc = False
+    self.k8_stock_navi_city_turn = False
+    self.k8_stock_navi_left_lc = False
+    self._sn_turn_peak_steer = 0.0
+    self._sn_turn_yaw_accum = 0.0
+    self._sn_turn_end_confirm = 0
+    self._sn_turn_gate_open = False
+    self._sn_turn_gate_type = ""
+    self._sn_turn_gate_last_td = 999.0
+    self._sn_atc_preblink_s = 0.0
+    self._sn_turn_pulse_timer = 0.0
+    self._sn_turn_pulse_frames = 0
 
     # auto lane change
     self.auto_lane_change_enable = False
@@ -159,6 +172,7 @@ class DesireHelper:
     self._rmta_lc_requested = False
     self._rmta_lc_kind = ""
     self._rmta_preblink_s = 0.0
+    self._sn_atc_preblink_s = 0.0
     self._rmta_preblink_target_s = 1.7
     self._rmta_preblink_soft_bad_s = 0.0
     self._rmta_road_q_ema = 0.5
@@ -289,7 +303,10 @@ class DesireHelper:
       self.rmta_keep_right_lane1_return = self.params.get_bool("K8KeepRightLane1Return")
       self.rmta_lane_end_merge = self.params.get_bool("K8LaneEndMergeAssist")
       self.rmta_stock_lane_guard = self.params.get_bool("K8RmtAStockLaneGuard")
-      if not (self.rmta_junction_lane_change or self.rmta_auto_overtake or self.rmta_keep_right_lane1_return or self.rmta_lane_end_merge):
+      self.k8_stock_navi_atc = self.params.get_bool("K8StockNaviAtc")
+      self.k8_stock_navi_city_turn = self.k8_stock_navi_atc and self.params.get_bool("K8StockNaviCityTurn")
+      self.k8_stock_navi_left_lc = self.k8_stock_navi_atc and self.params.get_bool("K8StockNaviLeftLc")
+      if not (self.rmta_junction_lane_change or self.rmta_auto_overtake or self.rmta_keep_right_lane1_return or self.rmta_lane_end_merge or self.k8_stock_navi_atc):
         self._reset_rmta_state()
 
   def _check_desire_state(self, modeldata, carstate, maneuver_type):
@@ -299,10 +316,49 @@ class DesireHelper:
 
     self.turn_desire_state = (desire_state[1] + desire_state[2]) > 0.1
 
-    if maneuver_type == "turn" and abs(carstate.steeringAngleDeg) > 80 and orientation_rate_future < orientation_rate:
-      self.turn_disable_count = int(10.0 / DT_MDL)
+    if self.k8_stock_navi_atc:
+      # [Step 61 Neon] PR #608 turn_done with K8 CAN-FD yawRate==0 fallback to orientationRate.z[5]
+      _steer_raw = float(getattr(carstate, "steeringAngleDeg", 0.0))
+      _steer_abs = abs(_steer_raw) if math.isfinite(_steer_raw) else 0.0
+      _v_turn = float(getattr(carstate, "vEgo", 0.0))
+      _turn_moving = math.isfinite(_v_turn) and _v_turn > 0.3
+      if maneuver_type == "turn":
+        if math.isfinite(_steer_raw):
+          self._sn_turn_peak_steer = max(self._sn_turn_peak_steer, _steer_abs)
+        if _turn_moving:
+          _gyro_yr = float(getattr(carstate, "yawRate", 0.0))
+          if math.isfinite(_gyro_yr) and abs(_gyro_yr) > 1e-4:
+            _yr_meas = abs(_gyro_yr)
+          else:
+            _yr_meas = orientation_rate
+          if math.isfinite(_yr_meas):
+            self._sn_turn_yaw_accum += _yr_meas * DT_MDL
+      else:
+        self._sn_turn_peak_steer = 0.0
+        self._sn_turn_yaw_accum = 0.0
+      _yr0_now = abs(float(modeldata.orientationRate.z[0])) if len(modeldata.orientationRate.z) > 0 else orientation_rate
+      _yr10_1s = abs(float(modeldata.orientationRate.z[10])) if len(modeldata.orientationRate.z) > 10 else orientation_rate_future
+      _yr_fin = math.isfinite(_yr0_now) and math.isfinite(_yr10_1s)
+      _model_eased = _yr_fin and (_yr10_1s < max(0.40 * _yr0_now, math.radians(5.0)))
+      _turn_done = (self._sn_turn_yaw_accum >= math.radians(150.0)) or (self._sn_turn_yaw_accum >= math.radians(60.0) and _model_eased)
+      _done_high_steer = (_turn_done and _steer_abs > 80.0 and orientation_rate_future < orientation_rate)
+      _done_unwound = (_turn_done and self._sn_turn_peak_steer >= 55.0 and _steer_abs <= max(45.0, self._sn_turn_peak_steer * 0.65))
+      if maneuver_type == "turn" and _turn_moving and (_done_high_steer or _done_unwound):
+        self._sn_turn_end_confirm += 1
+      else:
+        self._sn_turn_end_confirm = 0
+      if self._sn_turn_end_confirm >= round(0.35 / DT_MDL):
+        self.turn_disable_count = int(6.0 / DT_MDL)
+      else:
+        self.turn_disable_count = max(0, self.turn_disable_count - 1)
     else:
-      self.turn_disable_count = max(0, self.turn_disable_count - 1)
+      self._sn_turn_peak_steer = 0.0
+      self._sn_turn_yaw_accum = 0.0
+      self._sn_turn_end_confirm = 0
+      if maneuver_type == "turn" and abs(carstate.steeringAngleDeg) > 80 and orientation_rate_future < orientation_rate:
+        self.turn_disable_count = int(10.0 / DT_MDL)
+      else:
+        self.turn_disable_count = max(0, self.turn_disable_count - 1)
 
   # ─────────────────────────────────────────────
   # blinkers/ATC (원본 로직 유지, side 계산은 별개)
@@ -1083,7 +1139,7 @@ class DesireHelper:
 
   def _update_k8_rmta_assist(self, carstate, modeldata, radarState, lateral_active, driver_st, stalk_press, atc_enabled, road_cam_exp=None):
     """K8 HEV rmtA assist hook (v2 stabilized: stopped-car/TTC guard, LC-completion verify, climb-lock, merge-hold, wiper hysteresis)."""
-    if not (self.rmta_junction_lane_change or self.rmta_auto_overtake or self.rmta_keep_right_lane1_return or self.rmta_lane_end_merge):
+    if not (self.rmta_junction_lane_change or self.rmta_auto_overtake or self.rmta_keep_right_lane1_return or self.rmta_lane_end_merge or self.k8_stock_navi_atc):
       self._reset_rmta_state()
       return
 
@@ -1447,7 +1503,7 @@ class DesireHelper:
     self.rmta_fork_takeover = False
     # Step 59 (F34 통합): 확정 2km 카운트다운(rmtaForkCountdownActive)만 분기 진입 허용 (직진 본선 오탐 경로 폐기)
     fork_signal_ready = fork_countdown_ok
-    if (self.rmta_junction_lane_change and fork_expressway_road and v_ego_kph >= 50.0 and not self._rmta_fork_paused
+    if (self.rmta_junction_lane_change and (not self.k8_stock_navi_atc) and fork_expressway_road and v_ego_kph >= 50.0 and not self._rmta_fork_paused
         and self._rmta_fork_lc_cooldown_s <= 0.0 and not toll and not tunnel and self._rmta_tunnel_exit_cd_s <= 0.0 and not self._rmta_wiper_blocked
         and fork_signal_ready and self.lane_change_state == LaneChangeState.off):
       # Only drop +14 accel margin SHM here; clear full overtake/return states when fork LC actually fires
@@ -1585,7 +1641,9 @@ class DesireHelper:
     lead_r = radarState.leadRight
     # Step 59: 분기 1,500m 전부터 신규 추월 잠금 (기존 추월 중 복귀는 350m 전까지 허용해 조기 복귀 유도)
     fork_ot_lock_ok = bool(getattr(carstate, "rmtaForkOvertakeLock", False)) and ((link_class == 1) or (link_class == 5 and eff_limit >= 80.0))
-    fork_ot_block = bool(fork_countdown_ok or fork_ot_lock_ok)
+    sn_ot_lock = self.k8_stock_navi_atc and bool(getattr(carstate, "k8StockNaviOvertakeLock", False))
+    sn_l1_lock = sn_ot_lock and int(getattr(carstate, "k8StockNaviTurnInfo", -1)) in (1, 3)
+    fork_ot_block = bool(fork_countdown_ok or fork_ot_lock_ok or sn_ot_lock)
     if self.rmta_auto_overtake and (not fork_ot_block or self._rmta_overtake_pending or self._rmta_overtake_in_left or self._rmta_overtake_returning):
       if self._rmta_overtake_pending:
         # 좌측 차선변경 실제 완료 검증 (취소/실패 시 절대 우측(4차로) 오복귀 금지)
@@ -1893,6 +1951,7 @@ class DesireHelper:
       self._rmta_lane1_ot_boost_s = 0.0
     l1_in_lane1_dwell = (
       self.rmta_keep_right_lane1_return
+      and not sn_l1_lock
       and l1_true_lane1
       and not self._rmta_wiper_blocked
       and self.lane_change_state == LaneChangeState.off
@@ -1908,6 +1967,7 @@ class DesireHelper:
       not l1_close_lead
       and self._rmta_merge_hold_s <= 0.0
       and not fork_countdown_ok
+      and not sn_l1_lock
       and l1_curve_ok
       and l1_env_ok
       and abs(carstate.steeringAngleDeg) <= 15.0
@@ -1943,7 +2003,7 @@ class DesireHelper:
       self._rmta_lane1_cruise_s = 0.0
       self._rmta_lane1_hold_blocked_s = 0.0
       self._rmta_lane1_clear_s = 0.0
-      if not l1_true_lane1 or not self.rmta_keep_right_lane1_return or l1_congestion:
+      if not l1_true_lane1 or not self.rmta_keep_right_lane1_return or l1_congestion or sn_l1_lock:
         self._rmta_lane1_from_ot_timeout = False
 
     self._set_rmta_overtake_shm(
@@ -2111,8 +2171,57 @@ class DesireHelper:
     atc_lane_change_manual_only = (
       atc_lane_change_requested and
       not driver_enabled and
-      self.atc_type in ("fork left", "atc left")
+      self.atc_type in ("fork left", "atc left") and
+      not (self.k8_stock_navi_atc and self.k8_stock_navi_left_lc)
     )
+    # [Step 61 Neon] City turn wrong-lane guard + early-steer gate (Golgory v6.1)
+    _sn_wrong_lane_turn = False
+    _sn_turn_early_block = False
+    if self.k8_stock_navi_atc and self.k8_stock_navi_city_turn and not driver_enabled and self.atc_type in ("turn left", "turn right"):
+      if side is not None and self.turn_direction == TurnDirection.none:
+        _sn_outer_lane = (
+          getattr(getattr(side, "lane_exist_count", None), "counter", 0) > int(0.2 / DT_MDL) and
+          (side.lane_line_info_raw // 10 in (1, 3)) and side.lane_width >= 2.6
+        )
+        _sn_wrong_lane_turn = (
+          (_sn_outer_lane and v_ego > (8.0 / 3.6)) or
+          (v_ego > (35.0 / 3.6) and (side.lane_line_info_raw // 10 in (1, 3)) and
+           (side.lane_available or side.edge_available) and side.lane_width >= 2.6)
+        )
+      _td_sn = float(getattr(carrotMan, "xDistToTurn", 0.0)) if carrotMan is not None else 0.0
+      _ti_sn = int(getattr(carrotMan, "xTurnInfo", 0)) if carrotMan is not None else 0
+      if (self.turn_disable_count > 0 or self.atc_type != self._sn_turn_gate_type or
+          not math.isfinite(_td_sn) or _td_sn > 130.0 or _td_sn > self._sn_turn_gate_last_td + 15.0):
+        self._sn_turn_gate_open = False
+      self._sn_turn_gate_type = self.atc_type
+      self._sn_turn_gate_last_td = _td_sn if math.isfinite(_td_sn) else 999.0
+      if _ti_sn in (1, 2) and not self._sn_turn_gate_open and math.isfinite(_td_sn):
+        _ve_g = float(v_ego) if math.isfinite(v_ego) else 0.0
+        _g_hit = False
+        if self.atc_type == "turn right":
+          if _td_sn <= max(30.0, _ve_g * 1.6):
+            _g_hit = True
+          elif _td_sn <= 44.0 and len(modeldata.roadEdges) > 1 and len(modeldata.roadEdges[1].y) > 8:
+            _re1_0, _re1_8 = float(modeldata.roadEdges[1].y[0]), float(modeldata.roadEdges[1].y[8])
+            if math.isfinite(_re1_0) and math.isfinite(_re1_8) and (_re1_8 - _re1_0) >= 1.1 and _re1_8 >= 3.3:
+              _g_hit = True
+        elif self.atc_type == "turn left":
+          if _td_sn <= max(29.0, _ve_g * 1.6):
+            _g_hit = True
+          elif _td_sn <= 40.0 and len(modeldata.roadEdges) > 0 and len(modeldata.roadEdges[0].y) > 8:
+            _re0_0, _re0_8 = float(modeldata.roadEdges[0].y[0]), float(modeldata.roadEdges[0].y[8])
+            if math.isfinite(_re0_0) and math.isfinite(_re0_8) and (_re0_0 - _re0_8) >= 1.2 and _re0_8 <= -5.5:
+              _g_hit = True
+        if _g_hit:
+          self._sn_turn_gate_open = True
+      if not self._sn_turn_gate_open and self.turn_direction == TurnDirection.none:
+        _sn_turn_early_block = True
+    else:
+      self._sn_turn_gate_open = False
+      self._sn_turn_gate_type = ""
+      self._sn_turn_gate_last_td = 999.0
+    if _sn_wrong_lane_turn or _sn_turn_early_block:
+      desire_enabled = False
     atc_lane_change_only = atc_lane_change_requested and not driver_enabled
     # Do not treat a blocked->available retry as permission to cross solid/unknown lines.
     # Geometry-based ATC at the last lane still works when the lane/road edge opens up.
@@ -2221,6 +2330,7 @@ class DesireHelper:
         self.turn_direction = TurnDirection.none
 
         if self.lane_change_state == LaneChangeState.off:
+          self._sn_atc_preblink_s = 0.0
           # A lever press while the lamp is still flashing has no lamp edge but is still a fresh request.
           driver_desire_started = driver_enabled and (driver_changed or stalk_press == blinker_state)
           rmta_desire_started = self._rmta_lc_requested and not driver_enabled and self._rmta_preblink_s == 0.0
@@ -2242,6 +2352,7 @@ class DesireHelper:
           if side is None:
             self.lane_change_state = LaneChangeState.off
             self.lane_change_direction = LaneChangeDirection.none
+            self._sn_atc_preblink_s = 0.0
           else:
             self.lane_change_direction = LaneChangeDirection.left if blinker_state == BLINKER_LEFT else LaneChangeDirection.right
             # An explicit lever press asks for this change: no steering-torque confirmation needed.
@@ -2272,6 +2383,7 @@ class DesireHelper:
             if not desire_enabled or below_lane_change_speed:
               self.lane_change_state = LaneChangeState.off
               self.lane_change_direction = LaneChangeDirection.none
+              self._sn_atc_preblink_s = 0.0
             else:
               # 차선변경 시작 조건:
               # - side.lane_change_available는 BSD+object 포함(요구사항)
@@ -2284,8 +2396,31 @@ class DesireHelper:
               # Driver blinkers retain the existing retry behavior.
               block_released_auto = block_released and (driver_enabled or self.auto_lane_change_enable) and \
                                     not atc_lane_change_retry_line_blocked
+              # [Step 61 Neon] Mid-lane Pure-CAN ATC auto LC (2->3 lane highway exit / city pre-positioning)
+              # Requires K8 dashed line (10/15/30/35), vision+BSD+corner-radar+front-lead clear, and >=1.0s pre-blink.
+              _sn_atc_dashed_ready = False
+              if (self.k8_stock_navi_atc and atc_lane_change_only and (not atc_lane_change_manual_only)
+                  and self.laneChangeNeedTorque == 0 and (not self.next_lane_change)
+                  and (not carstate.steeringPressed) and carstate.canValid
+                  and side.lane_line_info_raw in (10, 15, 30, 35)
+                  and side.lane_change_available and side.bsd_hold_counter == 0
+                  and (not side.side_object_detected) and (not bsd_active)):
+                _sn_is_l = (blinker_state == BLINKER_LEFT)
+                _sn_rear_blk = self._rmta_lr_urgent_blocked if _sn_is_l else self._rmta_rr_urgent_blocked
+                _sn_cutin_blk = self._rmta_lf_cutin if _sn_is_l else self._rmta_rf_cutin
+                _sn_lead = radarState.leadLeft if _sn_is_l else radarState.leadRight
+                _sn_front_ok = self._rmta_target_lane_front_safe(
+                  _sn_lead, v_ego, max(35.0, v_ego * 1.5), min_speed_kph=25.0, min_ttc=3.5
+                )
+                if (not _sn_rear_blk) and (not _sn_cutin_blk) and _sn_front_ok:
+                  _sn_atc_dashed_ready = True
+              if _sn_atc_dashed_ready:
+                self._sn_atc_preblink_s = min(5.0, self._sn_atc_preblink_s + DT_MDL)
+              else:
+                self._sn_atc_preblink_s = 0.0
+              sn_atc_dashed_clear = _sn_atc_dashed_ready and (self._sn_atc_preblink_s >= 1.0)
               start_gate = (side.lane_change_available_geom and self.lane_change_delay == 0) or \
-                           side.lane_line_info_edge_detect or solid_line_blocked or block_released_auto or atc_line_release
+                           side.lane_line_info_edge_detect or solid_line_blocked or block_released_auto or atc_line_release or sn_atc_dashed_clear
               # Only automatic Tesla requests wait for their own echoed, physically confirmed lamp session.
               signal_ready = (not self.tesla_auto_signals or driver_enabled or
                               (self.auto_signal_request_id != 0 and
@@ -2308,10 +2443,10 @@ class DesireHelper:
                     can_start = True
                 else:
                   if torque_applied or ((not atc_lane_change_manual_only) and (
-                    auto_lane_change_trigger or side.lane_line_info_edge_detect or block_released_auto
+                    auto_lane_change_trigger or side.lane_line_info_edge_detect or block_released_auto or sn_atc_dashed_clear
                   )):
                     # 여기서는 시작 직전 안전성 체크
-                    if side.lane_change_available or atc_line_release:
+                    if side.lane_change_available or atc_line_release or sn_atc_dashed_clear:
                       can_start = True
               if can_start and assistant_direction and not self.tesla_auto_signals and self.assistant_lane.signal_route != 'ordinary':
                 # Reserve our lamp before publishing its intent. A delayed blink must never become driver input.
@@ -2324,6 +2459,7 @@ class DesireHelper:
                 self.carrot_lane_change_count = 0
                 self.lane_change_state = LaneChangeState.off
                 self.lane_change_direction = LaneChangeDirection.none
+                self._sn_atc_preblink_s = 0.0
               if can_start and self._rmta_lc_requested and not driver_enabled and self._rmta_preblink_s < self._rmta_preblink_target_s:
                 can_start = False
               if can_start:
@@ -2332,6 +2468,7 @@ class DesireHelper:
                   self.carrot_lane_change_count = 0
 
         elif self.lane_change_state == LaneChangeState.laneChangeStarting:
+          self._sn_atc_preblink_s = 0.0
           # A press before the car centre crossed the line re-lights this change's lamp and is ignored (never a second
           # lane at once); one after it asks for the next change. The model keeps the lane-change probability up
           # ~1.5 s past the crossing, so waiting for laneChangeFinishing missed them (2026-10-05 drive: 4/4 next-lane
@@ -2383,6 +2520,7 @@ class DesireHelper:
     if steering_pressed_cancel and self.lane_change_state != LaneChangeState.off:
       self.lane_change_direction = LaneChangeDirection.none
       self.lane_change_state = LaneChangeState.off
+      self._sn_atc_preblink_s = 0.0
       self.blinker_ignore = True
       if self._rmta_lc_requested:
         if cancel_is_right and (getattr(carstate, "rmtaForkPairActive", False) or int(getattr(carstate, "rmtaForkType", 0)) == 2 or getattr(carstate, "rmtaForkCountdownActive", False)):
@@ -2450,10 +2588,17 @@ class DesireHelper:
     # Origin is latched before injected lamps can look like driver input.
     # preLaneChange is excluded for stock ATC, but included for rmtA human-like pre-blink (1.2~1.5s before steering).
     turning = self.desire in (log.Desire.turnLeft, log.Desire.turnRight)
-    rmta_preblinking = (
-      self._rmta_lc_requested and not driver_enabled
+    sn_atc_preblinking = (
+      self.k8_stock_navi_atc and atc_lane_change_only and (not atc_lane_change_manual_only)
       and self.lane_change_state == LaneChangeState.preLaneChange
+      and self._sn_atc_preblink_s > 0.0
       and self.lane_change_direction in (LaneChangeDirection.left, LaneChangeDirection.right)
+    )
+    rmta_preblinking = (
+      (self._rmta_lc_requested and not driver_enabled
+       and self.lane_change_state == LaneChangeState.preLaneChange
+       and self.lane_change_direction in (LaneChangeDirection.left, LaneChangeDirection.right))
+      or sn_atc_preblinking
     )
     changing = self.lane_change_state in (LaneChangeState.laneChangeStarting, LaneChangeState.laneChangeFinishing) or rmta_preblinking
     continuing = changing if self.auto_turn_signal_lane_change else turning
@@ -2466,9 +2611,15 @@ class DesireHelper:
       self._rmta_preblink_soft_bad_s = 0.0
     if self.auto_turn_signal == LaneChangeDirection.none and atc_enabled and not driver_enabled and self.atc_active == 1:
       if turning and self.atc_type in ("turn left", "turn right"):
+        if self.kick_supported and getattr(carstate, "turnSignalDriverValid", False):
+          _atc_lamp = BLINKER_LEFT if self.lane_change_direction == LaneChangeDirection.left else BLINKER_RIGHT
+          self.boundary_indicator.own(time.monotonic(), _atc_lamp)
         self.auto_turn_signal = self.lane_change_direction
         self.auto_turn_signal_lane_change = False
-      elif self.lane_change_state == LaneChangeState.laneChangeStarting and atc_lane_change_only:
+      elif (self.lane_change_state == LaneChangeState.laneChangeStarting or sn_atc_preblinking) and atc_lane_change_only:
+        if self.kick_supported and getattr(carstate, "turnSignalDriverValid", False):
+          _atc_lamp = BLINKER_LEFT if self.lane_change_direction == LaneChangeDirection.left else BLINKER_RIGHT
+          self.boundary_indicator.own(time.monotonic(), _atc_lamp)
         self.auto_turn_signal = self.lane_change_direction
         self.auto_turn_signal_lane_change = True
     elif (self.auto_turn_signal == LaneChangeDirection.none and not driver_enabled
@@ -2480,6 +2631,30 @@ class DesireHelper:
         self.boundary_indicator.own(time.monotonic(), rmta_dir_lamp)
       self.auto_turn_signal = self.lane_change_direction
       self.auto_turn_signal_lane_change = True
+    # [Step 61b / v5.0] TurnPulse: re-ignite model turn intent every 5.5s (2 frames) after auto_turn_signal update
+    if (self.k8_stock_navi_atc and self.k8_stock_navi_city_turn
+        and self.desire in (log.Desire.turnLeft, log.Desire.turnRight)):
+      _tp_steer = abs(float(getattr(carstate, "steeringAngleDeg", 0.0)))
+      _tp_v = float(getattr(carstate, "vEgo", 0.0))
+      if self._sn_turn_pulse_frames > 0:
+        self._sn_turn_pulse_frames -= 1
+        self.desire = log.Desire.none
+        return self.desire
+      if (self._sn_turn_yaw_accum < math.radians(35.0)
+          and math.isfinite(_tp_steer) and _tp_steer < 45.0
+          and math.isfinite(_tp_v) and _tp_v > 0.5):
+        self._sn_turn_pulse_timer += DT_MDL
+        if self._sn_turn_pulse_timer >= 5.5:
+          self._sn_turn_pulse_timer = 0.0
+          self._sn_turn_pulse_frames = 1  # this frame + 1 more = 2 frames (0.10s)
+          self.desire = log.Desire.none
+          return self.desire
+      else:
+        self._sn_turn_pulse_timer = 0.0
+        self._sn_turn_pulse_frames = 0
+    else:
+      self._sn_turn_pulse_timer = 0.0
+      self._sn_turn_pulse_frames = 0
     return self.desire
 
   def _update_auto_signal(self, carstate, carrot_man, lateral_active, atc_enabled, atc_st, driver_st, previous,

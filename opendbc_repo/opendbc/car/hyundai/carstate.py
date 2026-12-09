@@ -418,6 +418,29 @@ class CarState(CarStateBase):
     self.rmta_post_fork_end_odom_m = 0.0
     self.rmta_1fa_unconfirmed_since = None
     self.rmta_prev_good_limit_kph = 0.0
+    # [Step 61 Neon] Pure-CAN Stock-Navi TBT/ATC/NOO (Golgory v6.3 core + K8 CAN-FD spec)
+    self.k8_stock_navi_atc = False
+    self.k8_stock_navi_city_turn = False
+    self.k8_stock_navi_left_lc = False
+    self.k8_stock_navi_ramp_ctrl = False
+    self.k8_stock_navi_dist_offset = 0.0
+    self.sn_4b4_last_ts = 0
+    self.sn_4b4_last_rx_t = 0.0
+    self.sn_4a3_last_ts = 0
+    self.sn_4a3_last_rx_t = 0.0
+    self.sn_4b9_last_ts = 0
+    self.sn_4bf_last_ts = 0
+    self.sn_4c1_last_ts = 0
+    self.sn_4dc_last_ts = 0
+    self.sn_active_path_idx = 0
+    self.sn_fow_horizon = []
+    self.sn_current_fow = 0
+    self.sn_seg_speed_limit = 0.0
+    self.sn_sub_exits = []
+    self.sn_last_mpp_stub = None
+    self.sn_turns = []
+    self.sn_ramp_limits = []
+    self.sn_ramp_curves = []
 
   def _get_legacy_cruise_buttons(self, cp):
     if self.CRUISE_BUTTON_LFA and cp.vl["CRUISE_BUTTON_LFA"]["CruiseSwLfa"] > 0:
@@ -1504,6 +1527,11 @@ class CarState(CarStateBase):
     self.rmta_phantom_brake_filter = self.op_params.get_bool("K8PhantomBrakeFilter")
     rmta_auto_ot_cs = self.op_params.get_bool("K8RmtAAutoOvertake")
     self.rmta_multilane_ot_filter = rmta_auto_ot_cs and self.op_params.get_bool("K8MultiLaneOvertakeFilter")
+    self.k8_stock_navi_atc = self.op_params.get_bool("K8StockNaviAtc")
+    self.k8_stock_navi_city_turn = self.k8_stock_navi_atc and self.op_params.get_bool("K8StockNaviCityTurn")
+    self.k8_stock_navi_left_lc = self.k8_stock_navi_atc and self.op_params.get_bool("K8StockNaviLeftLc")
+    self.k8_stock_navi_ramp_ctrl = self.k8_stock_navi_atc and self.op_params.get_bool("K8StockNaviRampControl")
+    self.k8_stock_navi_dist_offset = float(max(-30, min(30, int(self.op_params.get_int("K8StockNaviDistOffset")))))
     self.rmta_any_enabled = (
       self.op_params.get_bool("K8RmtACurveSpeedControl") or
       self.op_params.get_bool("K8RmtAJunctionLaneChange") or
@@ -1512,7 +1540,8 @@ class CarState(CarStateBase):
       self.op_params.get_bool("K8OvertakeAccelMargin") or
       self.op_params.get_bool("K8KeepRightLane1Return") or
       self.op_params.get_bool("K8LaneEndMergeAssist") or
-      self.op_params.get_bool("K8RmtAStockLaneGuard")
+      self.op_params.get_bool("K8RmtAStockLaneGuard") or
+      self.k8_stock_navi_atc
     )
 
   def _update_k8_rmta_signals(self, cp, ret):
@@ -1864,6 +1893,305 @@ class CarState(CarStateBase):
       self.rmta_num_lanes_pending = nl_keep
     ret.rmtaForkOvertakeLock = bool(fork_ot_lock_active)
     ret.rmtaNumLanes = int(self.rmta_num_lanes if link_class in (1, 5) else 0)
+    self._update_k8_stock_navi_can(cp, ret, now, link_class, toll_raw, route_grace_active)
+
+  def _sn_clear_all(self):
+    self.sn_turns.clear()
+    self.sn_sub_exits.clear()
+    self.sn_last_mpp_stub = None
+    self.sn_ramp_limits.clear()
+    self.sn_ramp_curves.clear()
+    self.sn_active_path_idx = 0
+
+  def _sn_fow_before(self, target):
+    fow = self.sn_current_fow
+    for d, f, _, _ in self.sn_fow_horizon:
+      if d < target - 20.0:
+        fow = f
+      else:
+        break
+    return fow
+
+  def _sn_upsert_fow(self, target, fow, lanes, spd_lim=0.0):
+    if fow <= 0:
+      return
+    self.sn_fow_horizon = [x for x in self.sn_fow_horizon if abs(x[0] - target) > 15.0]
+    self.sn_fow_horizon.append((target, fow, lanes, spd_lim))
+    self.sn_fow_horizon.sort(key=lambda x: x[0])
+    behind = [i for i, x in enumerate(self.sn_fow_horizon) if x[0] <= self.rmta_odometer_m]
+    if len(behind) > 1:
+      self.sn_fow_horizon = self.sn_fow_horizon[behind[-1]:]
+    if self.sn_fow_horizon and self.sn_fow_horizon[0][0] <= self.rmta_odometer_m:
+      self.sn_current_fow = self.sn_fow_horizon[0][1]
+      if self.sn_fow_horizon[0][3] > 0.0:
+        self.sn_seg_speed_limit = self.sn_fow_horizon[0][3]
+
+  def _sn_add_turn(self, target, turn_info, angle, fow, lanes, is_hw_exit=False):
+    # Pure-CAN input filter #2b (navi_turn.py): compound U-turn within 60m (|ang1+ang2| > 135 deg) -> invalidate both
+    for idx, item in enumerate(self.sn_turns):
+      if abs(item["target"] - target) <= 60.0 and ((item["turn_info"] in (1, 3)) == (turn_info in (1, 3))):
+        if abs(item["angle"] + float(angle)) > 135.0:
+          self.sn_turns.pop(idx)
+          return
+    # Direction-aware dedup_m (Golgory v6.3 + K8 spec): 120m gentle fork / 50m sharp turn
+    dedup_m = 120.0 if (turn_info in (3, 4) and abs(angle) < 60.0) else 50.0
+    for item in self.sn_turns:
+      if abs(item["target"] - target) <= dedup_m and ((item["turn_info"] in (1, 3)) == (turn_info in (1, 3))):
+        item.update(
+          target=min(item["target"], target) if turn_info in (3, 4) else target,
+          angle=float(angle), fow=int(fow), lanes=int(lanes),
+          is_hw_exit=bool(item["is_hw_exit"] or is_hw_exit),
+        )
+        if not item["is_hw_exit"] and abs(angle) >= 35.0:
+          item["turn_info"] = 1 if angle < 0 else 2
+        return
+    self.sn_turns.append({
+      "target": float(target),
+      "turn_info": int(turn_info),
+      "angle": float(angle),
+      "fow": int(fow),
+      "lanes": int(lanes),
+      "is_hw_exit": bool(is_hw_exit),
+    })
+    self.sn_turns.sort(key=lambda x: x["target"])
+    del self.sn_turns[16:]
+
+  def _sn_classify_mpp_stub(self, target, angle, fow, lanes, link_class):
+    # [Step 61b / v7.1] Block roundabout (FOW=9) stubs from registering as city/fork turns
+    if fow == 9:
+      return
+    pf = self._sn_fow_before(target)
+    comp_sub = next((s for s in self.sn_sub_exits if abs(s["target"] - target) <= 30.0 and s["btype"] == 0x49), None)
+    # Rule 1: Highway mainline -> IC/JC ramp (evaluated before city turn so steep IC exits work with CityTurn=0)
+    if fow in (3, 5, 7) and (pf == 2 or link_class == 1):
+      side_ang = (angle - comp_sub["angle"]) if (comp_sub is not None and abs(angle) < 5.0) else angle
+      if abs(side_ang) >= 5.0:
+        self._sn_add_turn(target, 3 if side_ang < 0 else 4, angle, fow, lanes, is_hw_exit=True)
+      return
+    # Rule 2: Inner IC/JC diverging Y-fork
+    if fow in (3, 5, 7) and comp_sub is not None and (angle * comp_sub["angle"] < 0.0) and abs(angle - comp_sub["angle"]) >= 20.0:
+      side_ang = angle - comp_sub["angle"]
+      self._sn_add_turn(target, 3 if side_ang < 0 else 4, angle, fow, lanes, is_hw_exit=True)
+      return
+    # Rule 3: City / arterial intersection turn (>=35 deg, K8 LinkClass=1 guard)
+    if abs(angle) >= 35.0:
+      if self.k8_stock_navi_city_turn and link_class != 1:
+        self._sn_add_turn(target, 1 if angle < 0 else 2, angle, fow, lanes, is_hw_exit=False)
+      return
+    # Rule 4: Arterial fork or ramp-exit merge
+    if self.k8_stock_navi_city_turn and ((abs(angle) >= 28.0 and link_class == 5) or (abs(angle) >= 20.0 and pf in (3, 5) and fow != pf)):
+      self._sn_add_turn(target, 3 if angle < 0 else 4, angle, fow, lanes, is_hw_exit=(pf in (2, 3, 5)))
+
+  def _sn_extract_byte_frames(self, cp, msg_name, addr):
+    frames = []
+    vl_all = getattr(cp, "vl_all", {})
+    if msg_name in vl_all and isinstance(vl_all[msg_name], dict):
+      batch = vl_all[msg_name]
+      sig_names = tuple(
+        "STUB_BRANCH_TYPE" if (msg_name == "NEW_MSG_4BF" and i == 3) else f"BYTE_{i + 1}"
+        for i in range(8)
+      )
+      if all(k in batch for k in sig_names):
+        n = min(len(batch[k]) for k in sig_names)
+        if n > 0:
+          for idx in range(n):
+            b_vals = [int(batch[sig_names[i]][idx]) for i in range(8)]
+            if any(v != 0xFF for v in b_vals):
+              frames.append(bytes(b_vals))
+          return frames
+    raw_dat = cp.dat.get(addr, b"")
+    if len(raw_dat) == 8 and raw_dat != b"\xff" * 8:
+      frames.append(bytes(raw_dat))
+    return frames
+
+  def _update_k8_stock_navi_can(self, cp, ret, now, link_class, toll_raw, route_grace_active):
+    ret.k8StockNaviTurnInfo = -1
+    ret.k8StockNaviTurnDist = 0.0
+    ret.k8StockNaviTurnAngle = 0.0
+    ret.k8StockNaviTurnNextInfo = -1
+    ret.k8StockNaviTurnNextDist = 0.0
+    ret.k8StockNaviTurnNextLanes = 0
+    ret.k8StockNaviRampCapKph = 0.0
+    ret.k8StockNaviOvertakeLock = False
+    ret.k8StockNaviRouteActive = False
+    if not self.k8_stock_navi_atc:
+      if self.sn_turns or self.sn_ramp_limits or self.sn_ramp_curves:
+        self._sn_clear_all()
+      return
+
+    if not route_grace_active:
+      if self.sn_turns or self.sn_ramp_limits or self.sn_ramp_curves:
+        self._sn_clear_all()
+      return
+
+    # [Step 61b / v7.1] 0x4B4 & 0x4A3 liveness guard (POS_OFFSET=8191 or >10s stale -> clear)
+    ts_4b4 = self._vehicle_navi_message_timestamp(cp, "NEW_MSG_4B4")
+    if ts_4b4 > self.sn_4b4_last_ts:
+      self.sn_4b4_last_ts = ts_4b4
+      self.sn_4b4_last_rx_t = now
+    vl_4b4 = cp.vl.get("NEW_MSG_4B4")
+    if vl_4b4 is not None and ts_4b4 > 0 and int(vl_4b4.get("POS_OFFSET", 0)) == 8191:
+      if self.sn_turns or self.sn_ramp_limits or self.sn_ramp_curves:
+        self._sn_clear_all()
+      return
+    if self.sn_4b4_last_rx_t > 0.0 and (now - self.sn_4b4_last_rx_t) > 10.0:
+      if self.sn_turns or self.sn_ramp_limits or self.sn_ramp_curves:
+        self._sn_clear_all()
+      return
+    ts_4a3 = self._vehicle_navi_message_timestamp(cp, "HDA_INFO_4A3")
+    if ts_4a3 > self.sn_4a3_last_ts:
+      self.sn_4a3_last_ts = ts_4a3
+      self.sn_4a3_last_rx_t = now
+    if self.sn_4a3_last_rx_t > 0.0 and (now - self.sn_4a3_last_rx_t) > 10.0:
+      if self.sn_turns or self.sn_ramp_limits or self.sn_ramp_curves:
+        self._sn_clear_all()
+      return
+
+    ret.k8StockNaviRouteActive = True
+    odom = self.rmta_odometer_m
+
+    # 1) Same-tick 0x4B9 -> 0x4BF strict order: parse 0x4B9 FOW/lanes/speed + PATH_INDEX sync first
+    ts_4b9 = self._vehicle_navi_message_timestamp(cp, "NEW_MSG_4B9")
+    if ts_4b9 > self.sn_4b9_last_ts:
+      self.sn_4b9_last_ts = ts_4b9
+      for fb in self._sn_extract_byte_frames(cp, "NEW_MSG_4B9", 0x4B9):
+        raw = int.from_bytes(fb, "little")
+        off = raw & 0x1FFF
+        pidx_4b9 = (raw >> 13) & 0x3F
+        calc = (raw >> 22) & 0x3
+        spc = (raw >> 27) & 0x1F
+        spd_lim = (spc - 1) * 5.0 if 1 < spc <= 31 else 0.0
+        fow = fb[4] & 0x0F
+        lanes = (fb[4] >> 4) & 0x0F
+        if calc == 1 and 1 <= pidx_4b9 <= 62:
+          if self.sn_active_path_idx > 0 and pidx_4b9 != self.sn_active_path_idx:
+            self._sn_clear_all()
+          self.sn_active_path_idx = pidx_4b9
+        if calc in (0, 1) and off <= 2500:
+          self._sn_upsert_fow(odom + float(off), fow, lanes, spd_lim)
+
+    # 2) Parse 0x4BF stub bursts (new turn registration only when rmta_route_state == 1)
+    ts_4bf = self._vehicle_navi_message_timestamp(cp, "NEW_MSG_4BF")
+    if ts_4bf > self.sn_4bf_last_ts:
+      self.sn_4bf_last_ts = ts_4bf
+      for fb in self._sn_extract_byte_frames(cp, "NEW_MSG_4BF", 0x4BF):
+        raw = int.from_bytes(fb, "little")
+        off = raw & 0x1FFF
+        pidx = (raw >> 13) & 0x3F
+        spf = (raw >> 21) & 0x7
+        btype = fb[3]
+        rattr = fb[4]
+        ang = float(fb[5] if fb[5] < 128 else (fb[5] - 256)) * 1.40625
+        fow = fb[6] & 0x0F
+        lanes = (fb[6] >> 4) & 0x0F
+        if not (0 <= off <= 2500) or pidx in (0, 63):
+          continue
+        tgt = odom + float(off)
+        if spf == 1 and btype in (0x49, 0x01):
+          if not any(abs(s["target"] - tgt) <= 10.0 and s["btype"] == btype for s in self.sn_sub_exits):
+            self.sn_sub_exits.append({"target": tgt, "angle": ang, "fow": fow, "btype": btype})
+            del self.sn_sub_exits[:-64]
+          if self.sn_last_mpp_stub is not None and abs(self.sn_last_mpp_stub["target"] - tgt) <= 30.0:
+            m = self.sn_last_mpp_stub
+            if m["calc_bit"] and self.rmta_route_state == 1:
+              self._sn_classify_mpp_stub(m["target"], m["angle"], m["fow"], m["lanes"], link_class)
+        elif spf == 0 and btype == 0xA9:
+          if self.sn_active_path_idx > 0 and pidx != self.sn_active_path_idx:
+            continue
+          calc_bit = bool(rattr & 0x08)
+          # Pure-CAN input filter #2a: ignore >135 deg single U-turn stub
+          if abs(ang) > 135.0:
+            continue
+          self.sn_last_mpp_stub = {"target": tgt, "angle": ang, "fow": fow, "lanes": lanes, "calc_bit": calc_bit}
+          if not calc_bit:
+            self.sn_turns = [t for t in self.sn_turns if abs(t["target"] - tgt) > 30.0]
+          elif self.rmta_route_state == 1:
+            self._sn_classify_mpp_stub(tgt, ang, fow, lanes, link_class)
+          self._sn_upsert_fow(tgt, fow, lanes)
+
+    # 3) Parse 0x4C1 (pidx=9 ramp speed limit 30..90 kph) & 0x4DC (pidx=9 ramp curvature)
+    if self.k8_stock_navi_ramp_ctrl:
+      ts_4c1 = self._vehicle_navi_message_timestamp(cp, "NEW_MSG_4C1")
+      if ts_4c1 > self.sn_4c1_last_ts:
+        self.sn_4c1_last_ts = ts_4c1
+        for fb in self._sn_extract_byte_frames(cp, "NEW_MSG_4C1", 0x4C1):
+          raw = int.from_bytes(fb, "little")
+          off = raw & 0x1FFF
+          pidx = (raw >> 13) & 0x3F
+          spc = (raw >> 27) & 0x1F
+          spd = (spc - 1) * 5.0 if 1 < spc <= 31 else 0.0
+          if pidx == 9 and 0 <= off <= 2500 and 30.0 <= spd <= 90.0:
+            tgt = odom + float(off)
+            self.sn_ramp_limits = [x for x in self.sn_ramp_limits if abs(x[0] - tgt) > 15.0]
+            self.sn_ramp_limits.append((tgt, spd))
+            self.sn_ramp_limits.sort(key=lambda x: x[0])
+            del self.sn_ramp_limits[32:]
+      ts_4dc = self._vehicle_navi_message_timestamp(cp, "NEW_MSG_4DC")
+      if ts_4dc > self.sn_4dc_last_ts:
+        self.sn_4dc_last_ts = ts_4dc
+        for fb in self._sn_extract_byte_frames(cp, "NEW_MSG_4DC", 0x4DC):
+          raw = int.from_bytes(fb, "little")
+          off = raw & 0x1FFF
+          pidx = (raw >> 13) & 0x3F
+          ptype = (raw >> 53) & 0x1F
+          val = (raw >> 33) & 0x3FF
+          if pidx == 9 and ptype == 1 and 0 <= off <= 2500 and 0 < val < 1023:
+            radius = 3.8 * abs(val - 511)
+            if 25.0 <= radius <= 360.0:
+              tgt = odom + float(off)
+              c_spd = max(30.0, min(90.0, math.sqrt(1.90 * radius) * 3.6))
+              self.sn_ramp_curves = [x for x in self.sn_ramp_curves if abs(x[0] - tgt) > 10.0]
+              self.sn_ramp_curves.append((tgt, c_spd))
+              self.sn_ramp_curves.sort(key=lambda x: x[0])
+              del self.sn_ramp_curves[64:]
+
+    # 4) Prune passed entries
+    self.sn_turns = [
+      t for t in self.sn_turns
+      if t["target"] >= odom - (35.0 if t["turn_info"] in (1, 2) else 5.0)
+    ]
+    self.sn_sub_exits = [s for s in self.sn_sub_exits if s["target"] >= odom - 30.0]
+    self.sn_ramp_limits = [x for x in self.sn_ramp_limits if x[0] >= odom - 40.0]
+    self.sn_ramp_curves = [x for x in self.sn_ramp_curves if x[0] >= odom - 40.0]
+
+    # 5) Emit primary & secondary turns + overtake lock + active-exit-gated ramp cap
+    hw_exit_armed = False
+    if self.sn_turns:
+      t0 = self.sn_turns[0]
+      ti0 = int(t0["turn_info"])
+      rem0 = t0["target"] - odom - self.k8_stock_navi_dist_offset
+      ret.k8StockNaviTurnInfo = ti0
+      ret.k8StockNaviTurnDist = float(max(-34.5, rem0)) if ti0 in (1, 2) else float(max(0.0, rem0))
+      ret.k8StockNaviTurnAngle = float(t0["angle"])
+      ret.k8StockNaviTurnNextLanes = int(t0["lanes"])
+      if len(self.sn_turns) > 1:
+        t1 = self.sn_turns[1]
+        ret.k8StockNaviTurnNextInfo = int(t1["turn_info"])
+        ret.k8StockNaviTurnNextDist = float(max(0.0, t1["target"] - odom - self.k8_stock_navi_dist_offset))
+
+      nl_now = int(self.rmta_num_lanes)
+      if t0["is_hw_exit"] or link_class == 1:
+        lock_lim = 2000.0 if nl_now >= 4 else 1500.0
+      else:
+        lock_lim = 800.0 if nl_now >= 3 else 700.0
+      if -35.0 <= rem0 <= lock_lim:
+        ret.k8StockNaviOvertakeLock = True
+      if t0["is_hw_exit"] and -25.0 <= rem0 <= 600.0:
+        hw_exit_armed = True
+
+    if self.k8_stock_navi_ramp_ctrl and (hw_exit_armed or link_class == 2) and not toll_raw:
+      caps = []
+      for tgt, spd_kph in (*self.sn_ramp_limits, *self.sn_ramp_curves):
+        rem = tgt - odom
+        if -25.0 <= rem <= 600.0:
+          v_tgt = spd_kph / 3.6
+          d_brk = max(0.0, rem - 1.5 * v_tgt)
+          cap_kph = 3.6 * math.sqrt(v_tgt * v_tgt + 2.0 * 0.95 * d_brk)
+          caps.append(cap_kph)
+      if caps:
+        min_cap = min(caps)
+        if min_cap < 250.0:
+          ret.k8StockNaviRampCapKph = float(min_cap)
 
   def _update_k8_stock_lane_1b5(self, cp, ret):
     """Step 50 (676b7b4+5629910): Decode K8 PE CCNC_0x1B5 (Bus 0, 20Hz) stock camera lane geometry.
@@ -2255,6 +2583,9 @@ class CarState(CarStateBase):
       self._update_k8_stock_lane_1b5(cp, ret)
       if self.rmta_any_enabled:
         self._update_k8_rmta_signals(cp, ret)
+      else:
+        ret.k8StockNaviTurnInfo = -1
+        ret.k8StockNaviTurnNextInfo = -1
 
     return ret
 
@@ -2271,6 +2602,8 @@ class CarState(CarStateBase):
         ("CLUSTER_SPEED_LIMIT", math.nan),
         ("NEW_MSG_4B8", math.nan),
         ("NEW_MSG_4BF", math.nan),
+        ("NEW_MSG_4C1", math.nan),
+        ("NEW_MSG_4DC", math.nan),
       ]
     if not (CP.flags & HyundaiFlags.CANFD_ALT_BUTTONS):
       # TODO: this can be removed once we add dynamic support to vl_all

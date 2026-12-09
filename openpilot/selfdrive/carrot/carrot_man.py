@@ -1463,7 +1463,7 @@ class CarrotMan:
 
   def vturn_speed(self, CS, sm):
     result = curve_speed(sm['modelV2'], CS.vEgo, self.autoCurveSpeedFactor,
-                         self.carrot_serv.autoCurveSpeedLowerLimit,
+                         self.carrot_serv.get_effective_curve_lower_limit(sm),
                          speed_ratio=CS.vCluRatio, a_ego=CS.aEgo)
     return self.vision_curve_speed.update(result, time.monotonic(), model_time=sm.logMonoTime['modelV2'])
 

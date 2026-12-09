@@ -126,6 +126,10 @@ class TbtBlinker:
     # the lamp while that same right-turn preparation waits; admission still uses
     # every ordinary lane/rear/driver gate above. Never join an active change.
     preparing_right = (state == 'preLaneChange' and direction == 'right' and nav.atcType in ('atc right', 'fork right'))
+    if not math.isfinite(cs.vEgo) or cs.vEgo < INDICATOR_SPEED_MIN:
+      self.ready_since = None
+      self.reason = 'idle'
+      return None
     if ((state != 'off' and not preparing_right) or cs.leftBlinker or cs.rightBlinker or busy or
         not front_clear or not candidate(cs, model, nav, distance_limit)):
       self.ready_since = None

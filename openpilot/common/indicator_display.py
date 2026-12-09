@@ -7,7 +7,7 @@ import time
 PATH = Path('/dev/shm/carrot-indicator-display.json')
 MAX_BYTES = 1024
 MAX_AGE = .6
-ORIGINS = {'turn': 'TBT 턴', 'lane': 'ATC 차선변경', 'tbt': '250m 우측',
+ORIGINS = {'turn': 'TBT 턴', 'lane': 'ATC 차선변경', 'tbt': 'TBT 차선',
            'manual': '운전자 차선접근', 'manual_turn': '운전자 수동 턴', 'model_path': '모델 경로',
            'model_desire': '모델 차선변경', 'model_turn': '모델 턴', 'bluetooth': 'BT 리모컨'}
 REASONS = {'confirming': '조건 확인 중', 'approach': '턴 지점 접근', 'turning': '턴 진행 중',
@@ -67,8 +67,10 @@ def current():
 def lines(value):
   direction = '좌' if value['direction'] == 'left' else '우'
   lamp = {'left': '좌 ON', 'right': '우 ON', 'both': '양쪽 ON', 'off': 'OFF', 'unknown': '미확인'}[value['lamp']]
+  reason_txt = (f"{'좌측' if value['direction'] == 'left' else '우측'} BSD 감지"
+                if value['reason'] == 'bsd' else REASONS[value['reason']])
   return (f"{direction} · {ORIGINS[value['origin']]} · {STATES[value['state']]}",
-          f"{REASONS[value['reason']]} / 차량 램프 {lamp}")
+          f"{reason_txt} / 차량 램프 {lamp}")
 
 
 _widths = {}

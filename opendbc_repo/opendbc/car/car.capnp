@@ -336,6 +336,15 @@ struct CarState {
   rmtaPostForkRampHold @152 :Bool;
   rmtaForkOvertakeLock @153 :Bool;
   rmtaNumLanes @154 :UInt8;
+  k8StockNaviTurnInfo @155 :Int8;
+  k8StockNaviTurnDist @156 :Float32;
+  k8StockNaviTurnAngle @157 :Float32;
+  k8StockNaviTurnNextInfo @158 :Int8;
+  k8StockNaviTurnNextDist @159 :Float32;
+  k8StockNaviTurnNextLanes @160 :UInt8;
+  k8StockNaviRampCapKph @161 :Float32;
+  k8StockNaviOvertakeLock @162 :Bool;
+  k8StockNaviRouteActive @163 :Bool;
 
   struct K8DisplayIcon {
     zone @0 :UInt8; # 0 front, 1 alternate front, 2 left front, 3 right front, 4 left rear, 5 right rear

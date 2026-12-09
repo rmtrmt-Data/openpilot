@@ -308,9 +308,13 @@ class HudRenderer(Widget):
                        urgent=state is not None and state.urgent)
     self._draw_cruise_speed_animation(rect)
     from openpilot.common.indicator_display import draw as draw_indicator
-    badge_width = min(500, rect.width * .62)
-    draw_indicator(rect.x + (rect.width-badge_width)/2, rect.y+rect.height*.16,
-                   badge_width, self._font_display, 26 if rect.width > 1200 else 19)
+    if rect.width <= 600:
+      badge_width = min(254, max(160, rect.width - 222))
+      draw_indicator(rect.x + 96, rect.y + 66, badge_width, self._font_display, 15)
+    else:
+      badge_width = min(500, rect.width * .62)
+      draw_indicator(rect.x + (rect.width-badge_width)/2, rect.y+rect.height*.16,
+                     badge_width, self._font_display, 26 if rect.width > 1200 else 19)
 
   def _paint(self, rect: rl.Rectangle) -> None:
 

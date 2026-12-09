@@ -145,6 +145,14 @@ class CarrotServ:
     self._rmta_unified_curve_src = None
     self._rmta_unified_curve_src_ts = 0.0
     self._rmta_unified_curve_ts = 0.0
+    # [Step 61 Neon] Pure-CAN Stock-Navi TBT/ATC/NOO
+    self.k8StockNaviAtc = False
+    self.k8StockNaviCityTurn = False
+    self.k8StockNaviRampControl = False
+    self._k8_sn_dashed_since = None
+    self._k8_sn_link_class = 0
+    self._k8_sn_bridge_active = False
+    self._k8_sn_apex_peak_steer = 0.0
     self.vpPosPointLatNavi = 0.0
     self.vpPosPointLonNavi = 0.0
     self.vpPosPointLat = 0.0
@@ -251,6 +259,9 @@ class CarrotServ:
     self.k8RmtAAutoOvertake = self.params.get_bool("K8RmtAAutoOvertake")
     self.k8PhantomBrakeFilter = self.params.get_bool("K8PhantomBrakeFilter")
     self.k8OvertakeAccelMargin = self.k8RmtAAutoOvertake and self.params.get_bool("K8OvertakeAccelMargin")
+    self.k8StockNaviAtc = self.params.get_bool("K8StockNaviAtc")
+    self.k8StockNaviCityTurn = self.k8StockNaviAtc and self.params.get_bool("K8StockNaviCityTurn")
+    self.k8StockNaviRampControl = self.k8StockNaviAtc and self.params.get_bool("K8StockNaviRampControl")
     self.vehicleNaviSchoolZoneControl = self.params.get_bool("VehicleNaviSchoolZoneControl")
     self.vehicleSpeedCameraControlMode = min(3, max(0, self.params.get_int("VehicleSpeedCameraControlMode")))
     self.autoNaviSpeedSafetyFactor = float(self.params.get_int("AutoNaviSpeedSafetyFactor")) * 0.01
@@ -586,6 +597,12 @@ class CarrotServ:
           self.gas_override_speed = v_ego_kph
       elif CS.gasPressed:
         self.gas_override_speed = max(v_ego_kph, self.gas_override_speed)
+    elif self.k8StockNaviAtc and source in ("atc", "atc2", "vturn", "route", "hda_curve", "hda_ramp", "sn_ramp"):
+      if CS.gasPressed:
+        self.gas_override_speed = max(v_ego_kph, self.gas_override_speed)
+      else:
+        self.gas_override_speed = 0
+        self.gas_pressed_state = False
     elif CS.gasPressed and not self.gas_pressed_state:
       self.gas_override_speed = max(v_ego_kph, self.gas_override_speed)
     else:
@@ -1200,13 +1217,73 @@ class CarrotServ:
 
   def update_auto_turn(self, v_ego_kph, sm, x_turn_info, x_dist_to_turn, check_steer=False):
     turn_speed = self.autoTurnControlSpeedTurn
-    fork_speed = self.nRoadLimitSpeed
+    fork_speed = self.nRoadLimitSpeed if self.nRoadLimitSpeed > 0 else (80 if self._k8_sn_bridge_active else 0)
     stop_speed = 1
     turn_dist_for_speed = self.autoTurnControlTurnEnd * turn_speed / 3.6 # 5
     fork_dist_for_speed = self.autoTurnControlTurnEnd * fork_speed / 3.6 # 5
     stop_dist_for_speed = 5
     start_fork_dist = np.interp(self.nRoadLimitSpeed, [30, 50, 100], [160, 200, 350])
     start_turn_dist = np.interp(self.nTBTNextRoadWidth, [5, 10], [43, 60])
+    if self._k8_sn_bridge_active:
+      if x_turn_info in (3, 4):
+        if self._k8_sn_link_class == 1:
+          start_fork_dist = max(float(start_fork_dist), 2000.0)
+        elif self._k8_sn_link_class == 2:
+          start_fork_dist = max(float(start_fork_dist), 1000.0)
+        elif self._k8_sn_link_class == 5:
+          start_fork_dist = max(float(start_fork_dist), 600.0)
+      elif x_turn_info in (1, 2):
+        start_fork_dist = max(float(start_fork_dist), 350.0)
+        _want_turn_type = "turn left" if x_turn_info == 1 else "turn right"
+        _early_latched = bool(check_steer and getattr(self, "atcType", "") == _want_turn_type and 0.0 <= float(x_dist_to_turn) <= 115.0)
+        _in_target_lane = False
+        _dashed_pocket_open = False
+        if sm is not None:
+          try:
+            _cs_t = sm["carState"] if (isinstance(sm, dict) and "carState" in sm) else (sm["carState"] if getattr(sm, "valid", {}).get("carState", False) else None)
+            if _cs_t is not None:
+              _tl_code = int(getattr(_cs_t, "leftLaneLine" if x_turn_info == 1 else "rightLaneLine", 0))
+              # K8 CAN-FD: color*10 + type (0=dashed, 5=DLM inner dashed; white=1, blue=3)
+              _tl_is_dashed = ((_tl_code % 10) in (0, 5)) and ((_tl_code // 10) in (1, 3))
+              if _tl_is_dashed:
+                if _early_latched and check_steer:
+                  _now_d = time.monotonic()
+                  if self._k8_sn_dashed_since is None:
+                    self._k8_sn_dashed_since = _now_d
+                  elif (_now_d - self._k8_sn_dashed_since) >= 0.30:
+                    _dashed_pocket_open = True
+                    _early_latched = False
+                elif not _early_latched:
+                  _dashed_pocket_open = True
+              else:
+                if check_steer:
+                  self._k8_sn_dashed_since = None
+                if not _early_latched:
+                  _adj_lane_open = False
+                  if (_tl_code // 10) != 2:
+                    _md_t = sm["modelV2"] if (isinstance(sm, dict) and "modelV2" in sm) else (sm["modelV2"] if getattr(sm, "valid", {}).get("modelV2", False) else None)
+                    if _md_t is None and _tl_code == 0:
+                      _adj_lane_open = True
+                    elif _md_t is not None:
+                      _m_meta = getattr(_md_t, "meta", None)
+                      _lc_av = bool(getattr(_m_meta, "laneChangeAvailableLeft" if x_turn_info == 1 else "laneChangeAvailableRight", False)) if _m_meta is not None else False
+                      _llp = getattr(_md_t, "laneLineProbs", None)
+                      _outer_p = float(_llp[0 if x_turn_info == 1 else 3]) if (_llp is not None and len(_llp) > 3) else 0.0
+                      if _lc_av or _outer_p > 0.35:
+                        _adj_lane_open = True
+                  _in_target_lane = not _adj_lane_open
+          except Exception:
+            _in_target_lane = False
+        if _dashed_pocket_open:
+          start_turn_dist = min(float(start_turn_dist), 43.0)
+        elif _early_latched:
+          start_turn_dist = max(float(start_turn_dist), 115.0)
+        elif _in_target_lane:
+          start_turn_dist = max(float(start_turn_dist), min(110.0, max(85.0, float(v_ego_kph) / 3.6 * 5.0)))
+      elif check_steer:
+        self._k8_sn_dashed_since = None
+    elif check_steer:
+      self._k8_sn_dashed_since = None
     turn_info_mapping = {
         1: {"type": "turn left", "speed": turn_speed, "dist": turn_dist_for_speed, "start": start_fork_dist},
         2: {"type": "turn right", "speed": turn_speed, "dist": turn_dist_for_speed, "start": start_fork_dist},
@@ -1250,7 +1327,7 @@ class CarrotServ:
         self.carrotArg = "ROAD";
 
     if check_steer:
-      if 0 <= x_dist_to_turn < atc_start_dist and atc_type in ["fork left", "fork right"]:
+      if 0 <= x_dist_to_turn < min(atc_start_dist, 400.0) and atc_type in ["fork left", "fork right"]:
         if not self.atc_paused:
           steering_pressed = sm["carState"].steeringPressed
           steering_torque = sm["carState"].steeringTorque
@@ -1363,6 +1440,33 @@ class CarrotServ:
     # Smooth linear margin taper 45..55 km/h (1.00 -> 1.05): zero step cliff at 45 km/h
     taper = min(1.0, max(0.0, (float(stock_curve_cap) - 45.0) / 10.0))
     return float(stock_curve_cap) * (1.0 + 0.05 * taper)
+
+  def get_effective_curve_lower_limit(self, sm):
+    base_lim = float(getattr(self, "autoCurveSpeedLowerLimit", 45))
+    if not getattr(self, "k8StockNaviAtc", False):
+      return base_lim
+    turn_lim = min(base_lim, float(getattr(self, "autoTurnControlSpeedTurn", 20)))
+    atc_t = str(getattr(self, "atcType", ""))
+    x_dist = float(getattr(self, "xDistToTurn", 0.0))
+    desire_turn = False
+    steer_abs = 0.0
+    if sm is not None:
+      try:
+        md = sm["modelV2"] if (isinstance(sm, dict) and "modelV2" in sm) else (sm["modelV2"] if getattr(sm, "valid", {}).get("modelV2", False) else None)
+        if md is not None:
+          desire_turn = str(getattr(getattr(md, "meta", None), "desire", "")) in ("turnLeft", "turnRight")
+        cs_l = sm["carState"] if (isinstance(sm, dict) and "carState" in sm) else (sm["carState"] if getattr(sm, "valid", {}).get("carState", False) else None)
+        if cs_l is not None:
+          s_raw = float(getattr(cs_l, "steeringAngleDeg", 0.0))
+          steer_abs = abs(s_raw) if math.isfinite(s_raw) else 0.0
+      except Exception:
+        pass
+    is_turning = (atc_t in ("turn left", "turn right")) or desire_turn
+    if not is_turning and not (x_dist <= 0.0 and steer_abs > 65.0 and atc_t in ("turn left", "turn right", "none", "") and getattr(self, "_k8_sn_apex_peak_steer", 0.0) > 65.0):
+      return base_lim
+    if (0.0 < x_dist <= 45.0) or (x_dist <= 0.0 and steer_abs > 65.0):
+      return turn_lim
+    return base_lim
 
   def update_navi(self, remote_ip, sm, pm, vturn_speed, coords, distances, route_speed, gps_service, *,
                   stock_ramp_cap=None, stock_curve_cap=None, refresh_params=True):
@@ -1495,9 +1599,42 @@ class CarrotServ:
         self.active_carrot = 4
 
     #print(f"sdi_speed: {sdi_speed}, vehicle_speed_camera_active: {vehicle_speed_camera_active}, xSpdType: {self.xSpdType}, xSpdDist: {self.xSpdDist}, active_carrot: {self.active_carrot}, v_ego_kph: {v_ego_kph}, nRoadLimitSpeed: {self.nRoadLimitSpeed}")
+    ### [Step 61 Neon] K8 Pure-CAN Stock-Navi TBT/ATC/NOO Bridge
+    self._k8_sn_link_class = int(getattr(CS, "rmtaLinkClass", 0)) if CS is not None else 0
+    k8_sn_bridge_active = False
+    k8_sn_fork_cap_dist = 0.0
+    if (self.k8StockNaviAtc and not self.external_navigation_active and CS is not None
+        and bool(getattr(CS, "k8StockNaviRouteActive", False))):
+      k8_sn_bridge_active = True
+      can_ti = int(getattr(CS, "k8StockNaviTurnInfo", -1))
+      can_td = float(getattr(CS, "k8StockNaviTurnDist", 0.0))
+      if (can_ti in (1, 2) and can_td > -35.0) or (can_ti > 0 and can_td > 0.0):
+        self.xTurnInfo = can_ti
+        self.xDistToTurn = can_td
+        self.xTurnInfoNext = int(getattr(CS, "k8StockNaviTurnNextInfo", -1))
+        self.xDistToTurnNext = float(getattr(CS, "k8StockNaviTurnNextDist", 0.0))
+        can_lanes = int(getattr(CS, "k8StockNaviTurnNextLanes", 0))
+        self.nTBTNextRoadWidth = max(5.0, min(14.0, can_lanes * 3.5)) if can_lanes > 0 else 7.0
+        if can_ti in (3, 4) and 0.0 < can_td <= 600.0:
+          k8_sn_fork_cap_dist = can_td
+      else:
+        self.xTurnInfo = -1
+        self.xDistToTurn = 0.0
+        self.xTurnInfoNext = -1
+        self.xDistToTurnNext = 0.0
+    elif self._k8_sn_bridge_active and not self.external_navigation_active:
+      self.xTurnInfo = -1
+      self.xDistToTurn = 0.0
+      self.xTurnInfoNext = -1
+      self.xDistToTurnNext = 0.0
+    self._k8_sn_bridge_active = k8_sn_bridge_active
+
     ### TBT 속도제어
     atc_desired, self.atcType, self.atcSpeed, self.atcDist = self.update_auto_turn(v_ego*3.6, sm, self.xTurnInfo, self.xDistToTurn, True)
     atc_desired_next, _, _, _ = self.update_auto_turn(v_ego*3.6, sm, self.xTurnInfoNext, self.xDistToTurnNext, False)
+    if k8_sn_fork_cap_dist > 0.0:
+      _sn_fcap = self.calculate_current_speed(k8_sn_fork_cap_dist - self.atcDist, 80.0, 2.0, self.autoNaviSpeedDecelRate)
+      atc_desired = min(atc_desired, _sn_fcap)
 
     if self.nSdiType  >= 0: # or self.active_carrot > 0:
       pass
@@ -1515,10 +1652,10 @@ class CarrotServ:
       #self.debugText = ""
       pass
 
-    if self.autoTurnControl not in [2, 3]:    # auto turn speed control
+    if self.autoTurnControl not in [2, 3] and not k8_sn_bridge_active:    # auto turn speed control
       atc_desired = atc_desired_next = 250
 
-    if self.autoTurnControl not in [1,2]:    # auto turn control
+    if self.autoTurnControl not in [1,2] and not k8_sn_bridge_active:    # auto turn control
       self.atcType = "none"
 
 
@@ -1539,11 +1676,12 @@ class CarrotServ:
       (vehicle_section_zone_speed, "hda_section"),
       (limit_speed, "road"),
     ]
-    eff_vturn_cap = max(abs(vturn_speed), self.autoCurveSpeedLowerLimit) if self.turnSpeedControlMode in [1, 2] else None
+    eff_curve_lower = self.get_effective_curve_lower_limit(sm)
+    eff_vturn_cap = max(abs(vturn_speed), eff_curve_lower) if self.turnSpeedControlMode in [1, 2] else None
     if eff_vturn_cap is not None and not self.k8RmtACurveSpeedControl:
       speed_n_sources.append((eff_vturn_cap, "vturn"))
 
-    route_speed = max(route_speed * self.mapTurnSpeedFactor, self.autoCurveSpeedLowerLimit)
+    route_speed = max(route_speed * self.mapTurnSpeedFactor, eff_curve_lower)
     if self.turnSpeedControlMode == 2:
       if -500 < self.xDistToTurn < 500:
         speed_n_sources.append((route_speed, "route"))
@@ -1568,11 +1706,19 @@ class CarrotServ:
     # Step 59 (F34 통합): 확정 분기 카운트다운(rmtaForkCountdownActive)만 분기 감속 허용 (직진 본선 fork_pair 오감속 제거)
     rmta_fork_countdown_ok = bool(getattr(CS, "rmtaForkCountdownActive", False)) and ((rmta_lc == 1) or (rmta_lc == 5 and rmta_eff >= 80.0))
     rmta_fork_gate = (
-      self.k8RmtACurveSpeedControl and not self.external_navigation_active
+      self.k8RmtACurveSpeedControl and not self.k8StockNaviAtc and not self.external_navigation_active
       and CS is not None and not (CS.gasPressed or CS.brakePressed)
       and not getattr(CS, "rmtaNaviToll", False)
       and rmta_fork_countdown_ok
     )
+    eff_sn_ramp_cap = None
+    if (k8_sn_bridge_active and self.k8StockNaviRampControl and CS is not None
+        and not (CS.gasPressed or CS.brakePressed)):
+      raw_sn_ramp = float(getattr(CS, "k8StockNaviRampCapKph", 0.0))
+      if math.isfinite(raw_sn_ramp) and 0.0 < raw_sn_ramp < 250.0:
+        eff_sn_ramp_cap = max(raw_sn_ramp, self.autoCurveSpeedLowerLimit)
+        if not self.k8RmtACurveSpeedControl:
+          speed_n_sources.append((eff_sn_ramp_cap, "sn_ramp"))
     v_cruise_ref = self._rmta_v_cruise_kph(CS, base_spd)
     eff_curve_cap = None
     if (stock_curve_cap is not None and math.isfinite(stock_curve_cap) and 0 < stock_curve_cap < 250
@@ -1603,6 +1749,8 @@ class CarrotServ:
         curve_cands.append((eff_ramp_cap, "hda_ramp"))
       if eff_curve_cap is not None and eff_curve_cap < (v_cruise_ref + 2.0):
         curve_cands.append((eff_curve_cap, "hda_curve"))
+      if eff_sn_ramp_cap is not None and eff_sn_ramp_cap < (v_cruise_ref + 2.0):
+        curve_cands.append((eff_sn_ramp_cap, "sn_ramp"))
       if rmta_fork_gate and self._rmta_fork_decel_active:
         fork_ref_spd = min(base_spd, v_cruise_ref)
         fork_coast_cap = max(70.0, fork_ref_spd - 15.0, self.autoCurveSpeedLowerLimit)
@@ -1661,15 +1809,46 @@ class CarrotServ:
       self._rmta_unified_curve_kph = 250.0
       self._rmta_unified_curve_src = None
 
+    # [Step 61b / v6.0-v6.3] Apex-Unwind: release atc/vturn decel on turn exit while preserving atc2/road/cam
+    if self.k8StockNaviAtc and CS is not None:
+      _s_raw = float(getattr(CS, "steeringAngleDeg", 0.0))
+      _s_abs = abs(_s_raw) if math.isfinite(_s_raw) else 0.0
+      _md_a = sm["modelV2"] if (isinstance(sm, dict) and "modelV2" in sm) else (sm["modelV2"] if getattr(sm, "valid", {}).get("modelV2", False) else None)
+      _des_turn = (str(getattr(getattr(_md_a, "meta", None), "desire", "")) in ("turnLeft", "turnRight")) if _md_a is not None else False
+      _in_city_turn = (self.atcType in ("turn left", "turn right")) or _des_turn
+      if _in_city_turn:
+        self._k8_sn_apex_peak_steer = max(self._k8_sn_apex_peak_steer, _s_abs)
+      elif _s_abs < 20.0:
+        self._k8_sn_apex_peak_steer = 0.0
+      _yr_easing = False
+      if _md_a is not None:
+        try:
+          _orz = _md_a.orientationRate.z
+          if len(_orz) > 10:
+            _y0, _y10 = float(_orz[0]), float(_orz[10])
+            if math.isfinite(_y0) and math.isfinite(_y10):
+              _yr_easing = (_y0 * _y10 >= 0.0) and (abs(_y10) <= abs(_y0) * 0.85)
+        except Exception:
+          pass
+      _apex_unwind = (
+        (self._k8_sn_apex_peak_steer >= 60.0 and _s_abs <= self._k8_sn_apex_peak_steer * 0.80 and _yr_easing)
+        or (self.atcType in ("turn left", "turn right") and self.xDistToTurn <= 0.0 and _s_abs <= 65.0)
+      )
+      if _apex_unwind:
+        speed_n_sources = [
+          (spd, src) for (spd, src) in speed_n_sources
+          if not ((src == "atc" and self.xDistToTurn <= 25.0) or src == "vturn")
+        ]
+
     desired_speed, source = min(speed_n_sources, key=lambda x: x[0])
     self._set_rmta_curve_decel_shm(bool(
-      self.k8RmtACurveSpeedControl and source in ("hda_curve", "hda_ramp", "rmta_fork")
+      self.k8RmtACurveSpeedControl and source in ("hda_curve", "hda_ramp", "rmta_fork", "sn_ramp")
       and desired_speed < (v_cruise_ref - 2.0)
     ))
 
     # rmtA Exp Toggle 2: K8OvertakeAccelMargin (+14 km/h from laneChangeStarting; strictly blocked on curve/ramp/fork/toll/camera)
     if (self.k8OvertakeAccelMargin and CS is not None and not CS.brakePressed
-        and source not in ("vturn", "route", "hda_ramp", "hda_curve", "rmta_fork", "cam", "sdi", "rear_cam", "hda", "hda_section", "school", "bump", "hda_bump")
+        and source not in ("vturn", "route", "hda_ramp", "hda_curve", "rmta_fork", "sn_ramp", "cam", "sdi", "rear_cam", "hda", "hda_section", "school", "bump", "hda_bump")
         and self.xSpdType < 0 and self.nSdiBlockType < 0 and self.nSdiPlusBlockType < 0):
       rmta_ot_active = False
       try:

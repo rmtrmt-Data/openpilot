@@ -35,10 +35,13 @@ class Publisher:
         elif auto_valid and str(meta.laneChangeState) == 'preLaneChange' and atc_type in ('atc left', 'atc right', 'fork left', 'fork right'):
           value = {'origin': 'lane', 'direction': atc_type.split()[-1], 'state': 'prepare', 'reason': 'waiting_conditions'}
         elif tbt_enabled and tbt.phase in ('idle', 'cooldown') and tbt.reason in ('confirming', 'waiting_conditions'):
+          tbt_dir = getattr(tbt, 'direction', 'right')
+          tbt_dir = tbt_dir if tbt_dir in ('left', 'right') else 'right'
           reason = tbt.reason
           if reason == 'waiting_conditions':
-            reason = 'bsd' if cs.rightBlindspot else 'front' if not front_clear else reason
-          value = {'origin': 'tbt', 'direction': 'right', 'state': 'prepare', 'reason': reason}
+            bsd_hit = cs.leftBlindspot if tbt_dir == 'left' else cs.rightBlindspot
+            reason = 'bsd' if bsd_hit else 'front' if not front_clear else reason
+          value = {'origin': 'tbt', 'direction': tbt_dir, 'state': 'prepare', 'reason': reason}
       if value is not None:
         self.previous, self.ended = value, None
       elif self.previous is not None:
