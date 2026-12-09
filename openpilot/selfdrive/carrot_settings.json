@@ -839,6 +839,19 @@
             "K8KeepRightLane1Return",
             "K8LaneEndMergeAssist"
           ]
+        },
+        {
+          "id": "RMTA_STOCK_NAVI",
+          "ko": "순정 내비",
+          "en": "Stock Navi",
+          "zh": "原厂导航",
+          "params": [
+            "K8StockNaviAtc",
+            "K8StockNaviCityTurn",
+            "K8StockNaviLeftLc",
+            "K8StockNaviRampControl",
+            "K8StockNaviDistOffset"
+          ]
         }
       ]
     }

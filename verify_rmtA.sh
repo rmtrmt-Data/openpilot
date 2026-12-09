@@ -234,6 +234,7 @@ checks = [
     ("Step61b CSRV get_effective_curve_lower_limit + Apex-Unwind", "def get_effective_curve_lower_limit" in csv and "_k8_sn_apex_peak_steer" in csv),
     ("Step61b DH TurnPulse sets self.desire after auto_turn_signal (F65)", "_sn_turn_pulse_timer" in dh and "self.desire = log.Desire.none" in dh),
     ("Step61b CSRV bridge falling-edge xTurnInfo clear (F66)", "elif self._k8_sn_bridge_active and not self.external_navigation_active:" in csv),
+    ("Step61b JSON menu includes RMTA_STOCK_NAVI 5 toggles (F67)", '"RMTA_STOCK_NAVI"' in open(f"{op_root}/selfdrive/carrot_settings.json", encoding="utf-8").read()),
 ]
 for name, ok in checks:
     assert ok, f"STEP 61 SMOKE FAIL: {name}"
