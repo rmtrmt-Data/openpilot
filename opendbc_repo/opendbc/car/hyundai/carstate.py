@@ -397,14 +397,6 @@ class CarState(CarStateBase):
     self.rmta_route_calc2_since = None
     self.rmta_num_lanes = 0
     self.rmta_num_lanes_pending = []
-    # Step 60: 0x4B9 spc fallback (15s TTL + LinkClass reset), 0x4C1 FOW/ramp, rear radar min-dist
-    self.rmta_4b9_spc_kph = 0.0
-    self.rmta_4b9_spc_ts = 0.0
-    self.rmta_4b9_prev_lc = 0
-    self.rmta_4c1_fow = 0
-    self.rmta_4c1_ramp_meta = False
-    self.rmta_4c1_ts = 0.0
-    self.rmta_4c1_last_ts = 0
     self.rmta_multilane_ot_filter = False
     self.rmta_exit_stub_until = 0.0
     self.rmta_merge_stub_until = 0.0
@@ -1520,9 +1512,7 @@ class CarState(CarStateBase):
       self.op_params.get_bool("K8OvertakeAccelMargin") or
       self.op_params.get_bool("K8KeepRightLane1Return") or
       self.op_params.get_bool("K8LaneEndMergeAssist") or
-      self.op_params.get_bool("K8RmtAStockLaneGuard") or
-      self.op_params.get_bool("K8RmtARampMergeRelease") or
-      (self.op_params.get_int("K8RmtACityTbtMode") > 0)
+      self.op_params.get_bool("K8RmtAStockLaneGuard")
     )
 
   def _update_k8_rmta_signals(self, cp, ret):
@@ -1559,6 +1549,9 @@ class CarState(CarStateBase):
       self.rmta_num_lanes_pending.clear()
     else:
       self.rmta_odometer_m += max(0.0, float(ret.vEgo)) * DT_CTRL
+      if link_class == 0:
+        self.rmta_num_lanes = 0
+        self.rmta_num_lanes_pending.clear()
 
     if self.rmta_prev_link_class == 2 and link_class != 2:
       self.rmta_fork_confirmed_exit = False
@@ -1639,8 +1632,8 @@ class CarState(CarStateBase):
         off_4b9_m = valid_4b9_raw & 0x1FFF
         fow_4b9 = valid_4b9_bytes[4] & 0x0F
         nl_4b9 = (valid_4b9_bytes[4] >> 4) & 0x0F
-        # Step 60d (F51): 0x4B9 현재 위치 편도 차로 수 추적 (LC=0 시내 포함, 정렬 오도미터 큐, 톨게이트 동결, nl==0 무시)
-        if not toll_raw and 1 <= nl_4b9 <= 6 and gear_str not in ("reverse", "park", "unknown"):
+        # Step 59d: 0x4B9 현재 위치 편도 차로 수 추적 (정렬 오도미터 큐, 톨게이트 동결, nl==0 무시)
+        if not toll_raw and 1 <= nl_4b9 <= 6 and gear_str not in ("reverse", "park", "unknown") and link_class != 0:
           if off_4b9_m <= 30 or (self.rmta_num_lanes == 0 and off_4b9_m <= 150):
             self.rmta_num_lanes = nl_4b9
           elif off_4b9_m <= 2500:
@@ -1652,13 +1645,6 @@ class CarState(CarStateBase):
                 self.rmta_num_lanes_pending = self.rmta_num_lanes_pending[:24]
         if self.rmta_route_state == 1 and 30 <= off_4b9_m <= 2500:
           self.rmta_4b9_fow_events.append((now, off_4b9_m, fow_4b9, self.rmta_odometer_m))
-        # Step 60b (F44): ADASIS v2 0x4B9 spc = (byte3 >> 3) & 0x1F; (spc - 1) * 5.0 kph (30..130 kph only)
-        spc_code = (valid_4b9_bytes[3] >> 3) & 0x1F
-        if 1 < spc_code <= 31:
-          spc_kph = float((spc_code - 1) * 5)
-          if 30.0 <= spc_kph <= 130.0:
-            self.rmta_4b9_spc_kph = spc_kph
-            self.rmta_4b9_spc_ts = now
     elif self.rmta_route_state == 1:
       route_age = now - self.rmta_route_state_ts
       if self.rmta_4b4_seen:
@@ -1871,48 +1857,13 @@ class CarState(CarStateBase):
       nl_keep = []
       for tgt_o, nl_v in self.rmta_num_lanes_pending:
         if tgt_o <= self.rmta_odometer_m + 10.0:
-          if not toll_raw and (self.rmta_odometer_m - tgt_o) <= 80.0 and link_class in (0, 1, 2, 5, 6):
+          if not toll_raw and (self.rmta_odometer_m - tgt_o) <= 80.0 and link_class in (1, 2, 5):
             self.rmta_num_lanes = nl_v
         else:
           nl_keep.append((tgt_o, nl_v))
       self.rmta_num_lanes_pending = nl_keep
     ret.rmtaForkOvertakeLock = bool(fork_ot_lock_active)
-    ret.rmtaNumLanes = int(self.rmta_num_lanes if link_class in (0, 1, 5, 6) else 0)
-    # Step 60: 0x4B9 spc TTL 15s + immediate reset on LinkClass change
-    if link_class != self.rmta_4b9_prev_lc:
-      self.rmta_4b9_spc_kph = 0.0
-      self.rmta_4b9_spc_ts = 0.0
-      self.rmta_4b9_prev_lc = link_class
-    if self.rmta_4b9_spc_kph > 0.0 and (now - self.rmta_4b9_spc_ts) > 15.0:
-      self.rmta_4b9_spc_kph = 0.0
-    ret.rmta4b9SpeedLimit = float(self.rmta_4b9_spc_kph)
-    # Step 60d (F52): 0x4C1 FOW/ramp metadata (reject 0xFF*8 padding + vl_all reverse scan, 5s TTL)
-    dat_4c1 = cp.dat.get(0x4C1, b"")
-    ts_4c1 = self._vehicle_navi_message_timestamp(cp, "NEW_MSG_4C1")
-    valid_4c1_bytes = None
-    if ts_4c1 > self.rmta_4c1_last_ts:
-      self.rmta_4c1_last_ts = ts_4c1
-      if len(dat_4c1) == 8 and dat_4c1 != b"\xff" * 8:
-        valid_4c1_bytes = bytes(dat_4c1)
-      elif "NEW_MSG_4C1" in getattr(cp, "vl_all", {}):
-        batch_4c1 = cp.vl_all["NEW_MSG_4C1"]
-        n_4c1 = len(batch_4c1.get("BYTE_1", ()))
-        for idx in range(n_4c1 - 1, -1, -1):
-          b_vals = [int(batch_4c1[f"BYTE_{i + 1}"][idx]) for i in range(8)]
-          if any(v != 0xFF for v in b_vals):
-            valid_4c1_bytes = bytes(b_vals)
-            break
-    if valid_4c1_bytes is not None:
-      self.rmta_4c1_fow = int(valid_4c1_bytes[4] & 0x0F)
-      self.rmta_4c1_ramp_meta = (self.rmta_4c1_fow == 2)
-      self.rmta_4c1_ts = now
-    if (now - self.rmta_4c1_ts) > 5.0:
-      self.rmta_4c1_fow = 0
-      self.rmta_4c1_ramp_meta = False
-    ret.rmta4c1Fow = int(self.rmta_4c1_fow)
-    ret.rmta4c1RampMeta = bool(self.rmta_4c1_ramp_meta)
-    # Step 60b (F44): Do NOT overwrite ret.rmtaEffectiveSpeedLimit here (keeps ALL-OFF 0-deviation from Step 59i).
-    # Consumers (carrot_serv.py) read ret.rmta4b9SpeedLimit ONLY when K8RmtACurveSpeedControl is ON.
+    ret.rmtaNumLanes = int(self.rmta_num_lanes if link_class in (1, 5) else 0)
 
   def _update_k8_stock_lane_1b5(self, cp, ret):
     """Step 50 (676b7b4+5629910): Decode K8 PE CCNC_0x1B5 (Bus 0, 20Hz) stock camera lane geometry.
@@ -2088,8 +2039,6 @@ class CarState(CarStateBase):
         bsm_info = self.cp_bsm.vl["BLINDSPOTS_REAR_CORNERS"]
         ret.leftBlindspot = (bsm_info["FL_INDICATOR"] + bsm_info["INDICATOR_LEFT_TWO"] + bsm_info["INDICATOR_LEFT_FOUR"]) > 0
         ret.rightBlindspot = (bsm_info["FR_INDICATOR"] + bsm_info["INDICATOR_RIGHT_TWO"] + bsm_info["INDICATOR_RIGHT_FOUR"]) > 0
-        ret.rmtaOemBsdLeft = bool(ret.leftBlindspot or bsm_info.get("LEFT_BLOCKED", 0) > 0)
-        ret.rmtaOemBsdRight = bool(ret.rightBlindspot or bsm_info.get("RIGHT_BLOCKED", 0) > 0)
 
     prev_main_buttons = self.main_buttons[-1]
     if self.cruise_buttons_alt2 is not None:
@@ -2159,11 +2108,6 @@ class CarState(CarStateBase):
       ret.rightLatDist = corner_max("RF_DETECT_LATERAL")
       ret.leftRearLongDist = self.lr_distance
       ret.rightRearLongDist = self.rr_distance
-      # Step 60: Plateau-filtered min rear radar distance across 0x162/0x1EA (guards >=24.5m plateau masking <15m car)
-      lr_valid = [float(info["LR_DETECT_DISTANCE"]) for info in corner_infos if 0.3 < float(info["LR_DETECT_DISTANCE"]) < 24.0]
-      rr_valid = [float(info["RR_DETECT_DISTANCE"]) for info in corner_infos if 0.3 < float(info["RR_DETECT_DISTANCE"]) < 24.0]
-      ret.rmtaRearRadarLeftDist = min(lr_valid) if lr_valid else 0.0
-      ret.rmtaRearRadarRightDist = min(rr_valid) if rr_valid else 0.0
       ret.leftRearLatDist = corner_max("LR_DETECT_LATERAL")
       ret.rightRearLatDist = corner_max("RR_DETECT_LATERAL")
       corner = True
@@ -2327,8 +2271,6 @@ class CarState(CarStateBase):
         ("CLUSTER_SPEED_LIMIT", math.nan),
         ("NEW_MSG_4B8", math.nan),
         ("NEW_MSG_4BF", math.nan),
-        ("NEW_MSG_4C1", math.nan),
-        ("NEW_MSG_4DC", math.nan),  # Step 60b (F46): Shadow-phase reserved ADASIS 0x4DC subscription for post-Shadow follow-up
       ]
     if not (CP.flags & HyundaiFlags.CANFD_ALT_BUTTONS):
       # TODO: this can be removed once we add dynamic support to vl_all

@@ -139,10 +139,6 @@ class CarrotServ:
     self._rmta_fork_decel_active = False
     self._rmta_curve_shm_ts = 0.0
     self._rmta_ot_shm_mtime_ns = -1
-    self._rmta_upcoming_curve_150m = False
-    self._rmta_ramp_peak_steer_deg = 0.0
-    self._rmta_shadow_badge = ""
-    self._rmta_city_wide_block_until = 0.0
     self._rmta_ot_shm_val = False
     # Step 59: 단일 Bumpless 커브 중재기 상태 (vturn/hda_curve/hda_ramp/rmta_fork 통합)
     self._rmta_unified_curve_kph = 250.0
@@ -255,11 +251,6 @@ class CarrotServ:
     self.k8RmtAAutoOvertake = self.params.get_bool("K8RmtAAutoOvertake")
     self.k8PhantomBrakeFilter = self.params.get_bool("K8PhantomBrakeFilter")
     self.k8OvertakeAccelMargin = self.k8RmtAAutoOvertake and self.params.get_bool("K8OvertakeAccelMargin")
-    # Step 60: Experimental toggles (all default=0, strict parent-child orphan isolation)
-    self.k8RmtARampMergeRelease = self.params.get_bool("K8RmtARampMergeRelease")
-    self.k8RmtACityTbtMode = min(2, max(0, self.params.get_int("K8RmtACityTbtMode")))
-    self.k8RmtACityMultiLanePrep = (self.k8RmtACityTbtMode == 2) and self.params.get_bool("K8RmtACityMultiLanePrep")
-    self.k8RmtACityHandoverAlert = (self.k8RmtACityTbtMode == 2) and self.params.get_bool("K8RmtACityHandoverAlert")
     self.vehicleNaviSchoolZoneControl = self.params.get_bool("VehicleNaviSchoolZoneControl")
     self.vehicleSpeedCameraControlMode = min(3, max(0, self.params.get_int("VehicleSpeedCameraControlMode")))
     self.autoNaviSpeedSafetyFactor = float(self.params.get_int("AutoNaviSpeedSafetyFactor")) * 0.01
@@ -1408,10 +1399,6 @@ class CarrotServ:
         self.nRoadLimitSpeed = rmta_eff_lim
       elif CS.speedLimit > 0:
         self.nRoadLimitSpeed = CS.speedLimit
-      elif (self.k8RmtACurveSpeedControl and (not getattr(CS, "rmta4c1RampMeta", False))
-            and float(getattr(CS, "rmta4b9SpeedLimit", 0.0)) >= 30.0):
-        # Step 60b (F44): Gated 0x4B9 spc fallback (Priority: 0x4C1 ramp > CS.speedLimit > 0x4B9 spc; 0-deviation when OFF)
-        self.nRoadLimitSpeed = float(CS.rmta4b9SpeedLimit)
     road_speed_limit_changed = self.nRoadLimitSpeed != self.nRoadLimitSpeed_last
     self.nRoadLimitSpeed_last = self.nRoadLimitSpeed
     if self.active_kisa_count > 0:
@@ -1588,10 +1575,9 @@ class CarrotServ:
     )
     v_cruise_ref = self._rmta_v_cruise_kph(CS, base_spd)
     eff_curve_cap = None
-    navi_can_eff = (self.vehicleNaviCanControl > 0) or self.k8RmtACurveSpeedControl or self.k8RmtARampMergeRelease or (self.k8RmtACityTbtMode > 0)
     if (stock_curve_cap is not None and math.isfinite(stock_curve_cap) and 0 < stock_curve_cap < 250
         and (self.k8StockCurveSpeedControl or self.k8StockRampCurvePreview or self.k8RmtACurveSpeedControl)
-        and navi_can_eff and not self.external_navigation_active
+        and self.vehicleNaviCanControl > 0 and not self.external_navigation_active
         and CS is not None and not (CS.gasPressed or CS.brakePressed)):
       eff_curve_cap = max(stock_curve_cap, self.autoCurveSpeedLowerLimit)
       if not self.k8RmtACurveSpeedControl:
@@ -1613,32 +1599,9 @@ class CarrotServ:
       curve_cands = []
       if eff_vturn_cap is not None and eff_vturn_cap < (v_cruise_ref + 2.0):
         curve_cands.append((eff_vturn_cap, "vturn"))
-      # Step 60 (CONFLICT-1): rmtA curve speed control excludes ej fixed-table eff_ramp_cap (zero dual-decel override)
-      steer_abs_c = abs(float(getattr(CS, "steeringAngleDeg", 0.0))) if CS is not None else 0.0
-      if rmta_lc == 2:
-        self._rmta_ramp_peak_steer_deg = max(self._rmta_ramp_peak_steer_deg, steer_abs_c)
-      else:
-        self._rmta_ramp_peak_steer_deg = 0.0
-      # Step 60: Highway ramp ONLY Apex-Unwind 88% (3-way AND: Link 2 + unwind>=88% + no upcoming curve within 150m; NEVER city)
-      apex_unwind_ok = (
-        rmta_lc == 2
-        and self._rmta_ramp_peak_steer_deg >= 35.0
-        and steer_abs_c <= (self._rmta_ramp_peak_steer_deg * 0.12)
-        and not getattr(self, "_rmta_upcoming_curve_150m", False)
-      )
-      # Step 60: Experimental K8RmtARampMergeRelease (0x4C1 FOW=2, 3-way AND: |steer|<=12deg & !BSD & !merge_wait & !TMAP)
-      fow_4c1 = int(getattr(CS, "rmta4c1Fow", 0)) if CS is not None else 0
-      bsd_any_c = bool(getattr(CS, "rmtaOemBsdLeft", False) or getattr(CS, "rmtaOemBsdRight", False) or getattr(CS, "leftBlindspot", False) or getattr(CS, "rightBlindspot", False)) if CS is not None else False
-      ramp_merge_release_ok = (
-        self.k8RmtARampMergeRelease
-        and not self.external_navigation_active
-        and rmta_lc == 2 and fow_4c1 == 2
-        and steer_abs_c <= 12.0
-        and not bsd_any_c
-        and not getattr(CS, "rmtaMergeStabilizing", False)
-        and not getattr(self, "_rmta_upcoming_curve_150m", False)
-      )
-      if eff_curve_cap is not None and eff_curve_cap < (v_cruise_ref + 2.0) and not apex_unwind_ok and not ramp_merge_release_ok:
+      if eff_ramp_cap is not None and eff_ramp_cap < (v_cruise_ref + 2.0):
+        curve_cands.append((eff_ramp_cap, "hda_ramp"))
+      if eff_curve_cap is not None and eff_curve_cap < (v_cruise_ref + 2.0):
         curve_cands.append((eff_curve_cap, "hda_curve"))
       if rmta_fork_gate and self._rmta_fork_decel_active:
         fork_ref_spd = min(base_spd, v_cruise_ref)
@@ -1656,11 +1619,9 @@ class CarrotServ:
         self._rmta_unified_curve_src = None
       elif curve_cands:
         raw_c_spd, raw_c_src = min(curve_cands, key=lambda x: x[0])
-        # Step 60b (F48): Continuous variable decel slew (5.4~10.8 kph/s for gap 15~25 kph, x1.15 up to 13.0 kph/s for gap > 25 kph; +4.32 kph/s recovery)
+        # Step 59b (F38): 20 kph 경계 단일 틱 점프 제거 -> 격차 비례 연속 가변 하향 슬루 (-5.4 ~ -10.8 kph/s)
         gap_c = max(0.0, v_ego_kph - raw_c_spd)
         down_rate = 5.4 + 5.4 * min(1.0, max(0.0, (gap_c - 15.0) / 10.0))
-        if gap_c > 25.0:
-          down_rate = min(13.0, down_rate * 1.15)
         if self._rmta_unified_curve_kph >= 249.0:
           start_c = min(max(v_ego_kph, raw_c_spd), v_cruise_ref + 2.0)
           self._rmta_unified_curve_kph = max(raw_c_spd, start_c - down_rate * dt_c)
@@ -1706,25 +1667,9 @@ class CarrotServ:
       and desired_speed < (v_cruise_ref - 2.0)
     ))
 
-    # Step 60b (F46): Shadow-phase scaffold for K8RmtACityTbtMode == 2 (ON actuation & rmtaCityTbtActive writer reserved for post-Shadow release; 1=Shadow is 0% actuation)
-    # Lane cap: MultiLanePrep OFF -> 1-lane(왕복2차로) only; ON -> 1..3-lane(왕복6차로) max; >=4-lane(왕복8차로+)/0 -> 0s OFF + 3s hysteresis
-    _city_now = time.monotonic()
-    _city_nl = int(getattr(CS, "rmtaNumLanes", 0)) if CS is not None else 0
-    if _city_nl == 0 or _city_nl >= 4:
-      self._rmta_city_wide_block_until = _city_now + 3.0
-    _city_lane_ok = ((1 <= _city_nl <= 3) if self.k8RmtACityMultiLanePrep else (_city_nl == 1)) and (_city_now >= self._rmta_city_wide_block_until)
-    if (self.k8RmtACityTbtMode == 2 and not self.external_navigation_active and self.active_carrot <= 1
-        and _city_lane_ok and CS is not None and not (CS.gasPressed or CS.brakePressed)
-        and rmta_lc in (0, 5, 6) and int(getattr(CS, "rmta4c1Fow", 0)) != 9
-        and getattr(CS, "rmtaCityTbtActive", False) and self.xDistToTurn > 15.0):
-      city_cap_kph = max(20.0, min(30.0, self.autoCurveSpeedLowerLimit + 6.0))
-      if city_cap_kph < desired_speed:
-        desired_speed = city_cap_kph
-        source = "rmta_city_tbt"
-
-    # rmtA Exp Toggle 2: K8OvertakeAccelMargin (+14 km/h from laneChangeStarting; strictly blocked on curve/ramp/fork/toll/camera/city_tbt)
+    # rmtA Exp Toggle 2: K8OvertakeAccelMargin (+14 km/h from laneChangeStarting; strictly blocked on curve/ramp/fork/toll/camera)
     if (self.k8OvertakeAccelMargin and CS is not None and not CS.brakePressed
-        and source not in ("vturn", "route", "hda_ramp", "hda_curve", "rmta_fork", "rmta_city_tbt", "rmta_ramp_merge", "cam", "sdi", "rear_cam", "hda", "hda_section", "school", "bump", "hda_bump")
+        and source not in ("vturn", "route", "hda_ramp", "hda_curve", "rmta_fork", "cam", "sdi", "rear_cam", "hda", "hda_section", "school", "bump", "hda_bump")
         and self.xSpdType < 0 and self.nSdiBlockType < 0 and self.nSdiPlusBlockType < 0):
       rmta_ot_active = False
       try:
@@ -1792,8 +1737,6 @@ class CarrotServ:
     msg.carrotMan.xTurnCountDown = int(left_tbt_sec)
     msg.carrotMan.atcType = self.atcType
     msg.carrotMan.vTurnSpeed = int(vturn_speed)
-    if self.k8RmtACityTbtMode == 1 and v_ego_kph < 1.8 and self._rmta_shadow_badge:
-      self.debugText = f"{self.debugText} [SHD {self._rmta_shadow_badge}]".strip()
     msg.carrotMan.szPosRoadName = f"{self.szPosRoadName} {self.debugText}".strip()
     msg.carrotMan.szTBTMainText = self.szTBTMainText
     msg.carrotMan.desiredSpeed = int(desired_speed)

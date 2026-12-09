@@ -397,60 +397,6 @@ class CarrotMan:
           return None
 
 
-  def _update_rmta_shadow_buckets(self, now_ns, state, result, serv):
-    """Step 60: Zero-allocation 4-bucket Shadow collector (ramp_merge>=5, city_turn>=30, multilane>=15, complex>=10)."""
-    if not hasattr(self, "_rmta_shadow_counts"):
-      self._rmta_shadow_counts = {"ramp_merge": 0, "city_turn": 0, "multilane": 0, "complex": 0}
-      self._rmta_shadow_last_ns = {k: 0 for k in self._rmta_shadow_counts}
-      raw = serv.params.get("K8ShadowStatus")
-      if raw:
-        try:
-          s = raw.decode("utf-8", "ignore") if isinstance(raw, bytes) else str(raw)
-          for part in s.split():
-            if ":" in part:
-              k, v = part.split(":", 1)
-              key_map = {"RM": "ramp_merge", "CT": "city_turn", "ML": "multilane", "CX": "complex"}
-              if k in key_map:
-                self._rmta_shadow_counts[key_map[k]] = int(v.split("/", 1)[0])
-        except Exception:
-          pass
-      c0 = self._rmta_shadow_counts
-      if sum(c0.values()) > 0:
-        serv._rmta_shadow_badge = f"RM:{c0['ramp_merge']}/5 CT:{c0['city_turn']}/30 ML:{c0['multilane']}/15 CX:{c0['complex']}/10"
-    changed = False
-    cd_ns = 15_000_000_000
-    lc = int(getattr(state, "rmtaLinkClass", 0))
-    fow = int(getattr(state, "rmta4c1Fow", 0))
-    cand = result.get("candidate") if isinstance(result, dict) else None
-    if lc == 2 and fow == 2 and (now_ns - self._rmta_shadow_last_ns["ramp_merge"]) > cd_ns:
-      self._rmta_shadow_counts["ramp_merge"] += 1
-      self._rmta_shadow_last_ns["ramp_merge"] = now_ns
-      changed = True
-    if lc in (0, 5, 6) and cand and cand.get("direction") in ("left", "right") and 0 < float(cand.get("remainingM", 999)) <= 80.0:
-      ang = abs(float(cand.get("angleDeg", 0.0)))
-      if (fow == 9 or ang >= 135.0) and (now_ns - self._rmta_shadow_last_ns["complex"]) > cd_ns:
-        self._rmta_shadow_counts["complex"] += 1
-        self._rmta_shadow_last_ns["complex"] = now_ns
-        changed = True
-      elif 45.0 <= ang < 135.0:
-        if (now_ns - self._rmta_shadow_last_ns["city_turn"]) > cd_ns:
-          self._rmta_shadow_counts["city_turn"] += 1
-          self._rmta_shadow_last_ns["city_turn"] = now_ns
-          changed = True
-        if 2 <= int(getattr(state, "rmtaNumLanes", 0)) <= 3 and (now_ns - self._rmta_shadow_last_ns["multilane"]) > cd_ns:
-          self._rmta_shadow_counts["multilane"] += 1
-          self._rmta_shadow_last_ns["multilane"] = now_ns
-          changed = True
-    if changed:
-      c = self._rmta_shadow_counts
-      badge = f"RM:{c['ramp_merge']}/5 CT:{c['city_turn']}/30 ML:{c['multilane']}/15 CX:{c['complex']}/10"
-      serv._rmta_shadow_badge = badge
-      try:
-        serv.params.put_nonblocking("K8ShadowStatus", badge)
-      except Exception:
-        pass
-      cloudlog.event("rmtaShadowBucket", counts=dict(c), linkClass=lc, fow=fow)
-
   def _stock_ramp_camera_right(self, now_ns):
     sm = self.sm
     if not all(sm.valid[name] and 0 <= now_ns - sm.logMonoTime[name] <= 200_000_000
@@ -514,17 +460,12 @@ class CarrotMan:
       long_active = (sm.valid['carControl'] and 0 <= now_ns - sm.logMonoTime['carControl'] <= 200_000_000 and
                      control.longActive)
       # An outgoing stock SCC cancellation request can coexist with active Carrot longitudinal control.
-      rmta_curve_on = bool(getattr(serv, "k8RmtACurveSpeedControl", False))
-      rmta_exp_ramp_rel = bool(getattr(serv, "k8RmtARampMergeRelease", False))
-      rmta_exp_city_mode = int(getattr(serv, "k8RmtACityTbtMode", 0))
-      # Step 60 (SILENT-LOCK-2): rmtA curve/exp toggles open stock CAN gate cleanly even if VehicleNaviCanControl==0
-      navi_can_gate = (serv.vehicleNaviCanControl > 0) or rmta_curve_on or rmta_exp_ramp_rel or (rmta_exp_city_mode > 0)
-      stock_speed_enabled = (driving and long_active and navi_can_gate and
+      stock_speed_enabled = (driving and long_active and serv.vehicleNaviCanControl > 0 and
                              not serv._external_navigation_connected() and not (state.gasPressed or state.brakePressed))
-      # Step 60 (CONFLICT-1): ej ramp speed control yields cleanly when rmtA curve speed control is ON
-      ramp_enabled = stock_speed_enabled and serv.k8StockRampSpeedControl and (not rmta_curve_on) and serv.autoTurnControl in (2, 3)
+      ramp_enabled = stock_speed_enabled and serv.k8StockRampSpeedControl and serv.autoTurnControl in (2, 3)
+      rmta_curve_on = bool(getattr(serv, "k8RmtACurveSpeedControl", False))
       ramp.set_allow_link5(rmta_curve_on)
-      curve_monitoring = driving and (serv.k8StockCurveSpeedControl or serv.k8StockRampCurvePreview or rmta_curve_on or rmta_exp_city_mode > 0)
+      curve_monitoring = driving and (serv.k8StockCurveSpeedControl or serv.k8StockRampCurvePreview or rmta_curve_on)
       report = driving and now_ns >= self._stock_navi_log_ns
       result = observer.snapshot(now_ns) if ramp_enabled or curve_monitoring or report else {}
       manual_right = (state.blinkerLever != 0 and state.rightBlinker and not state.leftBlinker and
@@ -555,10 +496,6 @@ class CarrotMan:
                        longActive=bool(long_active), rampSpeedCapKph=round(ramp_cap, 1) if ramp_cap is not None else None,
                        curveSpeedCapKph=round(curve_cap, 1) if curve_cap is not None else None,
                        curveForkMissed=ramp.preview_missed_fork)
-      serv._rmta_upcoming_curve_150m = bool(ramp.has_upcoming_curve(now_ns, 150.0)) if curve_monitoring else False
-      # Step 60: Shadow 4-bucket independent event recorder (0% control actuation, NEVER auto-unlocks)
-      if rmta_exp_city_mode == 1 and driving:
-        self._update_rmta_shadow_buckets(now_ns, state, result, serv)
       return ramp_cap, curve_cap
     except Exception:
       self._stock_navi_log_failed = True

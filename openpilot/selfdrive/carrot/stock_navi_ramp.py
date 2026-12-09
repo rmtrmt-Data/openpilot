@@ -80,22 +80,6 @@ class StockNaviRamp:
   def _preview_links(self):
     return RMTA_PREVIEW_LINKS if self._allow_link5 else PREVIEW_LINKS
 
-  def has_upcoming_curve(self, now_ns, lookahead_m=150.0):
-    """Step 60: True if another curve anchor lies within lookahead_m (prevents S-curve Apex-Unwind hunting)."""
-    if not self._motion or not 0 <= now_ns - self._motion[-1].ns <= MOTION_TIMEOUT_NS:
-      return False
-    sample = self._motion[-1]
-    distance = sample.distance + sample.speed * (now_ns - sample.ns) / NS
-    for r in self._preview_curves:
-      if 0 <= now_ns - r.ns <= PROFILE_TIMEOUT_NS and distance + 5.0 < r.anchor <= distance + lookahead_m:
-        if abs(r.code - 511) >= 6:
-          return True
-    for c in self._confirmed:
-      r = c.profile
-      if 0 <= now_ns - r.ns <= PROFILE_TIMEOUT_NS and distance + 5.0 < r.anchor <= distance + lookahead_m:
-        return True
-    return False
-
   def reset(self):
     self._motion = deque(maxlen=128)
     self._pending = deque(maxlen=32)
