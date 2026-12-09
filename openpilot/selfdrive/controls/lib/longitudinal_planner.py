@@ -118,6 +118,7 @@ class LongitudinalPlanner:
     self._rmta_ot_shm_mtime_ns = -1
     self._rmta_ot_shm_val = False
     self._k8_lead_restart_enabled = False
+    self._rmta_takeover_alert_ts = 0.0
     self.tesla_traffic_stop = create_tesla_traffic_stop(CP)
     self.tesla_traffic_decision = None
     self.tesla_traffic_blended = False
@@ -209,6 +210,15 @@ class LongitudinalPlanner:
 
     self.v_cruise_kph = carrot.update(sm, v_cruise_kph, self.mpc.mode)
     self.mpc.mode = carrot.mode
+
+    # Step 60c (H1/H2): Non-disengaging takeover alert when fork/merge target lane is persistently blocked (3.0s cooldown; 0-deviation when ALL-OFF)
+    if sm['selfdriveState'].enabled:
+      meta_rmta = sm['modelV2'].meta
+      if getattr(meta_rmta, 'rmtaForkTakeover', False) or getattr(meta_rmta, 'rmtaMergeStopTakeover', False):
+        now_tk = time.monotonic()
+        if (now_tk - self._rmta_takeover_alert_ts) >= 3.0:
+          carrot.events.add(log.OnroadEvent.EventName.laneChangeBlocked)
+          self._rmta_takeover_alert_ts = now_tk
 
     # rmtA: K8OvertakeAccelMargin (+14km/h auto-overtake boost + -2.5km/h/s smooth coasting ramp-down on auto & manual overtake)
     rmta_boost_or_coast_active = False

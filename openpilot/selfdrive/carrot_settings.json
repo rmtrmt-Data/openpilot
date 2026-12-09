@@ -5649,6 +5649,50 @@
       "unit": 1,
       "control": "toggle",
       "risk": "low"
+    },
+    {
+      "name": "K8RmtARampMergeRelease",
+      "title": "[실험] 램프 합류 감속 해제 (0x4C1)",
+      "descr": "고속도로 진입 램프 끝(0x4C1 FOW=2) 직선 정렬(|조향|<=12도) 및 BSD·합류 대기 없음 확인 시 램프 감속을 조기 해제합니다. (기본 OFF, Shadow 5회 수집 후 수동 해금 권장)",
+      "group": "rmtA",
+      "type": "bool",
+      "default": 0,
+      "min": 0,
+      "max": 1,
+      "unit": 1
+    },
+    {
+      "name": "K8RmtACityTbtMode",
+      "title": "[실험] 시내 순정 내비 TBT (0:OFF / 1:Shadow / 2:ON)",
+      "descr": "0=완전 OFF, 1=Shadow(제어 개입 0%, 4개 버킷 수집), 2=ON(TMAP 미사용 시 시내 회전 감속; 하위 다차로 OFF 시 왕복 2차로 전용, 왕복 8차로 이상·미확인 영구 OFF). 자동 해금 없음.",
+      "group": "rmtA",
+      "type": "int",
+      "default": 0,
+      "min": 0,
+      "max": 2,
+      "unit": 1
+    },
+    {
+      "name": "K8RmtACityMultiLanePrep",
+      "title": "↳ [실험] 시내 다차로 사전 차선변경",
+      "descr": "상위 시내 TBT 2(ON)일 때 왕복 4·6차로(편도 2~3차로)까지 허용 상한을 확장하며, 왕복 8차로 이상(편도 >=4차로)·미확인(0)은 영구 OFF. Shadow(1)에서는 왕복 4·6차로 ML 버킷만 수집 (권장 15회).",
+      "group": "rmtA",
+      "type": "bool",
+      "default": 0,
+      "min": 0,
+      "max": 1,
+      "unit": 1
+    },
+    {
+      "name": "K8RmtACityHandoverAlert",
+      "title": "↳ [실험] 시내 복잡교차로 핸드오버 알림",
+      "descr": "[후속 단계 예약 스텁] 상위 시내 TBT 2(ON) 구현 시 복잡 교차로(회전교차로·유턴·비정형) 운전자 개입 알림용 예약 토글입니다. (Step 60d는 Shadow 수집 전용)",
+      "group": "rmtA",
+      "type": "bool",
+      "default": 0,
+      "min": 0,
+      "max": 1,
+      "unit": 1
     }
   ]
 }

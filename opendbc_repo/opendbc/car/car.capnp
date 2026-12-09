@@ -336,6 +336,14 @@ struct CarState {
   rmtaPostForkRampHold @152 :Bool;
   rmtaForkOvertakeLock @153 :Bool;
   rmtaNumLanes @154 :UInt8;
+  rmta4b9SpeedLimit @155 :Float32;
+  rmta4c1Fow @156 :UInt8;
+  rmta4c1RampMeta @157 :Bool;
+  rmtaOemBsdLeft @158 :Bool;
+  rmtaOemBsdRight @159 :Bool;
+  rmtaRearRadarLeftDist @160 :Float32;
+  rmtaRearRadarRightDist @161 :Float32;
+  rmtaCityTbtActive @162 :Bool;  # Step 60b (F46): reserved for post-Shadow city TBT mode=2 actuation
 
   struct K8DisplayIcon {
     zone @0 :UInt8; # 0 front, 1 alternate front, 2 left front, 3 right front, 4 left rear, 5 right rear
