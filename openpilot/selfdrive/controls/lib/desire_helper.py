@@ -22,6 +22,7 @@ from openpilot.selfdrive.controls.lib.desire_lib.constants import (
 )
 from openpilot.selfdrive.controls.lib.desire_lib.side_state import SideState
 from openpilot.selfdrive.controls.lib.desire_lib.atc_gap import target_front_clear
+from openpilot.selfdrive.controls.lib.rmta_overtake import RmtAOvertakeAssist
 from openpilot.selfdrive.controls.lib.desire_lib.atc_lanes import AtcLanePolicy
 from openpilot.selfdrive.controls.lib.desire_lib.maneuver_classifier import classify_maneuver_type
 from openpilot.selfdrive.controls.lib.desire_lib.lever import LEVER_REQUEST_WAIT_S, LaneCrossing, LeverForcedTurn, LeverRequestWait, lever_maneuver
@@ -154,6 +155,9 @@ class DesireHelper(AtcLanePolicy):
     self.lane_change_available_left = False
     self.lane_change_available_right = False
 
+    # rmtA hardened auto-overtake & lane-1 return assist
+    self.rmta = RmtAOvertakeAssist(self)
+
   # ─────────────────────────────────────────────
   # params/model
   # ─────────────────────────────────────────────
@@ -189,6 +193,9 @@ class DesireHelper(AtcLanePolicy):
       self.laneChangeDelay = self.params.get_float("LaneChangeDelay") * 0.1
       self.blinkerLatchedTurn = self.params.get_int("BlinkerLatchedTurn") * CV.KPH_TO_MS
       self.laneChangeLeverWait = self.params.get_bool("LaneChangeLeverWait")
+      self.rmta.update_params(self.params)
+    elif self.frame == 1:
+      self.rmta.update_params(self.params)
 
   def _check_desire_state(self, modeldata, carstate, maneuver_type):
     desire_state = modeldata.meta.desireState
@@ -574,6 +581,10 @@ class DesireHelper(AtcLanePolicy):
     for direction, side_state in ((BLINKER_LEFT, self.left), (BLINKER_RIGHT, self.right)):
       if side_state.lane_line_info_mod == 1:
         self.atc_solid_time[direction] = now
+    self.rmta.update(
+      carstate, modeldata, radarState, carrotMan, lateral_active, driver_st, stalk_press,
+      atc_enabled=bool(pre_lane_direction != BLINKER_NONE), atc_pre_lane_move=bool(pre_lane_direction != BLINKER_NONE),
+    )
     atc_st, atc_enabled = self._update_atc_blinker(carrotMan, driver_st, remote, pre_lane_direction)
     # An unconfirmed lamp opposite to ATC cancels ATC but still needs driver torque to change lanes.
     confirmed_driver = bool(lever or physical_stalk_press or
@@ -706,7 +717,7 @@ class DesireHelper(AtcLanePolicy):
         )
       else:
         new_type = "none"
-      if (self.tesla_auto_signals and self._auto_app_direction) or (city_direction and self.atc_pre_lane_move):
+      if (self.tesla_auto_signals and self._auto_app_direction) or (city_direction and self.atc_pre_lane_move) or (self.rmta.lc_requested and not driver_enabled):
         new_type = "lane_change"
       if self.assistant_lane.active and not self.assistant_lane.active['began'] and new_type != 'lane_change':
         try:
@@ -755,7 +766,8 @@ class DesireHelper(AtcLanePolicy):
         if self.lane_change_state == LaneChangeState.off:
           # A lever press while the lamp is still flashing has no lamp edge but is still a fresh request.
           driver_desire_started = driver_enabled and (driver_changed or stalk_press == blinker_state)
-          if desire_enabled and (not self.prev_desire_enabled or driver_desire_started) and \
+          rmta_desire_started = self.rmta.lc_requested and not driver_enabled and self.rmta._preblink_s == 0.0
+          if desire_enabled and (not self.prev_desire_enabled or driver_desire_started or rmta_desire_started) and \
              not below_lane_change_speed and side is not None:
             self.lane_change_state = LaneChangeState.preLaneChange
             self.lane_change_ll_prob = 1.0
@@ -824,6 +836,9 @@ class DesireHelper(AtcLanePolicy):
                 elif bsd_active:
                   if torque_applied and (not block_lanechange_bsd):
                     can_start = True
+                elif self.rmta.lc_requested and not driver_enabled:
+                  if side.lane_change_available:
+                    can_start = True
                 elif self.laneChangeNeedTorque > 0 or (self.next_lane_change and not atc_dashed_ready):
                   if torque_applied:
                     can_start = True
@@ -870,7 +885,11 @@ class DesireHelper(AtcLanePolicy):
                 self.carrot_lane_change_count = 0
                 self.lane_change_state = LaneChangeState.off
                 self.lane_change_direction = LaneChangeDirection.none
+              if can_start and self.rmta.lc_requested and not driver_enabled:
+                can_start = self.rmta.final_start_gate(carstate, modeldata, radarState, side)
               if can_start:
+                if self.rmta.lc_requested and not driver_enabled:
+                  self.carrot_lane_change_count = 0
                 if city_direction and self.atc_pre_lane_move:
                   lane = carstate.vehicleNaviCurrentLane
                   self.city_pre_lane_start = -lane if city_direction == BLINKER_LEFT else lane
@@ -930,6 +949,8 @@ class DesireHelper(AtcLanePolicy):
       self.lane_change_direction = LaneChangeDirection.none
       self.lane_change_state = LaneChangeState.off
       self.blinker_ignore = True
+      if self.rmta.lc_requested or self.rmta.overtake_active:
+        self.rmta.on_driver_cancel()
 
     if self.lane_change_state in (LaneChangeState.off, LaneChangeState.preLaneChange):
       self.crossing = LaneCrossing()
@@ -976,11 +997,16 @@ class DesireHelper(AtcLanePolicy):
     if self.lane_change_state in (LaneChangeState.off, LaneChangeState.laneChangeStarting):
       self.keep_pulse_timer = 0.0
     elif self.lane_change_state == LaneChangeState.preLaneChange:
-      self.keep_pulse_timer += DT_MDL
-      if self.keep_pulse_timer > 1.0:
+      if self.rmta.lc_requested and not driver_enabled:
+        if self.desire in (log.Desire.keepLeft, log.Desire.keepRight):
+          self.desire = log.Desire.none
         self.keep_pulse_timer = 0.0
-      elif self.desire in (log.Desire.keepLeft, log.Desire.keepRight):
-        self.desire = log.Desire.none
+      else:
+        self.keep_pulse_timer += DT_MDL
+        if self.keep_pulse_timer > 1.0:
+          self.keep_pulse_timer = 0.0
+        elif self.desire in (log.Desire.keepLeft, log.Desire.keepRight):
+          self.desire = log.Desire.none
 
     # Origin is latched before injected lamps can look like driver input.
     # preLaneChange is deliberately excluded: indicate only actual lane changes.
@@ -996,6 +1022,12 @@ class DesireHelper(AtcLanePolicy):
       elif self.lane_change_state == LaneChangeState.laneChangeStarting and (atc_lane_change_only or city_direction):
         self.auto_turn_signal = self.lane_change_direction
         self.auto_turn_signal_lane_change = True
+    elif self.auto_turn_signal == LaneChangeDirection.none and self.rmta.lc_requested and not driver_enabled:
+      if self.lane_change_state == LaneChangeState.laneChangeStarting:
+        self.auto_turn_signal = self.lane_change_direction
+        self.auto_turn_signal_lane_change = True
+    if driver_enabled or (self.lane_change_state == LaneChangeState.off and self.carrot_lane_change_count == 0):
+      self.rmta.lc_requested = False
     return self.desire
 
   def _update_auto_signal(self, carstate, carrot_man, lateral_active, atc_enabled, atc_st, driver_st, previous,

@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
+import os
 import time
+from openpilot.selfdrive.controls.lib.rmta_config import RMTA_CFG, load_rmta_config
 import numpy as np
 
 from openpilot.cereal import log
@@ -101,6 +103,16 @@ class LongitudinalPlanner:
     self.coasting_target = 0.0
     self.lead2_predecel = Lead2PreDecelTracker()
     self.lead2_predecel_enabled = False
+    self.rmta_overtake_accel_margin = False
+    self._rmta_cfg = RMTA_CFG
+    self._rmta_ot_shm_mtime_ns = 0
+    self._rmta_ot_shm_val = False
+    self._rmta_cam_shm_mtime_ns = 0
+    self._rmta_cam_shm_val = '0'
+    self._rmta_coast_kph = 0.0
+    self._rmta_ot_active_prev = False
+    self._rmta_gas_pressed_prev = False
+    self._rmta_v_cruise_user_prev = 0.0
     self.lead2_predecel_decision = Lead2PreDecelDecision()
     self.tesla_traffic_stop = create_tesla_traffic_stop(CP)
     self.tesla_traffic_decision = None
@@ -178,6 +190,13 @@ class LongitudinalPlanner:
       self.coasting_param_time = 0.0
       self.coasting_percent = coasting_percent(self.params.get_int('CruiseCoastingPercent'))
       self.lead2_predecel_enabled = self.params.get_bool('Lead2PreDecelEnable')
+      self._rmta_cfg = load_rmta_config(self.params)
+      try:
+        self.rmta_overtake_accel_margin = (
+          bool(self.params.get_bool('K8RmtAAutoOvertake')) and (self._rmta_cfg.overtake_boost_kph > 0.0)
+        )
+      except Exception:
+        self.rmta_overtake_accel_margin = False
     self.mpc.mode = 'blended' if sm['selfdriveState'].experimentalMode else 'acc'
 
     if len(sm['carControl'].orientationNED) == 3:
@@ -190,6 +209,89 @@ class LongitudinalPlanner:
 
     self.v_cruise_kph = carrot.update(sm, v_cruise_kph, self.mpc.mode)
     self.mpc.mode = carrot.mode
+    # rmtA: Way-B K8OvertakeAccelMargin (+14 km/h boost + -2.5 km/h/s smooth coasting; pauses on lead/single-cam/rear-cam hold, resumes when cleared)
+    rmta_boost_or_coast_active = False
+    if self.rmta_overtake_accel_margin:
+      cs_rmta = sm['carState']
+      v_ego_kph_rmta = v_ego * CV.MS_TO_KPH
+      base_vc_kph = self.v_cruise_kph
+      carrot_man_rmta = sm['carrotMan'] if sm.seen.get('carrotMan', False) else None
+      ext_des_kph = float(carrot_man_rmta.desiredSpeed) if carrot_man_rmta is not None else 250.0
+      cam_state_lp = '0'
+      try:
+        st_c = os.stat('/dev/shm/rmta_overtake_cam_state')
+        if 0.0 <= (time.time() - st_c.st_mtime) <= self._rmta_cfg.shm_cam_ttl_s:
+          if st_c.st_mtime_ns != self._rmta_cam_shm_mtime_ns:
+            with open('/dev/shm/rmta_overtake_cam_state', 'r', encoding='ascii') as fp:
+              self._rmta_cam_shm_val = fp.read(1)
+            self._rmta_cam_shm_mtime_ns = st_c.st_mtime_ns
+          cam_state_lp = self._rmta_cam_shm_val
+      except OSError:
+        cam_state_lp = '0'
+      cam_or_event_slow = (
+        cam_state_lp in ('H', 'P')
+        or ext_des_kph < (v_cruise_kph - 1.0)
+        or bool(getattr(cs_rmta, 'naviTunnel', False))
+        or bool(getattr(cs_rmta, 'naviRoundabout', False))
+        or bool(getattr(cs_rmta, 'schoolZoneActive', False))
+        or bool(getattr(cs_rmta, 'vehicleNaviSectionActive', False))
+      )
+      ot_active_now = False
+      try:
+        ot_p = '/dev/shm/rmta_overtake_active'
+        st = os.stat(ot_p)
+        if 0.0 <= (time.time() - st.st_mtime) <= self._rmta_cfg.shm_ot_ttl_s:
+          if st.st_mtime_ns != self._rmta_ot_shm_mtime_ns:
+            with open(ot_p, 'r', encoding='ascii') as fp:
+              self._rmta_ot_shm_val = (fp.read(1) == '1')
+            self._rmta_ot_shm_mtime_ns = st.st_mtime_ns
+          ot_active_now = self._rmta_ot_shm_val
+      except OSError:
+        ot_active_now = False
+      lead_rmta = sm['radarState'].leadOne
+      lc_state_rmta = sm['modelV2'].meta.laneChangeState
+      if ot_active_now and lc_state_rmta == log.LaneChangeState.laneChangeStarting:
+        lead_close_or_braking = (
+          lead_rmta.status and (lead_rmta.dRel < 15.0 or lead_rmta.aLead < -1.0)
+        )
+      else:
+        lead_close_or_braking = (
+          lead_rmta.status and (lead_rmta.dRel < max(40.0, v_ego * 1.8) or lead_rmta.aLead < -0.5)
+        )
+      user_lowered_cruise = (self._rmta_v_cruise_user_prev > 0.0) and (v_cruise_kph < self._rmta_v_cruise_user_prev - 0.5)
+      long_off_rmta = (sm['controlsState'].longControlState == LongCtrlState.off) if self.CP.openpilotLongitudinalControl else (not sm['selfdriveState'].enabled)
+      abort_coast = (
+        long_off_rmta or cs_rmta.brakePressed or sm['controlsState'].forceDecel
+        or cam_or_event_slow or lead_close_or_braking or user_lowered_cruise
+      )
+      if abort_coast:
+        self._rmta_coast_kph = 0.0
+      elif ot_active_now and not cs_rmta.gasPressed:
+        boost_kph = min(V_CRUISE_MAX, base_vc_kph + self._rmta_cfg.overtake_boost_kph, ext_des_kph)
+        self.v_cruise_kph = max(base_vc_kph, boost_kph)
+        self._rmta_coast_kph = self.v_cruise_kph
+      else:
+        expressway_lp = bool(getattr(cs_rmta, 'naviMotorway', False) or getattr(cs_rmta, 'vehicleNaviControlledAccessRoad', False))
+        manual_gas_lift_ok = (self._rmta_gas_pressed_prev and not cs_rmta.gasPressed and expressway_lp)
+        if (self._rmta_ot_active_prev and not ot_active_now) or manual_gas_lift_ok:
+          if v_ego_kph_rmta > base_vc_kph + self._rmta_cfg.coast_min_excess_kph:
+            self._rmta_coast_kph = max(self._rmta_coast_kph, min(V_CRUISE_MAX, v_ego_kph_rmta))
+        if self._rmta_coast_kph > base_vc_kph:
+          self._rmta_coast_kph = max(base_vc_kph, self._rmta_coast_kph - (self._rmta_cfg.coast_decel_kph_s * self.dt))
+          if self._rmta_coast_kph <= base_vc_kph + 0.2:
+            self._rmta_coast_kph = 0.0
+          else:
+            self.v_cruise_kph = self._rmta_coast_kph
+        else:
+          self._rmta_coast_kph = 0.0
+      rmta_boost_or_coast_active = (self.v_cruise_kph > base_vc_kph) and (not cam_or_event_slow)
+      self._rmta_ot_active_prev = ot_active_now
+      self._rmta_gas_pressed_prev = bool(cs_rmta.gasPressed)
+      self._rmta_v_cruise_user_prev = v_cruise_kph
+    else:
+      self._rmta_coast_kph = 0.0
+      self._rmta_ot_active_prev = False
+      self._rmta_gas_pressed_prev = False
     v_cruise = self.v_cruise_kph * CV.KPH_TO_MS
 
     vCluRatio = sm['carState'].vCluRatio
@@ -206,6 +308,15 @@ class LongitudinalPlanner:
     reset_state = long_control_off if self.CP.openpilotLongitudinalControl else not sm['selfdriveState'].enabled
     # PCM cruise speed may be updated a few cycles later, check if initialized
     reset_state = reset_state or not v_cruise_initialized or carrot.soft_hold_active
+    if (rmta_boost_or_coast_active
+        and carrot.v_cruise > 0.0
+        and carrot.xState.name not in ('e2eStop', 'e2eStopped', 'e2eStopPrepare')
+        and carrot.soft_hold_active == 0
+        and carrot.user_stop_distance < 0
+        and not getattr(carrot, 'prepare_control_active', False)
+        and not force_slow_decel
+        and not reset_state):
+      carrot.v_cruise = max(carrot.v_cruise, v_cruise)
     if getattr(self, 'tesla_traffic_stop', None) is not None:
       self.update_tesla_traffic_stop(sm, carrot, reset_state)
       self.tesla_traffic_blended = self.mpc.mode == 'blended' and self.tesla_traffic_decision.active

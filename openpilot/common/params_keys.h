@@ -409,6 +409,10 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"ClampMinDistEdge", {PERSISTENT, INT, "115"}},
     {"ClampSteerGain", {PERSISTENT, INT, "10"}},
     {"Lead2PreDecelEnable", {PERSISTENT, BOOL, "0"}},
+    {"K8RmtAAutoOvertake", {PERSISTENT, BOOL, "0"}},
+    {"K8OvertakeBoostKph", {PERSISTENT, INT, "0"}},
+    {"K8MultiLaneOvertakeFilter", {PERSISTENT, BOOL, "0"}},
+    {"K8KeepRightLane1Return", {PERSISTENT, BOOL, "0"}},
 
     {"LateralTorqueCustom", {PERSISTENT, INT, "0"}},
     {"LateralTorqueAccelFactor", {PERSISTENT, INT, "2500"}},

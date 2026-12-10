@@ -1,0 +1,191 @@
+"""
+navi-rmtA 1e 중앙 설정 모듈 (Single Source of Truth + 자동 관계식 안전 보정 + 화이트리스트 예외 훅).
+"""
+import math
+from dataclasses import dataclass, replace
+
+
+def _clamp(val: float, lo: float, hi: float, fallback: float | None = None) -> float:
+  if hi < lo:
+    hi = lo
+  try:
+    v = float(val)
+  except (TypeError, ValueError):
+    v = lo if fallback is None else float(fallback)
+  if not math.isfinite(v):
+    v = lo if fallback is None else float(fallback)
+  return max(lo, min(hi, v))
+
+
+@dataclass(frozen=True)
+class RmtAConfig:
+  # ── 1. 추월 속도+ & 부드러운 코스팅 ──
+  overtake_boost_kph: float = 0.0         # UI K8OvertakeBoostKph 연동 (0=꺼짐, 1~25 km/h, 권장 14)
+  coast_decel_kph_s: float = 2.5          # 추월/가속 해제 후 부드러운 감속률 (km/h/s, 0.5~6.0)
+  coast_min_excess_kph: float = 2.0       # 코스팅 개시 최소 초과속도 (km/h, 0.5~10.0)
+  extra_allow_sources: tuple = ()         # 타 브랜치 무해한 표시용 source 예외 허용 목록 (기본 빈 튜플)
+
+  # ── 2. 최저 속도 · 정체 · 톨게이트/공사구간 · 터널 · 분기 잠금 ──
+  min_cruise_kph: float = 70.0            # 추월 진입 & 정체 판정 최소 설정속도 (km/h, 55~120)
+  road_ok_min_kph: float = 60.0           # 고속도로/전용도로 확인 최소 주행속도 (km/h, 50~min_cruise)
+  hard_clear_min_kph: float = 55.0        # 강제 해제 / 진입 직전 최소 주행속도 (km/h, 45~road_ok_min)
+  congestion_ratio: float = 0.60          # 정체 판정 비율 (실주행 < 설정속도 * 비율, 0.40~0.85)
+  low_limit_zone_kph: float = 60.0        # 본선 톨게이트·공사구간 제한속도 차단 상한 (km/h, 30~80)
+  low_limit_debounce_s: float = 1.5       # 제한속도 차단 디바운스 (초, 0.3~5.0)
+  tunnel_exit_hold_s: float = 3.0         # 터널 출구 화이트아웃 안정화 대기 (초, 0.0~10.0)
+  fork_block_dist_m: float = 1500.0       # 분기/교차로 앞 추월·복귀 양보 거리 (m, 300~3000)
+  merge_block_dist_m: float = 300.0       # 합류부 감지 거리 (m, 100~800)
+  merge_hold_s: float = 5.0               # 합류부 통과 후 대기시간 (초, 1~15)
+
+  # ── 3. 앞차 저속 감지 & 추월 진입 타이밍 ──
+  lead_slow_pct: float = 0.93             # 일반(2차로) 앞차 저속 비율 (0.70~0.98)
+  ml_lead_slow_pct: float = 0.88          # 다중차로(3차로+) 앞차 저속 비율 (0.65~lead_slow_pct)
+  lead_min_speed_kph: float = 35.0        # 추월 대상 앞차 최소 속도 (km/h, 20~60)
+  mid_speed_diff_kph: float = 8.0         # 중간 추월 발동 속도차 (km/h, 4~25)
+  preempt_speed_diff_kph: float = 12.0    # 선제 추월 발동 속도차 (km/h, > mid_speed_diff_kph)
+  low_speed_lead_s: float = 4.5           # 일반 저속 앞차 지속 확인시간 (초, 1.5~12.0)
+  mid_speed_lead_s: float = 3.0           # 중간 속도차 지속 확인시간 (초, 1.0~low_speed_lead_s)
+  preempt_lead_s: float = 1.2             # 선제 추월 지속 확인시간 (초, 0.5~mid_speed_lead_s)
+  left_clear_confirm_s: float = 1.2       # 좌측 차선 안전 확인 유지시간 (초, 0.5~4.0)
+
+  # ── 4. 추월 완료 & 대형차 복귀 여유 ──
+  pass_confirm_clear_s: float = 1.3       # 후측방 15m 해제 후 추가 여유 (초, 0.6~4.0)
+  right_return_clear_s: float = 0.7       # 우측 복귀 조건 연속 확인시간 (초, 0.3~3.0)
+  escape_elapsed_s: float = 20.0          # Pass-Confirm 미감지 시 탈출 복귀 대기시간 (초, 10~60)
+  escape_clear_s: float = 5.0             # 탈출 복귀 우측 클리어 유지시간 (초, 2~15)
+  right_slow_mem_ot_s: float = 7.0        # 추월 복귀 시 우측 저속차 기억시간 (초, 2~20)
+  right_slow_mem_l1_s: float = 15.0       # 1차로 복귀 시 우측 저속차 기억시간 (초, 5~40)
+  right_clear_confirm_s: float = 1.5      # 우측 저속차 사라진 뒤 확인시간 (초, 0.5~5.0)
+
+  # ── 5. 1차로 장기주행 자동 복귀 ──
+  lane1_dwell_s: float = 18.0             # 1차로 정속 주행 복귀 대기시간 (초, 6~60)
+  lane1_clear_s: float = 1.1              # 평상시 우측 클리어 확인시간 (초, 0.5~4.0)
+  lane1_busy_clear_s: float = 2.2         # 우측 혼잡 직후 클리어 확인시간 (초, >= lane1_clear_s)
+  lane1_right_busy_mem_s: float = 15.0    # 우측 혼잡 기억시간 (초, 5~40)
+  lane1_manual_grace_s: float = 40.0      # 운전자 수동 취소 후 1차로 복귀 유예 (초, 10~120)
+
+  # ── 6. 쿨다운 & 안전 가드 ──
+  overtake_cooldown_s: float = 10.0       # 추월 완료/중단 후 재진입 쿨다운 (초, 3~60)
+  driver_cancel_cooldown_s: float = 30.0  # 운전자 수동 개입 취소 후 쿨다운 (초, 10~120)
+  return_retry_cooldown_s: float = 2.0    # 복귀 중단 후 재시도 쿨다운 (초, 0.5~10.0)
+  gas_grace_s: float = 3.0                # 가속 페달 개입 후 자동판단 유예 (초, 0.5~10.0)
+  lc_starting_abort_max_s: float = 1.2    # 차선변경 초기 긴급복귀 허용시간 (초, 0.5~1.8)
+  wiper_high_confirm_s: float = 5.0       # 폭우(와이퍼 고속) 차단 확정시간 (초, 2~15)
+  wiper_calm_release_s: float = 25.0      # 와이퍼 해제 후 복귀 대기시간 (초, 10~60)
+  shm_ot_ttl_s: float = 1.0               # 추월 활성 IPC 유효시간 (초, 0.5~3.0)
+  shm_cam_ttl_s: float = 1.5              # 카메라/구역 IPC 유효시간 (초, 0.5~3.0)
+
+  def sanitized(self) -> "RmtAConfig":
+    boost = _clamp(self.overtake_boost_kph, 0.0, 25.0, fallback=0.0)
+    coast_decel = _clamp(self.coast_decel_kph_s, 0.5, 6.0, fallback=2.5)
+    coast_excess = _clamp(self.coast_min_excess_kph, 0.5, 10.0, fallback=2.0)
+    extra_allow = tuple(str(x) for x in (self.extra_allow_sources or ()))
+
+    min_cruise = _clamp(self.min_cruise_kph, 55.0, 120.0, fallback=70.0)
+    road_ok_min = _clamp(self.road_ok_min_kph, 50.0, min_cruise, fallback=60.0)
+    hard_clear_min = _clamp(self.hard_clear_min_kph, 45.0, road_ok_min, fallback=55.0)
+
+    congestion = _clamp(self.congestion_ratio, 0.40, 0.85, fallback=0.60)
+    low_lim_kph = _clamp(self.low_limit_zone_kph, 30.0, 80.0, fallback=60.0)
+    low_lim_deb = _clamp(self.low_limit_debounce_s, 0.3, 5.0, fallback=1.5)
+    tunnel_hold = _clamp(self.tunnel_exit_hold_s, 0.0, 10.0, fallback=3.0)
+    fork_dist = _clamp(self.fork_block_dist_m, 300.0, 3000.0, fallback=1500.0)
+    merge_dist = _clamp(self.merge_block_dist_m, 100.0, 800.0, fallback=300.0)
+    merge_hold = _clamp(self.merge_hold_s, 1.0, 15.0, fallback=5.0)
+
+    lead_pct = _clamp(self.lead_slow_pct, 0.70, 0.98, fallback=0.93)
+    ml_lead_pct = _clamp(self.ml_lead_slow_pct, 0.65, lead_pct, fallback=0.88)
+    lead_min_spd = _clamp(self.lead_min_speed_kph, 20.0, min(60.0, hard_clear_min), fallback=35.0)
+    mid_diff = _clamp(self.mid_speed_diff_kph, 4.0, 25.0, fallback=8.0)
+    preempt_diff = _clamp(self.preempt_speed_diff_kph, mid_diff + 1.0, 35.0, fallback=12.0)
+
+    low_s = _clamp(self.low_speed_lead_s, 1.5, 12.0, fallback=4.5)
+    mid_s = _clamp(self.mid_speed_lead_s, 1.0, low_s, fallback=3.0)
+    preempt_s = _clamp(self.preempt_lead_s, 0.5, mid_s, fallback=1.2)
+    left_clr_s = _clamp(self.left_clear_confirm_s, 0.5, 4.0, fallback=1.2)
+
+    pass_clr = _clamp(self.pass_confirm_clear_s, 0.6, 4.0, fallback=1.3)
+    r_ret_clr = _clamp(self.right_return_clear_s, 0.3, 3.0, fallback=0.7)
+    esc_elap = _clamp(self.escape_elapsed_s, 10.0, 60.0, fallback=20.0)
+    esc_clr = _clamp(self.escape_clear_s, 2.0, 15.0, fallback=5.0)
+    r_mem_ot = _clamp(self.right_slow_mem_ot_s, 2.0, 20.0, fallback=7.0)
+    r_mem_l1 = _clamp(self.right_slow_mem_l1_s, 5.0, 40.0, fallback=15.0)
+    r_clr_conf = _clamp(self.right_clear_confirm_s, 0.5, 5.0, fallback=1.5)
+
+    l1_dwell = _clamp(self.lane1_dwell_s, 6.0, 60.0, fallback=18.0)
+    l1_clr = _clamp(self.lane1_clear_s, 0.5, 4.0, fallback=1.1)
+    l1_busy_clr = _clamp(self.lane1_busy_clear_s, l1_clr, 6.0, fallback=2.2)
+    l1_busy_mem = _clamp(self.lane1_right_busy_mem_s, 5.0, 40.0, fallback=15.0)
+    l1_grace = _clamp(self.lane1_manual_grace_s, 10.0, 120.0, fallback=40.0)
+
+    ot_cd = _clamp(self.overtake_cooldown_s, 3.0, 60.0, fallback=10.0)
+    drv_cd = _clamp(self.driver_cancel_cooldown_s, max(ot_cd, 10.0), 120.0, fallback=30.0)
+    ret_cd = _clamp(self.return_retry_cooldown_s, 0.5, 10.0, fallback=2.0)
+    gas_g = _clamp(self.gas_grace_s, 0.5, 10.0, fallback=3.0)
+    lc_abort = _clamp(self.lc_starting_abort_max_s, 0.5, 1.8, fallback=1.2)
+    w_hi = _clamp(self.wiper_high_confirm_s, 2.0, 15.0, fallback=5.0)
+    w_calm = _clamp(self.wiper_calm_release_s, 10.0, 60.0, fallback=25.0)
+    shm_ot = _clamp(self.shm_ot_ttl_s, 0.5, 3.0, fallback=1.0)
+    shm_cam = _clamp(self.shm_cam_ttl_s, 0.5, 3.0, fallback=1.5)
+
+    return replace(
+      self,
+      overtake_boost_kph=boost,
+      coast_decel_kph_s=coast_decel,
+      coast_min_excess_kph=coast_excess,
+      extra_allow_sources=extra_allow,
+      min_cruise_kph=min_cruise,
+      road_ok_min_kph=road_ok_min,
+      hard_clear_min_kph=hard_clear_min,
+      congestion_ratio=congestion,
+      low_limit_zone_kph=low_lim_kph,
+      low_limit_debounce_s=low_lim_deb,
+      tunnel_exit_hold_s=tunnel_hold,
+      fork_block_dist_m=fork_dist,
+      merge_block_dist_m=merge_dist,
+      merge_hold_s=merge_hold,
+      lead_slow_pct=lead_pct,
+      ml_lead_slow_pct=ml_lead_pct,
+      lead_min_speed_kph=lead_min_spd,
+      mid_speed_diff_kph=mid_diff,
+      preempt_speed_diff_kph=preempt_diff,
+      low_speed_lead_s=low_s,
+      mid_speed_lead_s=mid_s,
+      preempt_lead_s=preempt_s,
+      left_clear_confirm_s=left_clr_s,
+      pass_confirm_clear_s=pass_clr,
+      right_return_clear_s=r_ret_clr,
+      escape_elapsed_s=esc_elap,
+      escape_clear_s=esc_clr,
+      right_slow_mem_ot_s=r_mem_ot,
+      right_slow_mem_l1_s=r_mem_l1,
+      right_clear_confirm_s=r_clr_conf,
+      lane1_dwell_s=l1_dwell,
+      lane1_clear_s=l1_clr,
+      lane1_busy_clear_s=l1_busy_clr,
+      lane1_right_busy_mem_s=l1_busy_mem,
+      lane1_manual_grace_s=l1_grace,
+      overtake_cooldown_s=ot_cd,
+      driver_cancel_cooldown_s=drv_cd,
+      return_retry_cooldown_s=ret_cd,
+      gas_grace_s=gas_g,
+      lc_starting_abort_max_s=lc_abort,
+      wiper_high_confirm_s=w_hi,
+      wiper_calm_release_s=w_calm,
+      shm_ot_ttl_s=shm_ot,
+      shm_cam_ttl_s=shm_cam,
+    )
+
+
+def load_rmta_config(params=None, base: RmtAConfig | None = None) -> RmtAConfig:
+  cfg = base if base is not None else RmtAConfig()
+  if params is not None:
+    try:
+      boost_kph = float(params.get_int("K8OvertakeBoostKph"))
+    except Exception:
+      boost_kph = 0.0
+    cfg = replace(cfg, overtake_boost_kph=boost_kph)
+  return cfg.sanitized()
+
+
+RMTA_CFG = load_rmta_config()

@@ -816,6 +816,26 @@
           ]
         }
       ]
+    },
+    {
+      "id": "RMTA",
+      "ko": "rmtA",
+      "en": "rmtA",
+      "zh": "rmtA",
+      "groups": [
+        {
+          "id": "RMTA_OVERTAKE",
+          "ko": "자동 추월 · 1차로 복귀",
+          "en": "Auto Overtake & Lane-1 Return",
+          "zh": "自动超车 · 一车道返回",
+          "params": [
+            "K8RmtAAutoOvertake",
+            "K8OvertakeBoostKph",
+            "K8MultiLaneOvertakeFilter",
+            "K8KeepRightLane1Return"
+          ]
+        }
+      ]
     }
   ],
   "params": [
@@ -5323,6 +5343,73 @@
           "Speed automatic"
         ]
       }
+    },
+    {
+      "group": "rmtA",
+      "name": "K8RmtAAutoOvertake",
+      "title": "자동 추월",
+      "descr": "고속도로·전용도로에서 저속 앞차 감지 시 좌측 1개 차로로 자동 추월 후 원차선으로 복귀합니다. 순정 내비 ATC·분기 안내 활성 시 자동 양보합니다. 기본값은 꺼짐입니다.",
+      "egroup": "rmtA",
+      "etitle": "Auto Overtake",
+      "edescr": "Automatically overtakes slower lead vehicles by 1 lane on expressways/highways and returns safely. Auto-yields to stock navi ATC. Off by default.",
+      "cgroup": "rmtA",
+      "ctitle": "自动超车",
+      "cdescr": "在高速/快速路上遇慢车时自动向左超车1车道并安全返回，原车导航ATC激活时自动让行。默认关闭。",
+      "min": 0,
+      "max": 1,
+      "default": 0,
+      "unit": 1,
+      "control": "toggle"
+    },
+    {
+      "group": "rmtA",
+      "name": "K8OvertakeBoostKph",
+      "title": "↳ 추월 속도+ (km/h)",
+      "descr": "0은 꺼짐이며 1~25 설정 시 자동 추월 중 크루즈 목표속도를 해당 수치만큼 상향합니다(권장: 14 km/h). 60초 제한 없이 추월 완료까지 유지되며, 앞차 감속·단발/후면카메라(통과 후 유지거리 포함) 구간은 일시정지 후 재가속합니다.",
+      "egroup": "rmtA",
+      "etitle": "↳ Overtake Speed+ (km/h)",
+      "edescr": "0 disables boost; 1-25 raises cruise target speed by that amount during auto overtake (recommended: 14 km/h). No 60s cap; pauses for lead cars and single/rear speed cameras (including post-pass hold distance), then resumes.",
+      "cgroup": "rmtA",
+      "ctitle": "↳ 超车速度+ (km/h)",
+      "cdescr": "0为关闭，设置1~25时自动超车期间巡航目标速度提高对应数值（推荐：14 km/h）。无60秒上限，遇前车减速或单点/后向测速（含通过后保持距离）暂停并在通过后恢复。",
+      "min": 0,
+      "max": 25,
+      "default": 0,
+      "unit": 1
+    },
+    {
+      "group": "rmtA",
+      "name": "K8MultiLaneOvertakeFilter",
+      "title": "↳ 다중차로 추월빈도 보정",
+      "descr": "편도 3차로 이상 다중차로에서 불필요한 잦은 추월을 줄이기 위해 속도차(12%)·좌측 전방 여유거리·좌측차 감속 필터를 강화합니다. 기본값은 꺼짐입니다.",
+      "egroup": "rmtA",
+      "etitle": "↳ Multi-Lane Overtake Filter",
+      "edescr": "Reduces excessive overtakes on 3+ lane highways with stricter speed-diff, left-lane clearance, and left-lead braking filters. Off by default.",
+      "cgroup": "rmtA",
+      "ctitle": "↳ 多车道超车频率优化",
+      "cdescr": "在单向3车道及以上高速路加强速度差、左侧前距与左车减速过滤，减少频繁超车。默认关闭。",
+      "min": 0,
+      "max": 1,
+      "default": 0,
+      "unit": 1,
+      "control": "toggle"
+    },
+    {
+      "group": "rmtA",
+      "name": "K8KeepRightLane1Return",
+      "title": "1차로 장기주행 하위차선 복귀",
+      "descr": "고속도로·전용도로 1차로에서 정체 없이 18초 이상 주행하고 우측 2차로가 충분히 비어 있으면(저속차 없음) 자동으로 하위차선으로 복귀합니다. 기본값은 꺼짐입니다.",
+      "egroup": "rmtA",
+      "etitle": "Lane-1 Auto Return",
+      "edescr": "Returns from Lane 1 to Lane 2 after 18s of clear cruising when the right lane is open and free of slower vehicles. Off by default.",
+      "cgroup": "rmtA",
+      "ctitle": "一车道长时行驶自动返回",
+      "cdescr": "在高速一车道畅通巡航超过18秒且右侧2车道畅通无慢车时，自动返回右侧车道。默认关闭。",
+      "min": 0,
+      "max": 1,
+      "default": 0,
+      "unit": 1,
+      "control": "toggle"
     }
   ]
 }

@@ -7,6 +7,7 @@ import struct
 import subprocess
 import threading
 import time
+from openpilot.selfdrive.controls.lib.rmta_config import RMTA_CFG, load_rmta_config
 from datetime import datetime
 
 from openpilot.cereal import log
@@ -190,6 +191,16 @@ class CarrotServ(VehicleNaviGuidance, VehicleNaviAtc):
     self.xSpdDist = 0
     self.xSpdType = -1
     self.rear_camera_events = []
+    self.k8RmtAAutoOvertake = False
+    self._rmta_cfg = RMTA_CFG
+    self.k8OvertakeAccelMargin = False
+    self._rmta_ot_shm_mtime_ns = 0
+    self._rmta_ot_shm_val = False
+    self._rmta_cam_state_last = None
+    self._rmta_cam_state_ts = 0.0
+    self._rmta_post_cam_hold_until_m = 0.0
+    self._rmta_low_limit_s = 0.0
+    self._rmta_low_limit_ts = 0.0
     self.vehicle_bump_hold_dist = 0.0
     self.vehicle_bump_hold_time = 0.0
     self.vehicle_bump_hold_last_mono = 0.0
@@ -277,6 +288,12 @@ class CarrotServ(VehicleNaviGuidance, VehicleNaviAtc):
     self.autoNaviSpeedBumpEndDistance = float(min(5000, max(0, self.params.get_int("AutoNaviSpeedBumpEndDistance")))) * 0.01
     self.autoNaviSpeedCtrlEnd = float(self.params.get_int("AutoNaviSpeedCtrlEnd"))
     self.autoNaviRearCameraHoldDistance = float(min(300, max(0, self.params.get_int("AutoNaviRearCameraHoldDistance"))))
+    try:
+      self.k8RmtAAutoOvertake = bool(self.params.get_bool("K8RmtAAutoOvertake"))
+    except Exception:
+      self.k8RmtAAutoOvertake = False
+    self._rmta_cfg = load_rmta_config(self.params)
+    self.k8OvertakeAccelMargin = self.k8RmtAAutoOvertake and (self._rmta_cfg.overtake_boost_kph > 0.0)
     self.autoNaviSpeedCtrlMode = self.params.get_int("AutoNaviSpeedCtrlMode")
     self.vehicleNaviCanControl = min(3, max(0, self.params.get_int("VehicleNaviCanControl")))
     self.vehicleNaviSchoolZoneControl = self.params.get_bool("VehicleNaviSchoolZoneControl")
@@ -1611,8 +1628,74 @@ class CarrotServ(VehicleNaviGuidance, VehicleNaviAtc):
       desired_speed, source = self._apply_navigation_speed_overrides(
         CS, desired_speed, source, v_ego_kph, road_speed_limit_changed, bump_target,
       )
-
       self.debugText += f"route={route_speed:.1f}"#f"desired={desired_speed:.1f},{source},g={self.gas_override_speed:.0f}"
+
+    # rmtA 1d: Way-B Overtake Accel Margin (via rmta_config) + Universal Post-Camera Hold (external nav AND stock CAN)
+    _rmta_now = time.monotonic()
+    _rmta_dt = max(0.0, min(0.5, _rmta_now - self._rmta_low_limit_ts)) if self._rmta_low_limit_ts > 0.0 else 0.0
+    self._rmta_low_limit_ts = _rmta_now
+    if 1.0 <= float(getattr(self, "nRoadLimitSpeed", 0.0)) <= self._rmta_cfg.low_limit_zone_kph:
+      self._rmta_low_limit_s = min(10.0, self._rmta_low_limit_s + _rmta_dt)
+    else:
+      self._rmta_low_limit_s = 0.0
+    _rmta_low_limit_zone = (self._rmta_low_limit_s >= self._rmta_cfg.low_limit_debounce_s)
+
+    # Whitelist defense: only normal road/gas cruising allows boost; any unknown future decel source auto-yields!
+    _rmta_allow_sources = ("road", "gas", "", "none") + tuple(self._rmta_cfg.extra_allow_sources)
+    _rmta_single_cam_sources = ("cam", "sdi", "hda", "police", "waze")
+    _rmta_unknown_or_hard_source = (source not in _rmta_allow_sources) and (source not in _rmta_single_cam_sources)
+    _rmta_atc_busy = bool(
+      getattr(self, "vehicle_navi_tbt_active", False)
+      or getattr(self, "atcType", "none") not in ("", "none", "none prepare", "straight", "straight prepare")
+    )
+    _rmta_hard_clear = bool(
+      _rmta_unknown_or_hard_source
+      or _rmta_atc_busy
+      or _rmta_low_limit_zone
+      or (CS is not None and (getattr(CS, "naviTunnel", False) or getattr(CS, "naviRoundabout", False)
+                              or getattr(CS, "schoolZoneActive", False) or getattr(CS, "vehicleNaviSectionActive", False)
+                              or (0.0 < float(getattr(CS, "speedBumpDistance", 0.0)) < 250.0)))
+    )
+    _rmta_cam_limit_kph = desired_speed + self._rmta_cfg.overtake_boost_kph
+    _rmta_single_cam_now = bool(
+      rear_camera_holding
+      or source in _rmta_single_cam_sources
+      or (vehicle_camera_speed < _rmta_cam_limit_kph)
+      or (sdi_speed < _rmta_cam_limit_kph and sdi_source in _rmta_single_cam_sources)
+    )
+    if _rmta_single_cam_now:
+      _hold_m = max(0.0, float(getattr(self, "autoNaviRearCameraHoldDistance", 100.0)))
+      if _hold_m > 0.0:
+        self._rmta_post_cam_hold_until_m = max(self._rmta_post_cam_hold_until_m, self.totalDistance + _hold_m)
+    elif delta_dist < 0:
+      self._rmta_post_cam_hold_until_m = 0.0
+    _rmta_post_cam_holding = bool(self.totalDistance < self._rmta_post_cam_hold_until_m)
+    _rmta_cam_pause = bool(_rmta_single_cam_now or _rmta_post_cam_holding)
+    _rmta_cam_state = "H" if _rmta_hard_clear else ("P" if _rmta_cam_pause else "0")
+    if self.k8RmtAAutoOvertake and (self._rmta_cam_state_last != _rmta_cam_state or (_rmta_now - self._rmta_cam_state_ts) >= 0.4):
+      try:
+        with open("/dev/shm/rmta_overtake_cam_state", "w", encoding="ascii") as _fp:
+          _fp.write(_rmta_cam_state)
+        self._rmta_cam_state_last = _rmta_cam_state
+        self._rmta_cam_state_ts = _rmta_now
+      except OSError:
+        pass
+
+    if self.k8OvertakeAccelMargin and CS is not None and not CS.brakePressed and _rmta_cam_state == "0":
+      _rmta_ot_active = False
+      try:
+        _ot_p = "/dev/shm/rmta_overtake_active"
+        _st = os.stat(_ot_p)
+        if 0.0 <= (time.time() - _st.st_mtime) <= self._rmta_cfg.shm_ot_ttl_s:
+          if _st.st_mtime_ns != self._rmta_ot_shm_mtime_ns:
+            with open(_ot_p, "r", encoding="ascii") as _fp:
+              self._rmta_ot_shm_val = (_fp.read(1) == "1")
+            self._rmta_ot_shm_mtime_ns = _st.st_mtime_ns
+          _rmta_ot_active = self._rmta_ot_shm_val
+      except OSError:
+        _rmta_ot_active = False
+      if _rmta_ot_active:
+        desired_speed = desired_speed + self._rmta_cfg.overtake_boost_kph
 
     left_spd_sec = 100
     left_tbt_sec = 100
