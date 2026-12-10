@@ -1645,8 +1645,7 @@ class CarrotServ(VehicleNaviGuidance, VehicleNaviAtc):
     _rmta_single_cam_sources = ("cam", "sdi", "hda", "police", "waze")
     _rmta_unknown_or_hard_source = (source not in _rmta_allow_sources) and (source not in _rmta_single_cam_sources)
     _rmta_atc_busy = bool(
-      getattr(self, "vehicle_navi_tbt_active", False)
-      or getattr(self, "atcType", "none") not in ("", "none", "none prepare", "straight", "straight prepare")
+      getattr(self, "atcType", "none") not in ("", "none", "none prepare", "straight", "straight prepare")
     )
     _rmta_hard_clear = bool(
       _rmta_unknown_or_hard_source

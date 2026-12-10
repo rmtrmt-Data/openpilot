@@ -119,6 +119,7 @@ class DesireHelper(AtcLanePolicy):
     self.crossing = LaneCrossing()
     self.auto_turn_signal = LaneChangeDirection.none
     self.auto_turn_signal_lane_change = False
+    self._auto_blinker_mode = 0
     self.blinker_hold_direction = LaneChangeDirection.none  # modelV2.meta.laneChangeBlinkerHold
     self.lever_turn = False  # modelV2.meta.leverTurn: the turn desire comes from a latched lever
     self.tesla_auto_signals = tesla_auto_signals
@@ -164,6 +165,7 @@ class DesireHelper(AtcLanePolicy):
   def _update_params_periodic(self):
     if self.kick_supported or self.boundary_indicator_supported and (self.frame == 1 or self.frame % 20 == 0):
       mode = self.params.get_int("AutoBlinkerControl")
+      self._auto_blinker_mode = mode
       kick = self.params.get_bool("CanfdBlinkerKick")
       self.manual_indicator_minimum = 2. if self.kick_supported and kick else 0.
       supported = self.kick_supported if kick else self.external_indicator_supported
@@ -1012,7 +1014,13 @@ class DesireHelper(AtcLanePolicy):
     # preLaneChange is deliberately excluded: indicate only actual lane changes.
     turning = self.desire in (log.Desire.turnLeft, log.Desire.turnRight)
     changing = self.lane_change_state in (LaneChangeState.laneChangeStarting, LaneChangeState.laneChangeFinishing)
-    continuing = changing if self.auto_turn_signal_lane_change else turning
+    rmta_preblink_active = (
+      self.rmta.lc_requested
+      and not driver_enabled
+      and self.lane_change_state == LaneChangeState.preLaneChange
+      and self.lane_change_direction in (LaneChangeDirection.left, LaneChangeDirection.right)
+    )
+    continuing = (changing or rmta_preblink_active) if self.auto_turn_signal_lane_change else turning
     if not continuing or self.lane_change_direction != self.auto_turn_signal:
       self.auto_turn_signal = LaneChangeDirection.none
     if self.auto_turn_signal == LaneChangeDirection.none and atc_enabled and not driver_enabled and self.atc_active == 1:
@@ -1022,8 +1030,11 @@ class DesireHelper(AtcLanePolicy):
       elif self.lane_change_state == LaneChangeState.laneChangeStarting and (atc_lane_change_only or city_direction):
         self.auto_turn_signal = self.lane_change_direction
         self.auto_turn_signal_lane_change = True
-    elif self.auto_turn_signal == LaneChangeDirection.none and self.rmta.lc_requested and not driver_enabled:
-      if self.lane_change_state == LaneChangeState.laneChangeStarting:
+    if self.auto_turn_signal == LaneChangeDirection.none and self.rmta.lc_requested and not driver_enabled:
+      if rmta_preblink_active or self.lane_change_state == LaneChangeState.laneChangeStarting:
+        if (self.kick_supported or self.external_indicator_supported) and self._auto_blinker_mode == 2:
+          dir_mask = BLINKER_LEFT if self.lane_change_direction == LaneChangeDirection.left else BLINKER_RIGHT
+          self.boundary_indicator.own(time.monotonic(), dir_mask)
         self.auto_turn_signal = self.lane_change_direction
         self.auto_turn_signal_lane_change = True
     if driver_enabled or (self.lane_change_state == LaneChangeState.off and self.carrot_lane_change_count == 0):

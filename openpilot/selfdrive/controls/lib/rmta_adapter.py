@@ -81,7 +81,6 @@ def extract_road_snapshot(carstate, carrotMan, dh, atc_enabled: bool, atc_pre_la
   atc_busy = bool(
     atc_enabled
     or atc_pre_lane_move
-    or (carrotMan is not None and getattr(carrotMan, "vehicleNaviAtcActive", False))
     or atc_type not in ("", "none", "none prepare", "straight", "straight prepare")
   )
 
