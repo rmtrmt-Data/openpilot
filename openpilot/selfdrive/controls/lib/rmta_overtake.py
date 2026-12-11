@@ -1,5 +1,5 @@
 """
-rmtA Hardened Auto-Overtake & Lane-1 Auto-Return module for rmtrmt-Data/openpilot:navi (navi-rmtA 1m).
+rmtA Hardened Auto-Overtake & Lane-1 Auto-Return module for rmtrmt-Data/openpilot:navi (navi-rmtA 1n).
 
 Design invariants:
 - Zero changes to opendbc_repo / car.capnp / carstate.py / ClampEnable / navi stock-navi ATC.
@@ -95,6 +95,7 @@ class RmtAOvertakeAssist:
     self._ramp_open_hold_s = 0.0
     self._reR_hist = []
     self._lc_reR_settle_s = 0.0
+    self._reR_stable_s = 0.0
 
     self._r_slow_mem_s = 0.0
     self._r_clear_s = 0.0
@@ -148,6 +149,7 @@ class RmtAOvertakeAssist:
     self._last_congestion = False
     self._last_expressway_road = False
     self._last_cruise_active = False
+    self._last_v_cruise_kph = 0.0
 
     # SHM IPC cache
     self._shm_last_val = None
@@ -283,6 +285,8 @@ class RmtAOvertakeAssist:
     v_lead = float(getattr(target_lead, "vLead", 0.0))
     d_rel = float(getattr(target_lead, "dRel", 0.0))
     a_lead = float(getattr(target_lead, "aLead", 0.0))
+    if not (math.isfinite(v_lead) and math.isfinite(d_rel) and math.isfinite(a_lead)):
+      return False
     if (v_lead * CV.MS_TO_KPH) < min_speed_kph:
       return False
     if d_rel < min_dist or a_lead <= -1.5:
@@ -427,8 +431,8 @@ class RmtAOvertakeAssist:
         pass
     return lw, re
 
-  def _target_meta_ok(self, modeldata, target_side, *, abort_hyst: bool = False) -> bool:
-    """Fix #6 (Fail-Closed): Missing target lane width or road-edge blocks optional overtake/lane1 LC."""
+  def _target_meta_ok(self, modeldata, target_side, *, abort_hyst: bool = False, max_lw: float | None = None) -> bool:
+    """Fix #6/1N-5 (Fail-Closed): Missing/narrow target lane width/road-edge or abnormal exit-gore widening blocks LC."""
     lw, re = self._target_meta_geometry(modeldata, target_side)
     lw_min, re_min = (2.20, 1.90) if abort_hyst else (2.50, 2.20)
     if lw is None or re is None:
@@ -437,17 +441,26 @@ class RmtAOvertakeAssist:
       return False
     if lw < lw_min or re < re_min:
       return False
+    if max_lw is not None and lw > max_lw:
+      return False
     return True
 
-  def _side_strict_clear(self, side, *, strict_dashed_only: bool = False) -> bool:
-    if side is self.dh.left:
+  def _side_strict_clear(self, side, *, strict_dashed_only: bool = False, carstate=None) -> bool:
+    is_left = (side is self.dh.left)
+    if is_left:
       far_blocked = self._lr_far_blocked
       cutin_blocked = self._lf_cutin
     else:
       far_blocked = self._rr_far_blocked
       cutin_blocked = self._rf_cutin
+    bsd_cs_blocked = False
+    if carstate is not None:
+      bsd_cs_blocked = bool(
+        getattr(carstate, "leftBlindspot" if is_left else "rightBlindspot", False)
+        or getattr(carstate, "leftBlindspotOem" if is_left else "rightBlindspotOem", False)
+      )
     blue_bus_blocked = (
-      side is self.dh.left
+      is_left
       and (side.lane_line_info_raw // 10 == 3 or self._left_blue_lane_hold_s > 0.0)
     )
     yellow_blocked = (side.lane_line_info_raw // 10 == 2)
@@ -458,6 +471,7 @@ class RmtAOvertakeAssist:
       and not yellow_blocked
       and not blue_bus_blocked
       and not side.side_object_detected
+      and not bsd_cs_blocked
       and getattr(side, "bsd_hold_counter", 0) == 0
       and not far_blocked
       and not cutin_blocked
@@ -487,19 +501,21 @@ class RmtAOvertakeAssist:
       curv_lata_max = (0.85 + 0.20 * q) + hyst_add
     pos_diff_max = 0.65 if abort_hyst else 0.55
 
-    if steer_deg > steer_max:
+    if not (math.isfinite(v_ego) and math.isfinite(steer_deg)) or steer_deg > steer_max:
       return False
-    if p_l is None or p_r is None:
+    if p_l is None or p_r is None or not (math.isfinite(p_l) and math.isfinite(p_r)):
       return False
     if ((p_l + p_r) * 0.5) < avg_p_min or min(p_l, p_r) < min_p_min:
       return False
     if ly0 is not None and ry0 is not None:
+      if not (math.isfinite(ly0) and math.isfinite(ry0)):
+        return False
       width = ry0 - ly0
       if not (w_lo <= width <= w_hi):
         return False
-    if max_lata_near is not None and max_lata_near > near_lim:
+    if max_lata_near is not None and ((not math.isfinite(max_lata_near)) or max_lata_near > near_lim):
       return False
-    if max_lata_far is not None and max_lata_far > far_lim:
+    if max_lata_far is not None and ((not math.isfinite(max_lata_far)) or max_lata_far > far_lim):
       return False
 
     # Cross-check against navi native stockLaneGeometry (0x1B5)
@@ -519,7 +535,8 @@ class RmtAOvertakeAssist:
       if curv_vals and (sum(curv_vals) / len(curv_vals)) * (v_ego ** 2) > curv_lata_max:
         return False
 
-    if not self._target_meta_ok(modeldata, target_side, abort_hyst=abort_hyst):
+    _max_lw = (self.cfg.ramp_max_lw_abort_m if abort_hyst else self.cfg.ramp_max_lw_m) if (target_side is self.dh.right) else None
+    if not self._target_meta_ok(modeldata, target_side, abort_hyst=abort_hyst, max_lw=_max_lw):
       return False
     return True
 
@@ -554,14 +571,15 @@ class RmtAOvertakeAssist:
       return False
     is_left = (side is self.dh.left)
     is_auto_right_ret = (not is_left) and (self.lc_kind in ("overtake_return", "lane1_return"))
-    if not self._side_strict_clear(side, strict_dashed_only=is_auto_right_ret):
+    if not self._side_strict_clear(side, strict_dashed_only=is_auto_right_ret, carstate=carstate):
       return False
-    if is_auto_right_ret and (self._reR_narrow_mem_s > 0.0 or self._ramp_open_hold_s > 0.0):
-      return False
-    if not self._target_meta_ok(modeldata, side, abort_hyst=True):
-      return False
-    oem_bsd = getattr(carstate, "leftBlindspotOem" if is_left else "rightBlindspotOem", False)
-    if oem_bsd or getattr(carstate, "leftBlindspot" if is_left else "rightBlindspot", False):
+    if is_auto_right_ret:
+      if (self._reR_narrow_mem_s > 0.0 or self._ramp_open_hold_s > 0.0
+          or self._lc_reR_settle_s > 0.0 or self._reR_stable_s < self.cfg.ramp_post_lc_stable_s
+          or not getattr(side, "edge_available", True)):
+        return False
+    _max_lw_fg = self.cfg.ramp_max_lw_abort_m if is_auto_right_ret else None
+    if not self._target_meta_ok(modeldata, side, abort_hyst=True, max_lw=_max_lw_fg):
       return False
     if (getattr(carstate, "naviTunnel", False) or self._tunnel_exit_hold_s > 0.0
         or getattr(carstate, "naviRoundabout", False) or self._wiper_blocked
@@ -570,11 +588,16 @@ class RmtAOvertakeAssist:
         or (not self._last_cruise_active)):
       return False
     v_ego = float(getattr(carstate, "vEgo", 0.0))
-    if (v_ego * CV.MS_TO_KPH) < self.cfg.hard_clear_min_kph:
+    a_ego_fg = float(getattr(carstate, "aEgo", 0.0))
+    if (not math.isfinite(v_ego)) or (v_ego * CV.MS_TO_KPH) < self.cfg.hard_clear_min_kph:
+      return False
+    if (not math.isfinite(a_ego_fg)) or a_ego_fg < (-1.5 if is_left else -0.9):
       return False
     tgt_lead = radarState.leadLeft if is_left else radarState.leadRight
     min_d = max(55.0, v_ego * 2.2) if is_auto_right_ret else max(35.0, v_ego * 1.5)
     if not self._target_lane_front_safe(tgt_lead, v_ego, min_d, min_speed_kph=40.0, min_ttc=5.0, closing_check=is_auto_right_ret):
+      return False
+    if is_auto_right_ret and self._right_lead_slow(tgt_lead, self._last_v_cruise_kph, v_ego * CV.MS_TO_KPH):
       return False
     return True
 
@@ -598,14 +621,16 @@ class RmtAOvertakeAssist:
     self._reR_narrow_mem_s = max(0.0, self._reR_narrow_mem_s - DT_MDL)
     self._ramp_open_hold_s = max(0.0, self._ramp_open_hold_s - DT_MDL)
     if dh.lane_change_state in (LaneChangeState.laneChangeStarting, LaneChangeState.laneChangeFinishing):
-      # 1m-r2 Fix #1: Clear right-edge history & ramp latch during lane changes so normal 2->1 overtake never false-triggers 12s ramp hold.
+      # 1m-r2/1n Fix: Clear right-edge history & ramp latch during lane changes, and require post-LC stability before right return.
       self._lc_reR_settle_s = self.cfg.ramp_lc_settle_s
       self._reR_hist.clear()
       self._reR_narrow_mem_s = 0.0
       self._ramp_open_hold_s = 0.0
+      self._reR_stable_s = 0.0
     elif self._lc_reR_settle_s > 0.0:
       self._lc_reR_settle_s = max(0.0, self._lc_reR_settle_s - DT_MDL)
       self._reR_hist.clear()
+      self._reR_stable_s = 0.0
     else:
       _, _re_r_now = self._target_meta_geometry(modeldata, dh.right)
       if _re_r_now is not None and math.isfinite(_re_r_now) and _re_r_now > 0.0:
@@ -617,6 +642,12 @@ class RmtAOvertakeAssist:
           self._reR_hist = self._reR_hist[-_max_hist:]
         if len(self._reR_hist) >= 4 and (_re_r_now - min(self._reR_hist)) >= self.cfg.ramp_jump_delta_m:
           self._ramp_open_hold_s = max(self._ramp_open_hold_s, self.cfg.ramp_open_hold_s)
+        if self._reR_narrow_mem_s <= 0.0 and self._ramp_open_hold_s <= 0.0:
+          self._reR_stable_s = min(10.0, self._reR_stable_s + DT_MDL)
+        else:
+          self._reR_stable_s = 0.0
+      else:
+        self._reR_stable_s = 0.0
     if dh.left.lane_line_info_raw // 10 == 3:
       self._left_blue_lane_hold_s = 3.0
     else:
@@ -681,6 +712,7 @@ class RmtAOvertakeAssist:
     cruise_active = snap.cruise_active
     self._last_cruise_active = cruise_active
     v_cruise_kph = snap.v_cruise_kph
+    self._last_v_cruise_kph = v_cruise_kph
     cruise_dropped = (self._prev_v_cruise_kph >= 10.0 and v_cruise_kph < (self._prev_v_cruise_kph - 0.5))
     self._prev_v_cruise_kph = v_cruise_kph
     a_ego = snap.a_ego
@@ -809,6 +841,7 @@ class RmtAOvertakeAssist:
         tgt_side.side_object_detected
         or getattr(tgt_side, "bsd_hold_counter", 0) > 0
         or getattr(carstate, "leftBlindspot" if is_left_req else "rightBlindspot", False)
+        or getattr(carstate, "leftBlindspotOem" if is_left_req else "rightBlindspotOem", False)
         or rear_blk or cutin_blk
       )
       decel_bad = (
@@ -821,10 +854,14 @@ class RmtAOvertakeAssist:
       else:
         self._preblink_orl15_s = 0.0
       orl15_ramp_bad = is_auto_right_pb and (self._preblink_orl15_s >= self.cfg.preblink_orl15_debounce_s)
-      ramp_bad_pb = is_auto_right_pb and (self._reR_narrow_mem_s > 0.0 or self._ramp_open_hold_s > 0.0)
+      ramp_bad_pb = is_auto_right_pb and (
+        self._reR_narrow_mem_s > 0.0 or self._ramp_open_hold_s > 0.0
+        or self._lc_reR_settle_s > 0.0 or self._reR_stable_s < self.cfg.ramp_post_lc_stable_s
+        or not getattr(tgt_side, "edge_available", True)
+      )
       yellow_now = (tgt_side.lane_line_info_raw // 10) == 2
       blue_bus_now = is_left_req and ((tgt_side.lane_line_info_raw // 10) == 3)
-      driver_cancel_lc = (self._steer_pressed_s >= 0.5)
+      driver_cancel_lc = (self._steer_pressed_s >= self.cfg.steer_cancel_s)
       hard_bad = (
         tunnel_or_exit or self._wiper_blocked or zone_hard_clear or fork_near_block
         or (not expressway_road) or (v_ego_kph < self.cfg.hard_clear_min_kph) or congestion
@@ -879,7 +916,16 @@ class RmtAOvertakeAssist:
         or (is_left_st and (tgt_side_st.lane_line_info_raw // 10) == 3)
       )
       slow_right_st = (not is_left_st) and r_lead_slow_now
-      if bsd_st or tgt_front_emer or line_bad_st or slow_right_st:
+      ramp_bad_st = is_auto_right_st and (
+        self._reR_narrow_mem_s > 0.0 or self._ramp_open_hold_s > 0.0
+        or not getattr(tgt_side_st, "edge_available", True)
+      )
+      meta_bad_st = not self._target_meta_ok(
+        modeldata, tgt_side_st, abort_hyst=True,
+        max_lw=(self.cfg.ramp_max_lw_abort_m if is_auto_right_st else None),
+      )
+      env_hard_st = tunnel_or_exit or fork_near_block or zone_hard_clear or (not expressway_road)
+      if bsd_st or tgt_front_emer or line_bad_st or slow_right_st or ramp_bad_st or meta_bad_st or env_hard_st:
         # Verify car center has not drifted past lane boundary before aborting back into own lane
         geom_safe_abort = (
           (ly0_m is not None and ry0_m is not None
@@ -912,7 +958,8 @@ class RmtAOvertakeAssist:
         self._overtake_return_lc_started = True
         self._overtake_return_crossed = True
       elif dh.lane_change_state == LaneChangeState.off and not self.lc_requested:
-        if self._overtake_return_crossed:
+        if self._overtake_return_crossed or self._overtake_return_lc_started:
+          # 1n Fix 1N-1: Never revive ghost _overtake_in_left after laneChangeStarting externally aborts.
           self.clear_overtake_all()
           self._overtake_cooldown_s = max(self._overtake_cooldown_s, self.cfg.overtake_cooldown_s)
         else:
@@ -971,6 +1018,7 @@ class RmtAOvertakeAssist:
           dh.left.side_object_detected
           or getattr(dh.left, "bsd_hold_counter", 0) > 0
           or getattr(carstate, "leftBlindspot", False)
+          or getattr(carstate, "leftBlindspotOem", False)
           or self._lr_far_blocked
           or self._lf_cutin
         )
@@ -1013,10 +1061,13 @@ class RmtAOvertakeAssist:
           self._abort_preblink(is_overtake=True)
 
       elif self._overtake_in_left:
-        # Driver >=0.5s steer hold cancels overtake return reservation & boost
-        if self._steer_pressed_s >= 0.5:
+        # 1n Fix 1N-7: Faster driver steer cancel (0.30s) & hard ceiling (180s) against 3~4 lane ghost state
+        if self._steer_pressed_s >= self.cfg.steer_cancel_s:
           self.clear_overtake_all()
           self._lane1_manual_grace_s = max(self._lane1_manual_grace_s, self.cfg.lane1_manual_grace_s)
+          return
+        if self._overtake_elapsed_s >= self.cfg.overtake_max_hold_s:
+          self.clear_overtake_all()
           return
         # 1m Fix 1: Lane-1 transition latch self-heal against ghost overtake state
         # Only clears if car was confirmed in True Lane 1 (>=1.0s) AND later sees a full white-dashed lane on left (>=2.5s),
@@ -1056,18 +1107,19 @@ class RmtAOvertakeAssist:
         self._ot_rel_adv_cons = max(0.0, self._ot_rel_adv_cons + (v_ego - _v_est_unseen) * DT_MDL)
 
         rr_d_ot = float(getattr(carstate, "rightRearLongDist", 0.0) or 0.0)
-        bsd_or_rr_now = bool(getattr(carstate, "rightBlindspot", False) or (0.0 < rr_d_ot < 15.0))
+        r_bsd_any = bool(getattr(carstate, "rightBlindspot", False) or getattr(carstate, "rightBlindspotOem", False))
+        bsd_or_rr_now = bool(r_bsd_any or (0.0 < rr_d_ot < 15.0))
         if bsd_or_rr_now:
           self._ot_bsd_or_rr_seen = True
           self._ot_rr_clear_s = 0.0
-        elif self._ot_bsd_or_rr_seen and (not getattr(carstate, "rightBlindspot", False)) and (rr_d_ot == 0.0 or rr_d_ot >= 15.0):
+        elif self._ot_bsd_or_rr_seen and (not r_bsd_any) and (rr_d_ot == 0.0 or rr_d_ot >= 15.0):
           self._ot_rr_clear_s += DT_MDL
 
         pass_confirmed = bool(self._ot_bsd_or_rr_seen and self._ot_rr_clear_s >= self.cfg.pass_confirm_clear_s)
 
         # Track 2: Safe open-Lane-2 fast return (when overtaken target never appeared on BSD/rRR)
         open_l2_now = (
-          (not getattr(carstate, "rightBlindspot", False))
+          (not r_bsd_any)
           and (not self._rr_far_blocked)
           and (rr_d_ot == 0.0 or rr_d_ot >= 20.0)
           and (not getattr(lead_r, "status", False) or float(getattr(lead_r, "dRel", 999.0)) >= self.cfg.open_fast_lead_r_min_m)
@@ -1094,7 +1146,7 @@ class RmtAOvertakeAssist:
           ),
         )
         escape_clear_now = (
-          (not getattr(carstate, "rightBlindspot", False))
+          (not r_bsd_any)
           and (not self._rr_far_blocked)
           and (rr_d_ot == 0.0 or rr_d_ot >= 20.0)
           and not (getattr(lead_r, "status", False) and float(getattr(lead_r, "dRel", 999.0)) <= 60.0)
@@ -1114,7 +1166,10 @@ class RmtAOvertakeAssist:
           right_front_ok = False
         return_env_ok = self._optional_lc_env_ok(carstate, modeldata, dh.right, abort_hyst=False)
         min_ot_stay_s = self.cfg.pass_confirm_min_stay_s if pass_confirmed else self._lin_interp(v_ego_kph, (70.0, 100.0), (6.5, 5.5))
-        ramp_blocked_ret = (self._reR_narrow_mem_s > 0.0) or (self._ramp_open_hold_s > 0.0)
+        ramp_blocked_ret = (
+          (self._reR_narrow_mem_s > 0.0) or (self._ramp_open_hold_s > 0.0)
+          or (self._lc_reR_settle_s > 0.0) or (self._reR_stable_s < self.cfg.ramp_post_lc_stable_s)
+        )
         can_return_right = (
           pass_ok
           and not self._wiper_blocked
@@ -1127,7 +1182,7 @@ class RmtAOvertakeAssist:
           and dh.lane_change_state == LaneChangeState.off
           and dh.carrot_lane_change_count == 0
           and self._overtake_elapsed_s >= min_ot_stay_s
-          and self._side_strict_clear(dh.right, strict_dashed_only=True)
+          and self._side_strict_clear(dh.right, strict_dashed_only=True, carstate=carstate)
           and getattr(dh.right, "edge_available", True)
           and right_front_ok
         )
@@ -1152,7 +1207,7 @@ class RmtAOvertakeAssist:
       else:
         # Evaluate new overtake entry
         self._right_return_clear_s = 0.0
-        left_strict_clear = self._side_strict_clear(dh.left)
+        left_strict_clear = self._side_strict_clear(dh.left, carstate=carstate)
         self._left_clear_s = min(3.0, self._left_clear_s + DT_MDL) if left_strict_clear else 0.0
         lead_v_kph = (lead.vLead * CV.MS_TO_KPH) if lead.status else 0.0
 
@@ -1165,42 +1220,64 @@ class RmtAOvertakeAssist:
         ml_filter_active = self.multilane_ot_filter and (num_lanes >= 3 or (num_lanes == 0 and vision_both))
         spd_diff = (v_cruise_kph - lead_v_kph) if lead.status else 0.0
 
-        if ml_filter_active:
-          if lead.status and float(getattr(lead, "aLead", 0.0)) >= 0.8 and spd_diff < 20.0:
-            self._ot_lead_reaccel_s = min(2.0, self._ot_lead_reaccel_s + DT_MDL)
-          else:
-            self._ot_lead_reaccel_s = 0.0
-          ll_st = bool(getattr(lead_l, "status", False))
-          ll_d = float(getattr(lead_l, "dRel", 999.0)) if ll_st else 999.0
-          ll_v = (float(getattr(lead_l, "vLead", 0.0)) * CV.MS_TO_KPH) if ll_st else 0.0
-          ll_a = float(getattr(lead_l, "aLead", 0.0)) if ll_st else 0.0
-          if ll_st and ll_a <= -0.9 and (ll_d < 65.0 or (ll_d < 95.0 and ll_v < (v_cruise_kph * 1.05))):
-            self._ot_left_brake_s = min(2.0, self._ot_left_brake_s + DT_MDL)
-          else:
-            self._ot_left_brake_s = 0.0
+        # 1n Preempt/Entry Refinement (P3): Apply lead re-accel & left-lane braking guards universally (2-lane + multi-lane)
+        lead_d_rel = float(getattr(lead, "dRel", 999.0)) if lead.status else 999.0
+        lead_a_val = float(getattr(lead, "aLead", 0.0)) if lead.status else 0.0
+        lead_finite = (math.isfinite(lead_d_rel) and math.isfinite(lead_v_kph) and math.isfinite(lead_a_val))
+        if lead.status and lead_finite and lead_a_val >= 0.8 and spd_diff < 20.0:
+          self._ot_lead_reaccel_s = min(2.0, self._ot_lead_reaccel_s + DT_MDL)
         else:
           self._ot_lead_reaccel_s = 0.0
+        ll_st = bool(getattr(lead_l, "status", False))
+        ll_d = float(getattr(lead_l, "dRel", 999.0)) if ll_st else 999.0
+        ll_v = (float(getattr(lead_l, "vLead", 0.0)) * CV.MS_TO_KPH) if ll_st else 0.0
+        ll_a = float(getattr(lead_l, "aLead", 0.0)) if ll_st else 0.0
+        ll_finite = (math.isfinite(ll_d) and math.isfinite(ll_v) and math.isfinite(ll_a))
+        if ll_st and ll_finite and ll_a <= -0.9 and (ll_d < 65.0 or (ll_d < 95.0 and ll_v < (v_cruise_kph * 1.05))):
+          self._ot_left_brake_s = min(2.0, self._ot_left_brake_s + DT_MDL)
+        else:
           self._ot_left_brake_s = 0.0
 
         lead_slow_pct = self.cfg.ml_lead_slow_pct if ml_filter_active else self.cfg.lead_slow_pct
         lead_slow = (
           lead.status
+          and lead_finite
+          and lead_d_rel >= 12.0
           and v_cruise_kph >= self.cfg.min_cruise_kph
           and lead_v_kph >= self.cfg.lead_min_speed_kph
           and lead_v_kph < (v_cruise_kph * lead_slow_pct)
           and (self._ot_lead_reaccel_s < 0.25)
           and not self._overtake_decel_bad(a_ego, lead, v_ego, entry=True)
         )
-        lead_preempt = lead_slow and (25.0 <= lead.dRel <= 95.0) and (spd_diff >= self.cfg.preempt_speed_diff_kph)
-        lead_mid = lead_slow and (lead.dRel <= 55.0) and (self.cfg.mid_speed_diff_kph <= spd_diff < self.cfg.preempt_speed_diff_kph)
+        # 1n Preempt Refinement (P1 & P2):
+        # - Far preempt (55~95m) requires actually closing on lead (v_ego > lead_v + 3 kph) to avoid phantom overtakes.
+        # - Close-range (12~25m) steady following with high spd_diff falls back to lead_mid (3.0s) instead of stalling to 4.5s;
+        #   <12m tailgating never triggers mid/preempt due to occluded left-lane FOV.
+        closing_on_lead = (v_ego_kph > (lead_v_kph + 3.0))
+        lead_preempt = (
+          lead_slow
+          and (25.0 <= lead_d_rel <= 95.0)
+          and (spd_diff >= self.cfg.preempt_speed_diff_kph)
+          and (lead_d_rel <= 55.0 or closing_on_lead)
+        )
+        close_steady_mid = (
+          (12.0 <= lead_d_rel < 25.0)
+          and (spd_diff >= self.cfg.preempt_speed_diff_kph)
+          and (a_ego >= -0.5)
+          and ((v_ego_kph - lead_v_kph) <= 7.0)
+        )
+        lead_mid = lead_slow and (
+          ((12.0 <= lead_d_rel <= 55.0) and (self.cfg.mid_speed_diff_kph <= spd_diff < self.cfg.preempt_speed_diff_kph))
+          or close_steady_mid
+        )
 
         left_front_ok = self._target_lane_front_safe(lead_l, v_ego, max(45.0, v_ego * 1.8), min_speed_kph=40.0, min_ttc=5.0)
-        if lead.status and getattr(lead_l, "status", False) and lead.aLead <= -2.0 and float(getattr(lead_l, "aLead", 0.0)) <= -2.0:
+        if self._ot_left_brake_s >= 0.20:
+          left_front_ok = False
+        if lead.status and ll_st and lead_finite and ll_finite and lead_a_val <= -2.0 and ll_a <= -2.0:
           left_front_ok = False
         if ml_filter_active:
-          if self._ot_left_brake_s >= 0.20:
-            left_front_ok = False
-          elif left_front_ok and getattr(lead_l, "status", False):
+          if left_front_ok and getattr(lead_l, "status", False):
             ll_d_chk = float(getattr(lead_l, "dRel", 999.0))
             ll_v_chk = float(getattr(lead_l, "vLead", 0.0)) * CV.MS_TO_KPH
             if ll_v_chk >= v_cruise_kph and ll_d_chk >= max(55.0, v_ego * 2.0):
@@ -1261,7 +1338,7 @@ class RmtAOvertakeAssist:
     if right_front_l1_ok and (r_lead_slow_now or self._r_slow_mem_s > 0.0 or self._r_clear_s < self.cfg.right_clear_confirm_s):
       right_front_l1_ok = False
     right_slow_or_side = (
-      bool(getattr(carstate, "rightBlindspot", False))
+      bool(getattr(carstate, "rightBlindspot", False) or getattr(carstate, "rightBlindspotOem", False))
       or bool(self._rr_far_blocked)
       or bool(self._rf_cutin)
       or r_lead_slow_now
@@ -1293,8 +1370,9 @@ class RmtAOvertakeAssist:
       and l1_curve_ok
       and l1_env_ok
       and abs(snap.steer_deg) <= 15.0
-      and (self._reR_narrow_mem_s <= 0.0 and self._ramp_open_hold_s <= 0.0)
-      and self._side_strict_clear(dh.right, strict_dashed_only=True)
+      and (self._reR_narrow_mem_s <= 0.0 and self._ramp_open_hold_s <= 0.0
+           and self._lc_reR_settle_s <= 0.0 and self._reR_stable_s >= self.cfg.ramp_post_lc_stable_s)
+      and self._side_strict_clear(dh.right, strict_dashed_only=True, carstate=carstate)
       and getattr(dh.right, "edge_available", True)
       and right_front_l1_ok
     )

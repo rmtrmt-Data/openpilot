@@ -1,5 +1,5 @@
 """
-navi-rmtA 1m 중앙 설정 모듈 (Single Source of Truth + 자동 관계식 안전 보정 + 화이트리스트 예외 훅).
+navi-rmtA 1n 중앙 설정 모듈 (Single Source of Truth + 자동 관계식 안전 보정 + 화이트리스트 예외 훅).
 """
 import math
 from dataclasses import dataclass, replace
@@ -22,6 +22,7 @@ class RmtAConfig:
   # ── 1. 추월 속도+ & 부드러운 코스팅 ──
   overtake_boost_kph: float = 0.0         # UI K8OvertakeBoostKph 연동 (0=꺼짐, 1~25 km/h, 권장 14)
   overtake_boost_max_s: float = 150.0     # Way-B 부스트 장기 안전 상한 (초, 30~600; 초과 시 부스트만 해제, 복귀 대기는 유지)
+  overtake_max_hold_s: float = 180.0      # 3~4차로 유령상태 영구잔존 방지 최대 추월유지 상한 (초, 60~600, >= boost_max)
   coast_decel_kph_s: float = 2.5          # 추월/가속 해제 후 부드러운 감속률 (km/h/s, 0.5~6.0)
   coast_min_excess_kph: float = 2.0       # 코스팅 개시 최소 초과속도 (km/h, 0.5~10.0)
   extra_allow_sources: tuple = ()         # 타 브랜치 무해한 표시용 source 예외 허용 목록 (기본 빈 튜플)
@@ -57,7 +58,7 @@ class RmtAConfig:
   open_fast_margin_m: float = 30.0        # 우측 개방 조기복귀 보수적 상대전진 여유거리 (m, 15~60)
   open_fast_unseen_accel_ms: float = 2.0  # 미감지 대상차 가속 여유 (m/s, ~7.2 km/h, 0.5~6.0)
   open_fast_lead_r_min_m: float = 120.0   # 우측 개방 조기복귀 우측 선행차 최소 거리 (m, 90~180)
-  right_return_clear_s: float = 0.7       # 우측 복귀 조건 연속 확인시간 (초, 0.3~3.0)
+  right_return_clear_s: float = 0.9       # 우측 복귀 조건 연속 확인시간 (초, 0.3~3.0; 1n 플리커 방어)
   escape_elapsed_s: float = 20.0          # Pass-Confirm 미감지 시 탈출 복귀 대기시간 (초, 10~60)
   escape_clear_s: float = 5.0             # 탈출 복귀 우측 클리어 유지시간 (초, 2~15)
   right_slow_mem_ot_s: float = 7.0        # 추월 복귀 시 우측 저속차 기억시간 (초, 2~20)
@@ -69,6 +70,9 @@ class RmtAConfig:
   ramp_jump_delta_m: float = 0.85         # 우측 도로경계 급확장 판정 변화량 (m, 0.5~1.5)
   ramp_open_hold_s: float = 12.0          # 분기로 급확장 감지 시 자동복귀 차단 래치 (초, 5.0~25.0)
   ramp_lc_settle_s: float = 1.5           # 차선변경 완료 후 우측 도로경계 이력 안정화 유예 (초, 0.5~4.0)
+  ramp_post_lc_stable_s: float = 1.0      # 안정화 유예 후 정상 우측도로경계 확인시간 (초, 0.5~3.0; 1n 블라인드스팟 제거)
+  ramp_max_lw_m: float = 4.35             # 우측 복귀 진입 허용 최대 우측차선폭 (m, 3.8~5.0; 분기 쐐기 차단)
+  ramp_max_lw_abort_m: float = 4.55       # 우측 복귀 중 중단 허용 최대 우측차선폭 (m, >= ramp_max_lw_m)
   l1_latch_confirm_s: float = 1.0         # 1차로 진입 래치 확정시간 (초, 0.5~3.0)
   l1_latch_clear_s: float = 2.5           # 좌측 백색점선 완전차로 전환 시 유령상태 해제시간 (초, 1.5~5.0)
   preblink_orl15_debounce_s: float = 0.20 # preLaneChange 중 oRL=15 깜빡임 노이즈 디바운스 (초, 0.0~0.5)
@@ -86,6 +90,7 @@ class RmtAConfig:
   return_retry_cooldown_s: float = 2.0    # 복귀 중단 후 재시도 쿨다운 (초, 0.5~10.0)
   gas_grace_s: float = 3.0                # 가속 페달 개입 후 자동판단 유예 (초, 0.5~10.0)
   lc_starting_abort_max_s: float = 1.2    # 차선변경 초기 긴급복귀 허용시간 (초, 0.5~1.8)
+  steer_cancel_s: float = 0.30            # 운전자 조향 개입 취소 확정시간 (초, 0.15~0.80; 1n 빠른 취소)
   wiper_high_confirm_s: float = 5.0       # 폭우(와이퍼 고속) 차단 확정시간 (초, 2~15)
   wiper_calm_release_s: float = 25.0      # 와이퍼 해제 후 복귀 대기시간 (초, 10~60)
   shm_ot_ttl_s: float = 1.0               # 추월 활성 IPC 유효시간 (초, 0.5~3.0)
@@ -94,6 +99,7 @@ class RmtAConfig:
   def sanitized(self) -> "RmtAConfig":
     boost = _clamp(self.overtake_boost_kph, 0.0, 25.0, fallback=0.0)
     ot_boost_max = _clamp(self.overtake_boost_max_s, 30.0, 600.0, fallback=150.0)
+    ot_max_hold = _clamp(self.overtake_max_hold_s, max(60.0, ot_boost_max), 600.0, fallback=180.0)
     coast_decel = _clamp(self.coast_decel_kph_s, 0.5, 6.0, fallback=2.5)
     coast_excess = _clamp(self.coast_min_excess_kph, 0.5, 10.0, fallback=2.0)
     extra_allow = tuple(str(x) for x in (self.extra_allow_sources or ()))
@@ -128,13 +134,16 @@ class RmtAConfig:
     of_margin = _clamp(self.open_fast_margin_m, 15.0, 60.0, fallback=30.0)
     of_unseen = _clamp(self.open_fast_unseen_accel_ms, 0.5, 6.0, fallback=2.0)
     of_lr_min = _clamp(self.open_fast_lead_r_min_m, 90.0, 180.0, fallback=120.0)
-    r_ret_clr = _clamp(self.right_return_clear_s, 0.3, 3.0, fallback=0.7)
+    r_ret_clr = _clamp(self.right_return_clear_s, 0.3, 3.0, fallback=0.9)
     rmp_narrow_m = _clamp(self.ramp_narrow_edge_m, 1.5, 2.8, fallback=2.2)
     rmp_narrow_s = _clamp(self.ramp_narrow_hold_s, 2.0, 12.0, fallback=5.0)
     rmp_jump_w = _clamp(self.ramp_jump_window_s, 1.5, 6.0, fallback=3.0)
     rmp_jump_d = _clamp(self.ramp_jump_delta_m, 0.5, 1.5, fallback=0.85)
     rmp_open_s = _clamp(self.ramp_open_hold_s, 5.0, 25.0, fallback=12.0)
     rmp_lc_stl = _clamp(self.ramp_lc_settle_s, 0.5, 4.0, fallback=1.5)
+    rmp_post_st = _clamp(self.ramp_post_lc_stable_s, 0.5, 3.0, fallback=1.0)
+    rmp_max_lw = _clamp(self.ramp_max_lw_m, 3.8, 5.0, fallback=4.35)
+    rmp_max_lw_ab = _clamp(self.ramp_max_lw_abort_m, rmp_max_lw, 5.5, fallback=4.55)
     l1_l_conf = _clamp(self.l1_latch_confirm_s, 0.5, 3.0, fallback=1.0)
     l1_l_clr = _clamp(self.l1_latch_clear_s, 1.5, 5.0, fallback=2.5)
     pb_orl15 = _clamp(self.preblink_orl15_debounce_s, 0.0, 0.5, fallback=0.20)
@@ -155,6 +164,7 @@ class RmtAConfig:
     ret_cd = _clamp(self.return_retry_cooldown_s, 0.5, 10.0, fallback=2.0)
     gas_g = _clamp(self.gas_grace_s, 0.5, 10.0, fallback=3.0)
     lc_abort = _clamp(self.lc_starting_abort_max_s, 0.5, 1.8, fallback=1.2)
+    st_cancel = _clamp(self.steer_cancel_s, 0.15, 0.80, fallback=0.30)
     w_hi = _clamp(self.wiper_high_confirm_s, 2.0, 15.0, fallback=5.0)
     w_calm = _clamp(self.wiper_calm_release_s, 10.0, 60.0, fallback=25.0)
     shm_ot = _clamp(self.shm_ot_ttl_s, 0.5, 3.0, fallback=1.0)
@@ -164,6 +174,7 @@ class RmtAConfig:
       self,
       overtake_boost_kph=boost,
       overtake_boost_max_s=ot_boost_max,
+      overtake_max_hold_s=ot_max_hold,
       coast_decel_kph_s=coast_decel,
       coast_min_excess_kph=coast_excess,
       extra_allow_sources=extra_allow,
@@ -200,6 +211,9 @@ class RmtAConfig:
       ramp_jump_delta_m=rmp_jump_d,
       ramp_open_hold_s=rmp_open_s,
       ramp_lc_settle_s=rmp_lc_stl,
+      ramp_post_lc_stable_s=rmp_post_st,
+      ramp_max_lw_m=rmp_max_lw,
+      ramp_max_lw_abort_m=rmp_max_lw_ab,
       l1_latch_confirm_s=l1_l_conf,
       l1_latch_clear_s=l1_l_clr,
       preblink_orl15_debounce_s=pb_orl15,
@@ -218,6 +232,7 @@ class RmtAConfig:
       return_retry_cooldown_s=ret_cd,
       gas_grace_s=gas_g,
       lc_starting_abort_max_s=lc_abort,
+      steer_cancel_s=st_cancel,
       wiper_high_confirm_s=w_hi,
       wiper_calm_release_s=w_calm,
       shm_ot_ttl_s=shm_ot,
