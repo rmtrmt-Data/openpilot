@@ -1,5 +1,5 @@
 """
-navi-rmtA 1l 중앙 설정 모듈 (Single Source of Truth + 자동 관계식 안전 보정 + 화이트리스트 예외 훅).
+navi-rmtA 1m 중앙 설정 모듈 (Single Source of Truth + 자동 관계식 안전 보정 + 화이트리스트 예외 훅).
 """
 import math
 from dataclasses import dataclass, replace
@@ -49,14 +49,29 @@ class RmtAConfig:
   preempt_lead_s: float = 1.2             # 선제 추월 지속 확인시간 (초, 0.5~mid_speed_lead_s)
   left_clear_confirm_s: float = 1.2       # 좌측 차선 안전 확인 유지시간 (초, 0.5~4.0)
 
-  # ── 4. 추월 완료 & 대형차 복귀 여유 ──
+  # ── 4. 추월 완료 & 대형차 복귀 여유 (1m 2-트랙 조기복귀 & 분기로/유령상태 방어) ──
   pass_confirm_clear_s: float = 1.3       # 후측방 15m 해제 후 추가 여유 (초, 0.6~4.0)
+  pass_confirm_min_stay_s: float = 3.0    # Pass-Confirm 확인 시 1차로 최소 체류시간 (초, 2.0~6.0)
+  open_fast_min_stay_s: float = 7.0       # 우측 개방 조기복귀(Track-2) 최소 체류시간 (초, 5.0~15.0)
+  open_fast_clear_s: float = 2.5          # 우측 개방 조기복귀 우측 클리어 연속시간 (초, 1.5~6.0)
+  open_fast_margin_m: float = 30.0        # 우측 개방 조기복귀 보수적 상대전진 여유거리 (m, 15~60)
+  open_fast_unseen_accel_ms: float = 2.0  # 미감지 대상차 가속 여유 (m/s, ~7.2 km/h, 0.5~6.0)
+  open_fast_lead_r_min_m: float = 120.0   # 우측 개방 조기복귀 우측 선행차 최소 거리 (m, 90~180)
   right_return_clear_s: float = 0.7       # 우측 복귀 조건 연속 확인시간 (초, 0.3~3.0)
   escape_elapsed_s: float = 20.0          # Pass-Confirm 미감지 시 탈출 복귀 대기시간 (초, 10~60)
   escape_clear_s: float = 5.0             # 탈출 복귀 우측 클리어 유지시간 (초, 2~15)
   right_slow_mem_ot_s: float = 7.0        # 추월 복귀 시 우측 저속차 기억시간 (초, 2~20)
   right_slow_mem_l1_s: float = 15.0       # 1차로 복귀 시 우측 저속차 기억시간 (초, 5~40)
   right_clear_confirm_s: float = 1.5      # 우측 저속차 사라진 뒤 확인시간 (초, 0.5~5.0)
+  ramp_narrow_edge_m: float = 2.2         # 최우측 차로 좁은 도로경계 판정 기준 (m, 1.5~2.8)
+  ramp_narrow_hold_s: float = 5.0         # 좁은 우측 도로경계 기억시간 (초, 2.0~12.0)
+  ramp_jump_window_s: float = 3.0         # 우측 도로경계 급확장 감시 윈도우 (초, 1.5~6.0)
+  ramp_jump_delta_m: float = 0.85         # 우측 도로경계 급확장 판정 변화량 (m, 0.5~1.5)
+  ramp_open_hold_s: float = 12.0          # 분기로 급확장 감지 시 자동복귀 차단 래치 (초, 5.0~25.0)
+  ramp_lc_settle_s: float = 1.5           # 차선변경 완료 후 우측 도로경계 이력 안정화 유예 (초, 0.5~4.0)
+  l1_latch_confirm_s: float = 1.0         # 1차로 진입 래치 확정시간 (초, 0.5~3.0)
+  l1_latch_clear_s: float = 2.5           # 좌측 백색점선 완전차로 전환 시 유령상태 해제시간 (초, 1.5~5.0)
+  preblink_orl15_debounce_s: float = 0.20 # preLaneChange 중 oRL=15 깜빡임 노이즈 디바운스 (초, 0.0~0.5)
 
   # ── 5. 1차로 장기주행 자동 복귀 ──
   lane1_dwell_s: float = 18.0             # 1차로 정속 주행 복귀 대기시간 (초, 6~60)
@@ -107,7 +122,22 @@ class RmtAConfig:
     left_clr_s = _clamp(self.left_clear_confirm_s, 0.5, 4.0, fallback=1.2)
 
     pass_clr = _clamp(self.pass_confirm_clear_s, 0.6, 4.0, fallback=1.3)
+    pass_min_stay = _clamp(self.pass_confirm_min_stay_s, 2.0, 6.0, fallback=3.0)
+    of_min_stay = _clamp(self.open_fast_min_stay_s, 5.0, 15.0, fallback=7.0)
+    of_clr = _clamp(self.open_fast_clear_s, 1.5, 6.0, fallback=2.5)
+    of_margin = _clamp(self.open_fast_margin_m, 15.0, 60.0, fallback=30.0)
+    of_unseen = _clamp(self.open_fast_unseen_accel_ms, 0.5, 6.0, fallback=2.0)
+    of_lr_min = _clamp(self.open_fast_lead_r_min_m, 90.0, 180.0, fallback=120.0)
     r_ret_clr = _clamp(self.right_return_clear_s, 0.3, 3.0, fallback=0.7)
+    rmp_narrow_m = _clamp(self.ramp_narrow_edge_m, 1.5, 2.8, fallback=2.2)
+    rmp_narrow_s = _clamp(self.ramp_narrow_hold_s, 2.0, 12.0, fallback=5.0)
+    rmp_jump_w = _clamp(self.ramp_jump_window_s, 1.5, 6.0, fallback=3.0)
+    rmp_jump_d = _clamp(self.ramp_jump_delta_m, 0.5, 1.5, fallback=0.85)
+    rmp_open_s = _clamp(self.ramp_open_hold_s, 5.0, 25.0, fallback=12.0)
+    rmp_lc_stl = _clamp(self.ramp_lc_settle_s, 0.5, 4.0, fallback=1.5)
+    l1_l_conf = _clamp(self.l1_latch_confirm_s, 0.5, 3.0, fallback=1.0)
+    l1_l_clr = _clamp(self.l1_latch_clear_s, 1.5, 5.0, fallback=2.5)
+    pb_orl15 = _clamp(self.preblink_orl15_debounce_s, 0.0, 0.5, fallback=0.20)
     esc_elap = _clamp(self.escape_elapsed_s, 10.0, 60.0, fallback=20.0)
     esc_clr = _clamp(self.escape_clear_s, 2.0, 15.0, fallback=5.0)
     r_mem_ot = _clamp(self.right_slow_mem_ot_s, 2.0, 20.0, fallback=7.0)
@@ -157,7 +187,22 @@ class RmtAConfig:
       preempt_lead_s=preempt_s,
       left_clear_confirm_s=left_clr_s,
       pass_confirm_clear_s=pass_clr,
+      pass_confirm_min_stay_s=pass_min_stay,
+      open_fast_min_stay_s=of_min_stay,
+      open_fast_clear_s=of_clr,
+      open_fast_margin_m=of_margin,
+      open_fast_unseen_accel_ms=of_unseen,
+      open_fast_lead_r_min_m=of_lr_min,
       right_return_clear_s=r_ret_clr,
+      ramp_narrow_edge_m=rmp_narrow_m,
+      ramp_narrow_hold_s=rmp_narrow_s,
+      ramp_jump_window_s=rmp_jump_w,
+      ramp_jump_delta_m=rmp_jump_d,
+      ramp_open_hold_s=rmp_open_s,
+      ramp_lc_settle_s=rmp_lc_stl,
+      l1_latch_confirm_s=l1_l_conf,
+      l1_latch_clear_s=l1_l_clr,
+      preblink_orl15_debounce_s=pb_orl15,
       escape_elapsed_s=esc_elap,
       escape_clear_s=esc_clr,
       right_slow_mem_ot_s=r_mem_ot,

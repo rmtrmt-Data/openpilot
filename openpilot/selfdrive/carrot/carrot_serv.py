@@ -1645,10 +1645,13 @@ class CarrotServ(VehicleNaviGuidance, VehicleNaviAtc):
       self._rmta_low_limit_s = 0.0
     _rmta_low_limit_zone = (self._rmta_low_limit_s >= self._rmta_cfg.low_limit_debounce_s)
 
-    # Whitelist defense: only normal road/gas cruising allows boost; any unknown future decel source auto-yields!
-    # Curve sources (vturn/hda_curve/route) only trigger hard-clear when actually decelerating vs ego/cruise (+active boost).
+    # Whitelist defense (1m):
+    # - Curve sources (vturn/hda_curve/route) NEVER hard-clear overtake state; they pause boost ("P", without 100m cam hold)
+    #   only when decelerating below cruise, and NEVER receive +boost addition (longitudinal_planner caps at min(cru+boost, ext_des)).
+    # - HDA ("hda") only pauses when its limit is genuinely near/below boost target (<= v_cruise + eff_boost + 5),
+    #   avoiding 156 km/h free-flow HDA false pauses; NEVER receives +boost addition.
     _rmta_allow_sources = ("road", "gas", "", "none") + tuple(self._rmta_cfg.extra_allow_sources)
-    _rmta_single_cam_sources = ("cam", "sdi", "hda", "police", "waze")
+    _rmta_single_cam_sources = ("cam", "sdi", "police", "waze")
     _rmta_curve_sources = ("vturn", "hda_curve", "route")
     _rmta_v_cruise_kph = 0.0
     if CS is not None:
@@ -1658,16 +1661,26 @@ class CarrotServ(VehicleNaviGuidance, VehicleNaviAtc):
         _rmta_v_cruise_kph = _vc_clu
       elif 10.0 <= _vc_raw < 250.0:
         _rmta_v_cruise_kph = _vc_raw
-    _rmta_curve_ref_kph = max(v_ego_kph, _rmta_v_cruise_kph)
     _rmta_eff_boost = self._rmta_cfg.overtake_boost_kph if self.k8RmtAAutoOvertake else 0.0
-    _rmta_curve_decel_active = (
+    _rmta_cam_limit_kph = (
+      (_rmta_v_cruise_kph + _rmta_eff_boost + 5.0)
+      if _rmta_v_cruise_kph >= 10.0
+      else (desired_speed + self._rmta_cfg.overtake_boost_kph)
+    )
+    _rmta_curve_pause = bool(
       source in _rmta_curve_sources
-      and desired_speed < (_rmta_curve_ref_kph + _rmta_eff_boost + 5.0)
+      and _rmta_v_cruise_kph >= 10.0
+      and desired_speed < (_rmta_v_cruise_kph - 1.0)
+    )
+    _rmta_hda_cam_now = bool(
+      source == "hda"
+      and desired_speed <= _rmta_cam_limit_kph
     )
     _rmta_unknown_or_hard_source = (
       (source not in _rmta_allow_sources)
       and (source not in _rmta_single_cam_sources)
-      and (source not in _rmta_curve_sources or _rmta_curve_decel_active)
+      and (source not in _rmta_curve_sources)
+      and (source != "hda")
     )
     _rmta_atc_busy = bool(
       getattr(self, "atcType", "none") not in ("", "none", "none prepare", "straight", "straight prepare")
@@ -1680,12 +1693,12 @@ class CarrotServ(VehicleNaviGuidance, VehicleNaviAtc):
                               or getattr(CS, "schoolZoneActive", False) or getattr(CS, "vehicleNaviSectionActive", False)
                               or (0.0 < float(getattr(CS, "speedBumpDistance", 0.0)) < 250.0)))
     )
-    _rmta_cam_limit_kph = desired_speed + self._rmta_cfg.overtake_boost_kph
     _rmta_single_cam_now = bool(
       rear_camera_holding
       or source in _rmta_single_cam_sources
-      or (vehicle_camera_speed < _rmta_cam_limit_kph)
-      or (sdi_speed < _rmta_cam_limit_kph and sdi_source in _rmta_single_cam_sources)
+      or _rmta_hda_cam_now
+      or (vehicle_camera_speed <= _rmta_cam_limit_kph)
+      or (sdi_speed <= _rmta_cam_limit_kph and sdi_source in _rmta_single_cam_sources)
     )
     if _rmta_single_cam_now:
       _hold_m = max(0.0, float(getattr(self, "autoNaviRearCameraHoldDistance", 100.0)))
@@ -1694,7 +1707,7 @@ class CarrotServ(VehicleNaviGuidance, VehicleNaviAtc):
     elif delta_dist < 0:
       self._rmta_post_cam_hold_until_m = 0.0
     _rmta_post_cam_holding = bool(self.totalDistance < self._rmta_post_cam_hold_until_m)
-    _rmta_cam_pause = bool(_rmta_single_cam_now or _rmta_post_cam_holding)
+    _rmta_cam_pause = bool(_rmta_single_cam_now or _rmta_post_cam_holding or _rmta_curve_pause)
     _rmta_cam_state = "H" if _rmta_hard_clear else ("P" if _rmta_cam_pause else "0")
     if (self.k8RmtAAutoOvertake or self.k8KeepRightLane1Return) and (self._rmta_cam_state_last != _rmta_cam_state or (_rmta_now - self._rmta_cam_state_ts) >= 0.4):
       try:
@@ -1718,7 +1731,7 @@ class CarrotServ(VehicleNaviGuidance, VehicleNaviAtc):
           _rmta_ot_active = self._rmta_ot_shm_val
       except OSError:
         _rmta_ot_active = False
-      if _rmta_ot_active:
+      if _rmta_ot_active and source in _rmta_allow_sources:
         desired_speed = desired_speed + self._rmta_cfg.overtake_boost_kph
 
     left_spd_sec = 100
