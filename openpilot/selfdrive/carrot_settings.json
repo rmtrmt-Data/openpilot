@@ -832,7 +832,8 @@
             "K8RmtAAutoOvertake",
             "K8OvertakeBoostKph",
             "K8MultiLaneOvertakeFilter",
-            "K8KeepRightLane1Return"
+            "K8KeepRightLane1Return",
+            "K8ArterialRoadMode"
           ]
         }
       ]
@@ -5410,6 +5411,22 @@
       "default": 0,
       "unit": 1,
       "control": "toggle"
+    },
+    {
+      "group": "rmtA",
+      "name": "K8ArterialRoadMode",
+      "title": "↳ 일반국도 허용",
+      "descr": "0: 꺼짐(고속도로·전용도로만), 1: 제한속도 80km/h 이상 국도 허용(권장), 2: 제한속도 70km/h 이상 국도 허용. 국도 구간은 적색 신호 즉시 차단 및 초록불 전환 후 12초 유예가 적용됩니다. 평면교차로 좌회전 전용차로 진입에 주의하세요.",
+      "egroup": "rmtA",
+      "etitle": "↳ Arterial Road Mode",
+      "edescr": "0: Off (highways/expressways only), 1: Allow >=80 km/h arterial roads (recommended), 2: Allow >=70 km/h arterial roads. Red signals block immediately with a 12s post-red grace. Watch for left-turn pockets at intersections.",
+      "cgroup": "rmtA",
+      "ctitle": "↳ 国道允许模式",
+      "cdescr": "0: 关闭(仅高速与快速路), 1: 允许限速80km/h以上国道(推荐), 2: 允许限速70km/h以上国道。国道红灯立即屏蔽并绿灯后延迟12秒，请注意平交路口左转专用道。",
+      "min": 0,
+      "max": 2,
+      "default": 0,
+      "unit": 1
     }
   ]
 }

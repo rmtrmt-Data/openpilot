@@ -192,6 +192,7 @@ class CarrotServ(VehicleNaviGuidance, VehicleNaviAtc):
     self.xSpdType = -1
     self.rear_camera_events = []
     self.k8RmtAAutoOvertake = False
+    self.k8KeepRightLane1Return = False
     self._rmta_cfg = RMTA_CFG
     self.k8OvertakeAccelMargin = False
     self._rmta_ot_shm_mtime_ns = 0
@@ -292,6 +293,10 @@ class CarrotServ(VehicleNaviGuidance, VehicleNaviAtc):
       self.k8RmtAAutoOvertake = bool(self.params.get_bool("K8RmtAAutoOvertake"))
     except Exception:
       self.k8RmtAAutoOvertake = False
+    try:
+      self.k8KeepRightLane1Return = bool(self.params.get_bool("K8KeepRightLane1Return"))
+    except Exception:
+      self.k8KeepRightLane1Return = False
     self._rmta_cfg = load_rmta_config(self.params)
     self.k8OvertakeAccelMargin = self.k8RmtAAutoOvertake and (self._rmta_cfg.overtake_boost_kph > 0.0)
     self.autoNaviSpeedCtrlMode = self.params.get_int("AutoNaviSpeedCtrlMode")
@@ -1641,9 +1646,29 @@ class CarrotServ(VehicleNaviGuidance, VehicleNaviAtc):
     _rmta_low_limit_zone = (self._rmta_low_limit_s >= self._rmta_cfg.low_limit_debounce_s)
 
     # Whitelist defense: only normal road/gas cruising allows boost; any unknown future decel source auto-yields!
+    # Curve sources (vturn/hda_curve/route) only trigger hard-clear when actually decelerating vs ego/cruise (+active boost).
     _rmta_allow_sources = ("road", "gas", "", "none") + tuple(self._rmta_cfg.extra_allow_sources)
     _rmta_single_cam_sources = ("cam", "sdi", "hda", "police", "waze")
-    _rmta_unknown_or_hard_source = (source not in _rmta_allow_sources) and (source not in _rmta_single_cam_sources)
+    _rmta_curve_sources = ("vturn", "hda_curve", "route")
+    _rmta_v_cruise_kph = 0.0
+    if CS is not None:
+      _vc_clu = float(getattr(CS, "vCruiseCluster", 0.0) or 0.0)
+      _vc_raw = float(getattr(CS, "vCruise", 0.0) or 0.0)
+      if 10.0 <= _vc_clu < 250.0:
+        _rmta_v_cruise_kph = _vc_clu
+      elif 10.0 <= _vc_raw < 250.0:
+        _rmta_v_cruise_kph = _vc_raw
+    _rmta_curve_ref_kph = max(v_ego_kph, _rmta_v_cruise_kph)
+    _rmta_eff_boost = self._rmta_cfg.overtake_boost_kph if self.k8RmtAAutoOvertake else 0.0
+    _rmta_curve_decel_active = (
+      source in _rmta_curve_sources
+      and desired_speed < (_rmta_curve_ref_kph + _rmta_eff_boost + 5.0)
+    )
+    _rmta_unknown_or_hard_source = (
+      (source not in _rmta_allow_sources)
+      and (source not in _rmta_single_cam_sources)
+      and (source not in _rmta_curve_sources or _rmta_curve_decel_active)
+    )
     _rmta_atc_busy = bool(
       getattr(self, "atcType", "none") not in ("", "none", "none prepare", "straight", "straight prepare")
     )
@@ -1671,7 +1696,7 @@ class CarrotServ(VehicleNaviGuidance, VehicleNaviAtc):
     _rmta_post_cam_holding = bool(self.totalDistance < self._rmta_post_cam_hold_until_m)
     _rmta_cam_pause = bool(_rmta_single_cam_now or _rmta_post_cam_holding)
     _rmta_cam_state = "H" if _rmta_hard_clear else ("P" if _rmta_cam_pause else "0")
-    if self.k8RmtAAutoOvertake and (self._rmta_cam_state_last != _rmta_cam_state or (_rmta_now - self._rmta_cam_state_ts) >= 0.4):
+    if (self.k8RmtAAutoOvertake or self.k8KeepRightLane1Return) and (self._rmta_cam_state_last != _rmta_cam_state or (_rmta_now - self._rmta_cam_state_ts) >= 0.4):
       try:
         with open("/dev/shm/rmta_overtake_cam_state", "w", encoding="ascii") as _fp:
           _fp.write(_rmta_cam_state)

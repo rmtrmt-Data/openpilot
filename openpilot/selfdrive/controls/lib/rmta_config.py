@@ -21,6 +21,7 @@ def _clamp(val: float, lo: float, hi: float, fallback: float | None = None) -> f
 class RmtAConfig:
   # ── 1. 추월 속도+ & 부드러운 코스팅 ──
   overtake_boost_kph: float = 0.0         # UI K8OvertakeBoostKph 연동 (0=꺼짐, 1~25 km/h, 권장 14)
+  overtake_boost_max_s: float = 150.0     # Way-B 부스트 장기 안전 상한 (초, 30~600; 초과 시 부스트만 해제, 복귀 대기는 유지)
   coast_decel_kph_s: float = 2.5          # 추월/가속 해제 후 부드러운 감속률 (km/h/s, 0.5~6.0)
   coast_min_excess_kph: float = 2.0       # 코스팅 개시 최소 초과속도 (km/h, 0.5~10.0)
   extra_allow_sources: tuple = ()         # 타 브랜치 무해한 표시용 source 예외 허용 목록 (기본 빈 튜플)
@@ -77,6 +78,7 @@ class RmtAConfig:
 
   def sanitized(self) -> "RmtAConfig":
     boost = _clamp(self.overtake_boost_kph, 0.0, 25.0, fallback=0.0)
+    ot_boost_max = _clamp(self.overtake_boost_max_s, 30.0, 600.0, fallback=150.0)
     coast_decel = _clamp(self.coast_decel_kph_s, 0.5, 6.0, fallback=2.5)
     coast_excess = _clamp(self.coast_min_excess_kph, 0.5, 10.0, fallback=2.0)
     extra_allow = tuple(str(x) for x in (self.extra_allow_sources or ()))
@@ -131,6 +133,7 @@ class RmtAConfig:
     return replace(
       self,
       overtake_boost_kph=boost,
+      overtake_boost_max_s=ot_boost_max,
       coast_decel_kph_s=coast_decel,
       coast_min_excess_kph=coast_excess,
       extra_allow_sources=extra_allow,

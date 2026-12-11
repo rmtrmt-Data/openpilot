@@ -413,6 +413,7 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"K8OvertakeBoostKph", {PERSISTENT, INT, "0"}},
     {"K8MultiLaneOvertakeFilter", {PERSISTENT, BOOL, "0"}},
     {"K8KeepRightLane1Return", {PERSISTENT, BOOL, "0"}},
+    {"K8ArterialRoadMode", {PERSISTENT, INT, "0"}},
 
     {"LateralTorqueCustom", {PERSISTENT, INT, "0"}},
     {"LateralTorqueAccelFactor", {PERSISTENT, INT, "2500"}},

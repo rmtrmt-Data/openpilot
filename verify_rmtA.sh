@@ -2,7 +2,7 @@
 set -euo pipefail
 
 echo "=========================================="
-echo "  navi-rmtA 1e 6-Layer Verification Suite"
+echo "  navi-rmtA 1k 6-Layer Verification Suite"
 echo "=========================================="
 
 # Layer 1: Python bytecode syntax check (6/6)
@@ -26,14 +26,14 @@ bool_keys = [
   "K8MultiLaneOvertakeFilter",
   "K8KeepRightLane1Return",
 ]
-int_keys = ["K8OvertakeBoostKph"]
+int_keys = ["K8OvertakeBoostKph", "K8ArterialRoadMode"]
 
 pk = pathlib.Path("openpilot/common/params_keys.h").read_text(encoding="utf-8")
 for k in bool_keys:
   assert f'{{"{k}", {{PERSISTENT, BOOL, "0"}}}}' in pk
 for k in int_keys:
   assert f'{{"{k}", {{PERSISTENT, INT, "0"}}}}' in pk
-assert "K8OvertakeAccelMargin" not in pk
+assert "K8OvertakeAccelMargin" not in pk and "K8Arterial70Allow" not in pk
 
 csj = json.loads(pathlib.Path("openpilot/selfdrive/carrot_settings.json").read_text(encoding="utf-8"))
 params_map = {p["name"]: p for p in csj["params"]}
@@ -45,6 +45,9 @@ bp = params_map["K8OvertakeBoostKph"]
 assert bp["default"] == 0 and bp["min"] == 0 and bp["max"] == 25 and bp["unit"] == 1
 assert "control" not in bp
 assert bp["title"] == "↳ 추월 속도+ (km/h)" and "권장: 14 km/h" in bp["descr"]
+am = params_map["K8ArterialRoadMode"]
+assert am["default"] == 0 and am["min"] == 0 and am["max"] == 2 and am["unit"] == 1 and "control" not in am
+assert am["title"] == "↳ 일반국도 허용"
 
 def collect_menu_params(node):
   out = set()
@@ -63,7 +66,7 @@ for k in bool_keys + int_keys:
   assert k in menu_params
 names = [p["name"] for p in csj["params"]]
 assert len(names) == len(set(names))
-print("  PASS: All 4 K8* params (3 BOOL + K8OvertakeBoostKph INT 0..25 '↳ 추월 속도+ (km/h)') verified.")
+print("  PASS: All 5 K8* params (3 BOOL + 2 INT: K8OvertakeBoostKph 0..25, K8ArterialRoadMode 0..2 '↳ 추월 속도+ (km/h)') verified.")
 PYEOF
 
 # Layer 3: Zero-Brick, 3-Module Architecture, Whitelist Defense, & Zero-I/O Off-State
@@ -79,7 +82,9 @@ assert 'or (self.rmta.lc_requested and not driver_enabled):\n        new_type = 
 cs = pathlib.Path("openpilot/selfdrive/carrot/carrot_serv.py").read_text(encoding="utf-8")
 assert '_rmta_allow_sources = ("road", "gas", "", "none")' in cs, "Whitelist missing!"
 assert "_rmta_unknown_or_hard_source" in cs
-assert "if self.k8RmtAAutoOvertake and (" in cs, "Zero-I/O off-state missing!"
+assert "if (self.k8RmtAAutoOvertake or self.k8KeepRightLane1Return) and (" in cs, "Zero-I/O off-state / L1 SHM gate missing!"
+assert "_rmta_curve_decel_active" in cs, "Curve decel filter missing!"
+assert "self.rmta.lc_requested and self.lane_change_direction == LaneChangeDirection.left" in dh, "Opposite torque cancel fix missing!"
 assert "+ 14.0" not in cs
 
 lp = pathlib.Path("openpilot/selfdrive/controls/lib/longitudinal_planner.py").read_text(encoding="utf-8")
@@ -92,6 +97,8 @@ assert "from openpilot.selfdrive.controls.lib.rmta_adapter import extract_road_s
 assert "snap.external_lc_busy" in rmta
 assert "_overtake_elapsed_s >= 60.0" not in rmta
 assert "is_curve_road_ok" not in rmta
+assert "if driver_intervened and (self.lc_requested or self.overtake_active):" in rmta, "Driver cancel cooldown fix missing!"
+assert "self.cfg.overtake_boost_max_s" in rmta, "Way-B boost max duration cap missing!"
 print("  PASS: 3-module separation, whitelist defense, and zero-I/O off-state verified.")
 PYEOF
 
@@ -182,7 +189,63 @@ for _ in range(200):
   st = RmtAOvertakeAssist._update_rear_radar_side(25.0, 3.2, *st)
 assert st[7] is True
 
-print("  PASS: All 1e behavioral, whitelist, UI & cross-branch tests PASSED.")
+
+# Test 5 (1j): K8ArterialRoadMode (0=off, 1=80+, 2=70+) + red-signal block & 12s grace + vCruiseCluster fallback
+cm80_ok = types.SimpleNamespace(nRoadLimitSpeed=80.0, trafficState=2, atcType="none")
+cm80_red = types.SimpleNamespace(nRoadLimitSpeed=80.0, trafficState=1, atcType="none")
+cm70_ok = types.SimpleNamespace(nRoadLimitSpeed=70.0, trafficState=2, atcType="none")
+cm60_ok = types.SimpleNamespace(nRoadLimitSpeed=60.0, trafficState=2, atcType="none")
+cs_art = types.SimpleNamespace(vEgo=25.0, vCruise=0.0, vCruiseCluster=98.0, aEgo=0.0, vehicleNaviControlledAccessRoad=False, naviMotorway=False, vehicleNaviCurveIsRamp=False, naviRoundabout=False, schoolZoneActive=False)
+cs_art_ramp = types.SimpleNamespace(vEgo=25.0, vCruise=98.0, aEgo=0.0, vehicleNaviControlledAccessRoad=False, naviMotorway=False, vehicleNaviCurveIsRamp=True)
+cs_hwy_red = types.SimpleNamespace(vEgo=28.0, vCruise=100.0, aEgo=0.0, vehicleNaviControlledAccessRoad=True, naviMotorway=False, vehicleNaviCurveIsRamp=False)
+
+# Mode 0 (default): highways only (80/70 arterial blocked)
+assert rmta_adapter.extract_road_snapshot(cs_art, cm80_ok, dh_min, False, False, arterial_road_mode=0).expressway_road is False
+assert rmta_adapter.extract_road_snapshot(cs_art, cm70_ok, dh_min, False, False, arterial_road_mode=0).expressway_road is False
+# Mode 1: >=80 kph arterial allowed, 70 blocked, red/ramp blocked
+snap_m1 = rmta_adapter.extract_road_snapshot(cs_art, cm80_ok, dh_min, False, False, arterial_road_mode=1)
+assert snap_m1.expressway_road is True and snap_m1.v_cruise_kph == 98.0 and snap_m1.cruise_active is True
+assert rmta_adapter.extract_road_snapshot(cs_art, cm70_ok, dh_min, False, False, arterial_road_mode=1).expressway_road is False
+assert rmta_adapter.extract_road_snapshot(cs_art, cm80_red, dh_min, False, False, arterial_road_mode=1).expressway_road is False
+assert rmta_adapter.extract_road_snapshot(cs_art_ramp, cm80_ok, dh_min, False, False, arterial_road_mode=1).expressway_road is False
+# Mode 2: >=70 kph arterial allowed, 60 blocked
+assert rmta_adapter.extract_road_snapshot(cs_art, cm70_ok, dh_min, False, False, arterial_road_mode=2).expressway_road is True
+assert rmta_adapter.extract_road_snapshot(cs_art, cm60_ok, dh_min, False, False, arterial_road_mode=2).expressway_road is False
+# Real highway unaffected by red signal
+assert rmta_adapter.extract_road_snapshot(cs_hwy_red, cm80_red, dh_min, False, False, arterial_road_mode=0).expressway_road is True
+# 12s post-red-signal grace timer on arterial
+r_art = RmtAOvertakeAssist(dh_min)
+r_art.update_params(FakeParams({"K8RmtAAutoOvertake": True, "K8ArterialRoadMode": 2, "K8OvertakeBoostKph": 14}))
+assert r_art.arterial_road_mode == 2
+r_art.update(cs_art, None, rad_min, cm80_red, True, 0, 0, False, False)
+assert r_art._red_signal_grace_s >= 11.9
+
+
+# Test 6 (1k): Driver cancel cooldown (30s/40s) on brake/blinker/cruise-drop + Way-B 150s boost cap
+r_1k = RmtAOvertakeAssist(dh_min)
+r_1k.update_params(FakeParams({"K8RmtAAutoOvertake": True, "K8OvertakeBoostKph": 14, "K8KeepRightLane1Return": True}))
+r_1k.overtake_active = True
+r_1k._overtake_in_left = True
+cs_brk = types.SimpleNamespace(
+  vEgo=28.0, vCruise=100.0, vCruiseCluster=100.0, aEgo=0.0, brakePressed=True,
+  vehicleNaviControlledAccessRoad=True, cruiseState=types.SimpleNamespace(enabled=True, speed=28.0),
+)
+r_1k.update(cs_brk, None, rad_min, cm80_ok, True, 0, 0, False, False)
+assert r_1k.overtake_active is False
+assert r_1k._overtake_cooldown_s >= 29.9 and r_1k._lane1_manual_grace_s >= 39.9, "Driver cancel cooldown/grace missing!"
+
+# Idle brake must NOT trigger 30s/40s lockout
+r_1k._overtake_cooldown_s = 0.0
+r_1k._lane1_manual_grace_s = 0.0
+r_1k.update(cs_brk, None, rad_min, cm80_ok, True, 0, 0, False, False)
+assert r_1k._overtake_cooldown_s == 0.0 and r_1k._lane1_manual_grace_s == 0.0, "Idle brake should not trigger lockout!"
+
+# Way-B boost cap sanitize check
+assert load_rmta_config(FakeParams({"K8OvertakeBoostKph": 14})).overtake_boost_max_s == 150.0
+assert RmtAConfig(overtake_boost_max_s=9999.0).sanitized().overtake_boost_max_s == 600.0
+assert RmtAConfig(overtake_boost_max_s=5.0).sanitized().overtake_boost_max_s == 30.0
+
+print("  PASS: All 1k behavioral, whitelist, UI, K8ArterialRoadMode(0/1/2), 12s red-grace & 5-fix tests PASSED.")
 PYEOF
 
 echo "=========================================="

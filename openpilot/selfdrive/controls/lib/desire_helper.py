@@ -942,10 +942,12 @@ class DesireHelper(AtcLanePolicy):
 
     self.prev_desire_enabled = desire_enabled
 
-    # 반대 방향 토크로 cancel (기존 유지)
+    # 반대 방향 토크로 cancel (기존 유지 + rmta 차선변경 시작 후 carrot_lane_change_count=0 이후에도 취소 가능)
+    cancel_left = (blinker_state == BLINKER_LEFT) or (self.rmta.lc_requested and self.lane_change_direction == LaneChangeDirection.left)
+    cancel_right = (blinker_state == BLINKER_RIGHT) or (self.rmta.lc_requested and self.lane_change_direction == LaneChangeDirection.right)
     steering_pressed_cancel = carstate.steeringPressed and (
-      (carstate.steeringTorque < 0 and blinker_state == BLINKER_LEFT) or
-      (carstate.steeringTorque > 0 and blinker_state == BLINKER_RIGHT)
+      (carstate.steeringTorque < 0 and cancel_left) or
+      (carstate.steeringTorque > 0 and cancel_right)
     )
     if steering_pressed_cancel and self.lane_change_state != LaneChangeState.off:
       self.lane_change_direction = LaneChangeDirection.none

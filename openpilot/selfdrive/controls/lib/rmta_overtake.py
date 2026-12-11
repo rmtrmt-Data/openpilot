@@ -41,6 +41,8 @@ class RmtAOvertakeAssist:
     self.auto_overtake = False
     self.multilane_ot_filter = False
     self.keep_right_lane1_return = False
+    self.arterial_road_mode = 0
+    self._red_signal_grace_s = 0.0
 
     self.lc_requested = False
     self.lc_kind = ""
@@ -144,12 +146,20 @@ class RmtAOvertakeAssist:
   def update_params(self, params):
     try:
       self.auto_overtake = bool(params.get_bool("K8RmtAAutoOvertake"))
-      self.multilane_ot_filter = self.auto_overtake and bool(params.get_bool("K8MultiLaneOvertakeFilter"))
-      self.keep_right_lane1_return = bool(params.get_bool("K8KeepRightLane1Return"))
     except Exception:
       self.auto_overtake = False
+    try:
+      self.multilane_ot_filter = self.auto_overtake and bool(params.get_bool("K8MultiLaneOvertakeFilter"))
+    except Exception:
       self.multilane_ot_filter = False
+    try:
+      self.keep_right_lane1_return = bool(params.get_bool("K8KeepRightLane1Return"))
+    except Exception:
       self.keep_right_lane1_return = False
+    try:
+      self.arterial_road_mode = max(0, min(2, int(params.get_int("K8ArterialRoadMode"))))
+    except Exception:
+      self.arterial_road_mode = 0
     self.cfg = load_rmta_config(params)
 
   def _set_overtake_shm(self, active: bool):
@@ -551,6 +561,7 @@ class RmtAOvertakeAssist:
     self._overtake_cooldown_s = max(0.0, self._overtake_cooldown_s - DT_MDL)
     self._return_retry_cd_s = max(0.0, self._return_retry_cd_s - DT_MDL)
     self._lane1_manual_grace_s = max(0.0, self._lane1_manual_grace_s - DT_MDL)
+    self._red_signal_grace_s = max(0.0, self._red_signal_grace_s - DT_MDL)
     self._l1_right_busy_s = max(0.0, self._l1_right_busy_s - DT_MDL)
     self._r_slow_mem_s = max(0.0, self._r_slow_mem_s - DT_MDL)
     self._merge_hold_s = max(0.0, self._merge_hold_s - DT_MDL)
@@ -604,7 +615,9 @@ class RmtAOvertakeAssist:
         self._wiper_blocked = False
 
     # 3~5. Standardized cross-branch snapshot via rmta_adapter
-    snap = extract_road_snapshot(carstate, carrotMan, dh, atc_enabled, atc_pre_lane_move)
+    snap = extract_road_snapshot(carstate, carrotMan, dh, atc_enabled, atc_pre_lane_move, arterial_road_mode=self.arterial_road_mode)
+    if snap.traffic_red and (not snap.is_motorway) and (not snap.is_controlled):
+      self._red_signal_grace_s = 12.0
     v_ego = snap.v_ego
     v_ego_kph = snap.v_ego_kph
     p_l_m, p_r_m, ly0_m, ry0_m, max_lata_near_m, _ = self._model_lane_metrics(modeldata, v_ego)
@@ -680,8 +693,14 @@ class RmtAOvertakeAssist:
       self._climb_locked = False
 
     # Immediate full yield on driver intervention / brake / hazard / roundabout / navi ATC / zone hard-clear
-    if (not lateral_active or (not cruise_active) or hazard or roundabout or snap.brake_pressed or snap.trailer_connected
-        or driver_st != BLINKER_NONE or stalk_press != BLINKER_NONE or navi_atc_busy or cruise_dropped):
+    driver_intervened = (
+      snap.brake_pressed
+      or driver_st != BLINKER_NONE
+      or stalk_press != BLINKER_NONE
+      or cruise_dropped
+    )
+    if (not lateral_active or (not cruise_active) or hazard or roundabout or snap.trailer_connected
+        or navi_atc_busy or driver_intervened):
       self._low_speed_lead_s = 0.0
       self._mid_speed_lead_s = 0.0
       self._preempt_lead_s = 0.0
@@ -689,9 +708,12 @@ class RmtAOvertakeAssist:
       self._lane1_hold_blocked_s = 0.0
       self._lane1_clear_s = 0.0
       self._left_clear_s = 0.0
-      if self.lc_requested:
-        self._abort_preblink(is_overtake=False, restore_overtake_return=False)
-      self.clear_overtake_all()
+      if driver_intervened and (self.lc_requested or self.overtake_active):
+        self.on_driver_cancel()
+      else:
+        if self.lc_requested:
+          self._abort_preblink(is_overtake=False, restore_overtake_return=False)
+        self.clear_overtake_all()
       if not lateral_active:
         self._climb_locked = False
       return
@@ -840,7 +862,8 @@ class RmtAOvertakeAssist:
     confirm_s = 3.0 if is_motorway else 5.0
     self._highway_ok_s = min(confirm_s + 1.0, self._highway_ok_s + DT_MDL) if road_ok else 0.0
 
-    if self._highway_ok_s < confirm_s or self._gas_grace_s > 0.0 or zone_hard_clear or congestion:
+    arterial_red_grace = (self._red_signal_grace_s > 0.0) and (not is_motorway) and (not snap.is_controlled)
+    if self._highway_ok_s < confirm_s or self._gas_grace_s > 0.0 or arterial_red_grace or zone_hard_clear or congestion:
       self._low_speed_lead_s = 0.0
       self._mid_speed_lead_s = 0.0
       self._preempt_lead_s = 0.0
@@ -855,6 +878,7 @@ class RmtAOvertakeAssist:
         self._set_overtake_shm(
           self.overtake_active and (not cam_pause_only) and (not fork_near_block)
           and (self._overtake_lc_started or self._overtake_in_left)
+          and (self._overtake_elapsed_s < self.cfg.overtake_boost_max_s)
         )
       return
 
@@ -1161,7 +1185,7 @@ class RmtAOvertakeAssist:
       self._lane1_hold_blocked_s = 0.0
       self._lane1_clear_s = 0.0
 
-    # 12. Publish Way-B boost active SHM (pauses on single/rear cam "P", hard-clears on "H"/wiper/fork/returning)
+    # 12. Publish Way-B boost active SHM (pauses on single/rear cam "P", hard-clears on "H"/wiper/fork/returning, caps at overtake_boost_max_s)
     self._set_overtake_shm(
       self.overtake_active
       and not fork_near_block
@@ -1170,4 +1194,5 @@ class RmtAOvertakeAssist:
       and not cam_pause_only
       and not zone_hard_clear
       and (self._overtake_lc_started or self._overtake_in_left)
+      and (self._overtake_elapsed_s < self.cfg.overtake_boost_max_s)
     )
