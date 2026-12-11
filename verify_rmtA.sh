@@ -2,7 +2,7 @@
 set -euo pipefail
 
 echo "=========================================="
-echo "  navi-rmtA 1k 6-Layer Verification Suite"
+echo "  navi-rmtA 1l 6-Layer Verification Suite"
 echo "=========================================="
 
 # Layer 1: Python bytecode syntax check (6/6)
@@ -66,7 +66,7 @@ for k in bool_keys + int_keys:
   assert k in menu_params
 names = [p["name"] for p in csj["params"]]
 assert len(names) == len(set(names))
-print("  PASS: All 5 K8* params (3 BOOL + 2 INT: K8OvertakeBoostKph 0..25, K8ArterialRoadMode 0..2 '↳ 추월 속도+ (km/h)') verified.")
+print("  PASS: All 5 K8* params (3 BOOL + 2 INT: K8OvertakeBoostKph 0..25, K8ArterialRoadMode 0..2 '↳ 일반국도 허용') verified.")
 PYEOF
 
 # Layer 3: Zero-Brick, 3-Module Architecture, Whitelist Defense, & Zero-I/O Off-State
@@ -245,7 +245,7 @@ assert load_rmta_config(FakeParams({"K8OvertakeBoostKph": 14})).overtake_boost_m
 assert RmtAConfig(overtake_boost_max_s=9999.0).sanitized().overtake_boost_max_s == 600.0
 assert RmtAConfig(overtake_boost_max_s=5.0).sanitized().overtake_boost_max_s == 30.0
 
-print("  PASS: All 1k behavioral, whitelist, UI, K8ArterialRoadMode(0/1/2), 12s red-grace & 5-fix tests PASSED.")
+print("  PASS: All 1l behavioral, whitelist, UI, K8ArterialRoadMode(0/1/2), 12s red-grace & 5-fix tests PASSED.")
 PYEOF
 
 echo "=========================================="

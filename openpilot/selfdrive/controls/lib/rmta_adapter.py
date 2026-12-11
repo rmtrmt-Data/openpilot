@@ -1,5 +1,5 @@
 """
-navi-rmtA 1j 브랜치 호환 신호 어댑터 (Cross-Branch Adapter).
+navi-rmtA 1l 브랜치 호환 신호 어댑터 (Cross-Branch Adapter).
 
 서로 다른 CarrotPilot/openpilot 브랜치(navi, ej, carrot-wip 등)의 CarState, CarrotMan,
 DesireHelper 필드 차이를 한 곳에서 표준화해 rmta_overtake.py에 전달합니다.

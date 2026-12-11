@@ -1,5 +1,5 @@
 """
-navi-rmtA 1e 중앙 설정 모듈 (Single Source of Truth + 자동 관계식 안전 보정 + 화이트리스트 예외 훅).
+navi-rmtA 1l 중앙 설정 모듈 (Single Source of Truth + 자동 관계식 안전 보정 + 화이트리스트 예외 훅).
 """
 import math
 from dataclasses import dataclass, replace

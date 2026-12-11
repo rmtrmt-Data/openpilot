@@ -1,5 +1,5 @@
 """
-rmtA Hardened Auto-Overtake & Lane-1 Auto-Return module for rmtrmt-Data/openpilot:navi (navi-rmtA 1e).
+rmtA Hardened Auto-Overtake & Lane-1 Auto-Return module for rmtrmt-Data/openpilot:navi (navi-rmtA 1l).
 
 Design invariants:
 - Zero changes to opendbc_repo / car.capnp / carstate.py / ClampEnable / navi stock-navi ATC.
@@ -7,7 +7,7 @@ Design invariants:
   naviMotorway, vehicleNaviControlledAccessRoad, vehicleNaviCurveRoadAllowed, vehicleNaviLaneCount,
   naviTunnel, naviRoundabout, vehicleNaviJunctionType, vehicleNaviJunctionDistance, vehicleNaviFrwInfo,
   stockLaneGeometry, schoolZoneActive, vehicleNaviSectionActive, speedBumpDistance).
-- Way-B Boost: No 60s overtake boost time cap. Pauses on Lane-1 lead or single-shot / rear-camera hold
+- Way-B Boost: 150s safety cap (overtake_boost_max_s; drops boost only while keeping return-wait). Pauses on Lane-1 lead or single-shot / rear-camera hold
   (respecting AutoNaviRearCameraHoldDistance), resumes immediately when cleared; hard-clears on
   section/school/bump/toll/tunnel/curve/fork/ATC/driver intervention.
 - All 9 simulated safety fixes enforced (1-tick rear-radar fail-safe, <=1.2s laneChangeStarting
@@ -877,6 +877,7 @@ class RmtAOvertakeAssist:
       else:
         self._set_overtake_shm(
           self.overtake_active and (not cam_pause_only) and (not fork_near_block)
+          and (not self._overtake_returning)
           and (self._overtake_lc_started or self._overtake_in_left)
           and (self._overtake_elapsed_s < self.cfg.overtake_boost_max_s)
         )
