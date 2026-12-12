@@ -221,7 +221,7 @@ def test_real_lamp_feedback_uses_unchanged_desire_path(monkeypatch, native, faul
   (1, True, 1, False, False), (2, True, 0, True, False),
 ])
 def test_actual_source_loop_only_emits_physical_indicator(monkeypatch, atc, addon, torque, blocked, expected, ordinary, front,
-                                                        road=None, distance=230., native=False, speed=20., mask=0):
+                                                        road=None, distance=230., native=False, speed=20., mask=0, city_transition=None):
   import json
   import sys
   from contextlib import nullcontext
@@ -266,6 +266,8 @@ def test_actual_source_loop_only_emits_physical_indicator(monkeypatch, atc, addo
     if len(sent) >= 24 and ordinary == 'lane':
       sm['modelV2'].meta.autoTurnSignal = 'left'
       sm['modelV2'].meta.autoTurnSignalLaneChange = True
+    if city_transition:
+      city_transition(sm['carState'], sm['carrotMan'], len(sent), values)
   sm.update = tick
   values = {'AutoBlinkerControl': 2, 'AutoTurnControl': atc, 'LaneChangeNeedTorque': torque,
             'AutoTurnControlRightLaneChange': addon}
@@ -305,6 +307,40 @@ def test_actual_source_loop_only_emits_physical_indicator(monkeypatch, atc, addo
     later = [row['hold'] for row in sent[24:]]
     assert all(h and h['source'] == ordinary and h['direction'] == 'left' for h in later)
     assert all(row['tbt_lane_request'] is None for row in sent[24:])
+  if city_transition:
+    return sent
+
+
+@pytest.mark.parametrize('phase,road,external,pre,lane,slow,native,stopped', [
+  ('atc right', False, False, False, 0, False, True, True),
+  ('turn right prepare', False, False, True, 1, False, True, True),
+  ('turn right prepare', False, False, False, 1, False, True, False),
+  ('turn right prepare', False, False, True, 0, False, True, False),
+  ('turn right prepare', False, False, True, 3, False, True, False),
+  ('atc right', True, False, True, 1, False, True, False),
+  ('atc right', False, True, True, 1, False, True, False),
+  ('turn right', False, False, True, 1, False, True, False),
+  ('fork right', False, False, True, 1, False, True, False),
+  ('atc right', False, False, True, 1, True, True, False),
+  ('atc right', False, False, True, 1, False, False, False),
+])
+def test_held_tbt_yields_only_to_overlapping_native_city_lane(monkeypatch, phase, road, external, pre, lane, slow, native, stopped):
+  def transition(cs, nav, i, values):
+    cs.vehicleNaviCurrentLane, cs.vehicleNaviLaneCount = lane, 3
+    cs.vehicleNaviControlledAccessRoad = i < 24 or road
+    nav.vehicleNaviAtcActive, nav.externalRouteActive = i >= 24, external
+    nav.atcType = phase
+    values['AtcPreLaneChange'] = pre
+    if i >= 24 and slow:
+      cs.vEgo = 12.  # An existing display-only hold survives acceleration.
+  rows = test_actual_source_loop_only_emits_physical_indicator(monkeypatch, 2, 500, 0, False, True, 'none', 'clear',
+    native=native, speed=6. if slow else 20., city_transition=transition)
+  previous = rows[23]['hold']['id']
+  assert all((r['hold'] is None) == stopped for r in rows[24:])
+  if stopped:
+    assert all(r['tbt_lane_request'] is None for r in rows[24:])
+  else:
+    assert all(r['hold']['id'] == previous for r in rows[24:])
 
 
 @pytest.mark.parametrize('speed,mask,expected', [(20.,0,True),(20.,2,False),(6.,0,True)])

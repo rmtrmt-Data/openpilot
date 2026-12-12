@@ -295,6 +295,8 @@ Stock-navigation curve deceleration and junction acceleration assistance default
 
 `VehicleNaviRouteDrive` is the **vNAVI Route Driving** switch and defaults to off. It enables stock-navigation and CarPlay turn guidance for the route map and ATC. Camera, section-limit and speed-bump control follow their own settings. With `VehicleNaviAtcSeparateSettings` off, stock ATC reuses the Carrot navigation ATC settings (`AutoTurnControl*`, `AtcPreLaneChange`); with it on, the dedicated `VehicleNaviAtc*` settings apply. `VehicleNaviAtcHighwaySpeed` sets the ATC turn/fork target on confirmed motorways and expressways (`0` keeps adaptive speed). `UseHiPass` defaults to off; enabling it disables forced ATC deceleration at tollgates (`TG`) so speed is left to lead following, curve control, and the driver. `AtcPreLaneChange` / `VehicleNaviAtcPreLaneChange` performs automatic pre-lane moves within 2 km of motorway forks and enables automatic left ATC lane changes on surface roads under the usual lane-change safety gates.
 
+[City lane-change preparation distance and indicator timing](lane-change.md)
+
 ### Cruise and following gap — 30 settings overall, 27 on Hyundai/Kia/Genesis
 
 | Section | Parameters | Purpose |

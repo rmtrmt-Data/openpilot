@@ -328,6 +328,8 @@ class CarrotServ(VehicleNaviGuidance, VehicleNaviAtc):
     self.autoTurnControlTurnEnd = self.params.get_int("AutoTurnControlTurnEnd")
     self.vehicleNaviAtcSeparateSettings = self._get_bool_param("VehicleNaviAtcSeparateSettings", False)
     self.vehicleNaviAtcMode = self._get_int_param("VehicleNaviAtcMode", 0)
+    pre_lane_param = "VehicleNaviAtcPreLaneChange" if self.vehicleNaviAtcSeparateSettings else "AtcPreLaneChange"
+    self.stock_city_pre_lane = self._get_bool_param(pre_lane_param, False)
     self.vehicleNaviAtcTurnSpeed = self._get_int_param("VehicleNaviAtcTurnSpeed", 20)
     self.vehicleNaviAtcHighwaySpeed = min(120, max(0, self._get_int_param("VehicleNaviAtcHighwaySpeed", 0)))
     self.vehicleNaviAtcTurnEnd = self._get_int_param("VehicleNaviAtcTurnEnd", 6)

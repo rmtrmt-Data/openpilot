@@ -26,13 +26,13 @@ def drive(monkeypatch):
   md.meta.desireState = [0.0] * 8
   radar = log.RadarState.new_message()
   nav = NS(atcType='', carrotCmdIndex=0, carrotCmd='', carrotArg='')
-  state = NS(h=helper, cs=cs, md=md, radar=radar, nav=nav, now=10.0, valid=True, lateral=True, stale_line=False)
+  state = NS(h=helper, cs=cs, md=md, radar=radar, nav=nav, now=10.0, valid=True, indicator_valid=False, lateral=True, stale_line=False)
 
   def step(n=1, probability=0.5):
     for _ in range(n):
       state.now += 0.05
       cs.laneLineInfoMonoTime = int((state.now - (1.0 if state.stale_line else 0.01)) * 1e9)
-      helper.update(cs, md, state.lateral, probability, nav, radar, atc_valid=state.valid)
+      helper.update(cs, md, state.lateral, probability, nav, radar, atc_valid=state.valid, indicator_valid=state.indicator_valid)
     return helper.lane_change_state
 
   monkeypatch.setattr('openpilot.selfdrive.controls.lib.desire_helper.time.monotonic', lambda: state.now)
@@ -346,6 +346,303 @@ def test_city_turn_prepare_requires_lane_and_clear_boundary(drive, lane, distanc
   drive.cs.vehicleNaviCurrentLane, drive.cs.vehicleNaviLaneCount = lane, 3
   drive.cs.rightLaneLine, drive.cs.rightBlindspot, drive.valid = marking, bsd, fresh
   assert drive.step(40) == LCS.off
+
+
+@pytest.fixture
+def city_drive(drive, monkeypatch):
+  d = drive
+  d.h.kick_supported = d.h.boundary_indicator_supported = d.h.city_lane_signal_enabled = True
+  d.indicator_valid = d.cs.turnSignalDriverValid = d.h.atcPreLaneChange = True
+  d.cs.vehicleNaviCurrentLane, d.cs.vehicleNaviLaneCount = 2, 4
+  d.cs.leftLaneLine = d.cs.rightLaneLine = 10
+  d.nav.vehicleNaviAtcActive = True
+  d.nav.atcType, d.nav.xTurnInfo, d.nav.xDistToTurn = 'atc right', 2, 160.
+  d.echo = {}
+  monkeypatch.setattr('openpilot.selfdrive.controls.lib.desire_helper.read_json',
+                      lambda path, default: {'stamp': d.now, 'mode': 2, **d.echo})
+  return d
+
+
+def city_request(d, side):
+  for _ in range(30):
+    assert d.step() != LCS.laneChangeStarting
+    if d.h.city_lane_signal.request_ns:
+      break
+  assert d.h.city_lane_signal.request_ns > 0
+  assert d.h.lane_change_state == LCS.preLaneChange
+  assert d.h.auto_turn_signal == side and d.h.auto_turn_signal_lane_change
+  return d.h.city_lane_signal.request_ns
+
+
+def city_light(d, side, request):
+  d.cs.leftBlinker, d.cs.rightBlinker = side == 1, side == 2
+  d.cs.blinkerLamp = side
+  d.echo = {'city_lane_signal': {'request': request, 'direction': 'left' if side == 1 else 'right', 'id': 'test:1'}}
+
+
+@pytest.mark.parametrize(('speed', 'wait_ticks'), [(20., 39), (10., 59)])
+@pytest.mark.parametrize(('atc_type', 'side'), [('atc right', 2), ('turn left prepare', 1)])
+def test_city_waits_for_its_actual_lamp_time_and_distance(city_drive, speed, wait_ticks, atc_type, side):
+  d = city_drive
+  d.cs.vEgo = speed
+  d.nav.atcType, d.nav.xTurnInfo = atc_type, side
+  request = city_request(d, side)
+  assert d.step(10) == LCS.preLaneChange
+  city_light(d, side, request)
+  assert d.step() == LCS.preLaneChange
+  for frame in range(wait_ticks):
+    d.cs.blinkerLamp = side if frame % 16 < 8 else 0
+    assert d.step() == LCS.preLaneChange
+  assert d.step(3) == LCS.laneChangeStarting
+  assert d.h.city_lane_signal.request_ns == 0 and d.h.auto_turn_signal == side
+  assert d.h.auto_turn_signal_lane_change
+
+
+def test_city_can_indicate_while_waiting_for_front_gap(city_drive):
+  d = city_drive
+  d.radar.leadsRight = [{'status': True, 'dRel': 3., 'vRel': 0.}]
+  request = city_request(d, 2)
+  city_light(d, 2, request)
+  assert d.step(48) == LCS.preLaneChange
+  d.radar.leadsRight = []
+  assert d.step(7) == LCS.laneChangeStarting
+
+
+@pytest.mark.parametrize('fault', ['stale', 'route', 'road', 'direction', 'disabled', 'stale_feedback', 'new_id',
+                                   'other_request', 'gap', 'no_more_flashes', 'new_target', 'new_source', 'hazard'])
+def test_city_wait_cannot_transfer_or_restart_after_interruption(city_drive, fault):
+  d = city_drive
+  request = city_request(d, 2)
+  city_light(d, 2, request)
+  assert d.step(12) == LCS.preLaneChange
+  if fault == 'stale':
+    d.valid = False
+  elif fault == 'route':
+    d.nav.vehicleNaviAtcActive = False
+  elif fault == 'road':
+    d.cs.vehicleNaviControlledAccessRoad = True
+  elif fault == 'direction':
+    d.nav.xTurnInfo = 1
+  elif fault == 'disabled':
+    d.h.city_lane_signal_enabled = False
+  elif fault == 'stale_feedback':
+    d.echo = {'stamp': d.now - 1.}
+  elif fault == 'new_id':
+    d.echo['city_lane_signal']['id'] = 'another-hold'
+  elif fault == 'other_request':
+    d.echo['city_lane_signal']['request'] = request - 1
+  elif fault == 'gap':
+    d.now += .5
+  elif fault == 'no_more_flashes':
+    d.cs.blinkerLamp = 0
+  elif fault == 'new_target':
+    d.nav.xDistToTurn += 50.
+  elif fault == 'new_source':
+    d.cs.vehicleNaviTurnSource = 1
+  else:
+    d.cs.leftBlinker = True
+  for _ in range(50):
+    assert d.step() != LCS.laneChangeStarting
+  assert d.h.city_lane_signal.request_ns == 0 and d.h.auto_turn_signal == 0
+  d.cs.leftBlinker = d.cs.rightBlinker = False
+  d.cs.blinkerLamp = 0
+  d.valid = d.nav.vehicleNaviAtcActive = d.h.city_lane_signal_enabled = True
+  d.cs.vehicleNaviControlledAccessRoad = False
+  d.nav.xTurnInfo = 2
+  assert d.step(50) == LCS.off
+  assert d.h.city_lane_signal.request_ns == 0
+
+
+@pytest.mark.parametrize('reason', ['outermost', 'solid', 'bsd', 'bad_radar', 'bad_lever', 'torque_mode', 'no_feedback'])
+def test_city_never_starts_without_current_matched_lamp(city_drive, reason):
+  d = city_drive
+  if reason == 'outermost':
+    d.cs.vehicleNaviCurrentLane = d.cs.vehicleNaviLaneCount
+  elif reason == 'solid':
+    d.cs.rightLaneLine = 11
+  elif reason == 'bsd':
+    d.cs.rightBlindspotOem = True
+  elif reason == 'bad_radar':
+    d.radar.radarErrors.canError = True
+  elif reason == 'bad_lever':
+    d.cs.turnSignalDriverValid = False
+  elif reason == 'torque_mode':
+    d.h.laneChangeNeedTorque = 1
+  else:
+    request = city_request(d, 2)
+    city_light(d, 2, request - 1)
+  for _ in range(180):
+    assert d.step() != LCS.laneChangeStarting
+    if reason != 'no_feedback':
+      assert d.h.auto_turn_signal == 0
+  assert d.h.city_lane_signal.request_ns == 0
+
+
+def test_verified_driver_can_take_over_city_preparation(city_drive):
+  d = city_drive
+  city_request(d, 2)
+  d.cs.rightBlinker, d.cs.turnSignalDriverDirection, d.cs.rightBlinkerStalkCount = True, 2, 1
+  assert d.step() == LCS.laneChangeStarting
+  assert d.h.city_lane_signal.request_ns == 0
+  assert d.h.auto_turn_signal == 0
+
+
+@pytest.mark.parametrize('other', ['highway', 'external', 'mode_off', 'fork', 'turn'])
+def test_other_atc_never_uses_city_lead(city_drive, other):
+  d = city_drive
+  if other == 'highway':
+    d.cs.vehicleNaviControlledAccessRoad = True
+  elif other == 'external':
+    d.nav.vehicleNaviAtcActive = False
+  elif other == 'mode_off':
+    d.h.city_lane_signal_enabled = False
+  elif other == 'fork':
+    d.nav.atcType, d.nav.xTurnInfo = 'fork right', 4
+  else:
+    d.nav.atcType = 'turn right'
+  for _ in range(20):
+    d.step()
+    assert d.h.city_lane_signal.request_ns == 0
+  if other != 'turn':
+    assert d.h.lane_change_state == LCS.laneChangeStarting
+
+
+@pytest.fixture
+def obscured_city_lane(city_drive, monkeypatch):
+  d = city_drive
+  original = d.h._process_sides
+  observed = NS(width=False, traffic=True, geometry=True, near_edge=3., far_edge=3.)
+
+  def process(cs, md, radar):
+    original(cs, md, radar)
+    side = d.h.right
+    side.lane_available, side.side_object_detected = observed.width, observed.traffic
+    side.object_detected_count = 1 if observed.traffic else -1
+    side.lane_change_available_geom = observed.geometry
+    side.dist_to_edge, side.dist_to_edge_far = observed.near_edge, observed.far_edge
+    side.lane_change_available = observed.geometry and not side.side_object_detected
+
+  monkeypatch.setattr(d.h, '_process_sides', process)
+  return d, observed
+
+
+def test_obscured_lane_requires_fresh_evidence_and_never_grants_steering(obscured_city_lane):
+  d, observed = obscured_city_lane
+  d.nav.xDistToTurn = 205.
+  d.step(15)
+  assert d.h.city_lane_signal.request_ns == 0
+  d.cs.vEgo = 12.
+  d.nav.xDistToTurn = 193.  # Outside the 16-second signal window at this speed.
+  d.step(3)
+  assert d.h.city_lane_signal.request_ns == 0
+  d.nav.xDistToTurn = 190.
+  observed.geometry = False
+  assert d.step(3) == LCS.preLaneChange
+  assert d.h.city_lane_signal.request_ns == 0  # Raw edge clearance alone cannot start an indication.
+  observed.geometry = True
+  request = city_request(d, 2)
+  city_light(d, 2, request)
+  assert d.step(4) == LCS.preLaneChange
+  observed.geometry = False
+  observed.near_edge, observed.far_edge = 1.82, 1.96
+  assert d.step(6) == LCS.preLaneChange
+  observed.near_edge, observed.far_edge = 2.8, 3.1
+  assert d.step(8) == LCS.preLaneChange  # Measured clearance recovers before the geometry filter.
+  assert d.h.city_lane_signal.request_ns == request
+  observed.geometry = True
+  assert d.step(40) == LCS.preLaneChange  # Lamp lead is complete but the side vehicle still blocks movement.
+  observed.traffic = False
+  assert d.step(6) == LCS.preLaneChange
+  assert d.h.city_lane_signal.request_ns == request
+  observed.width = True
+  assert d.step(4) == LCS.laneChangeStarting
+
+
+@pytest.mark.parametrize('loss', ['solid', 'stale_line', 'bsd', 'front_only', 'nan_edge', 'zero_edge', 'near_edge', 'far_edge'])
+def test_occluded_lamp_releases_on_hard_veto_or_sustained_geometry_loss(obscured_city_lane, loss):
+  d, observed = obscured_city_lane
+  request = city_request(d, 2)
+  city_light(d, 2, request)
+  assert d.step(3) == LCS.preLaneChange
+  observed.geometry = False
+  if loss == 'solid':
+    d.cs.rightLaneLine = 11
+  elif loss == 'stale_line':
+    d.stale_line = True
+  elif loss == 'bsd':
+    d.cs.rightBlindspotOem = True
+  elif loss == 'front_only':
+    observed.traffic = False
+    d.radar.leadsRight = [{'status': True, 'dRel': 3., 'vRel': 0.}]
+  elif loss == 'nan_edge':
+    observed.near_edge = float('nan')
+  elif loss == 'zero_edge':
+    observed.far_edge = 0.
+  elif loss == 'near_edge':
+    observed.near_edge = 2.
+  else:
+    observed.far_edge = 2.
+  if loss in ('near_edge', 'far_edge'):
+    assert d.step(6) == LCS.preLaneChange
+    assert d.h.city_lane_signal.request_ns == request
+    d.step(2)  # More than 0.35 s without both open edges.
+  else:
+    d.step()
+  assert d.h.lane_change_state == LCS.off
+  assert d.h.city_lane_signal.request_ns == 0 and d.h.auto_turn_signal == 0
+
+
+def test_city_drops_obscured_lane_when_width_fails_to_reappear(city_drive, monkeypatch):
+  d = city_drive
+  original = d.h._process_sides
+
+  def process(cs, md, radar):
+    original(cs, md, radar)
+    d.h.right.lane_available = False
+    d.h.right.lane_change_available_geom = True
+
+  monkeypatch.setattr(d.h, '_process_sides', process)
+  d.radar.leadsRight = [{'status': True, 'dRel': 3., 'vRel': 0.}]
+  request = city_request(d, 2)
+  city_light(d, 2, request)
+  assert d.step(15) == LCS.preLaneChange
+  d.radar.leadsRight = []
+  assert d.step(11) == LCS.off
+  assert d.h.city_lane_signal.request_ns == 0 and d.h.auto_turn_signal == 0
+
+
+@pytest.mark.parametrize('permission', ['tbt_lane_request', 'bluetooth_lane_request'])
+def test_existing_kick_right_lamp_cannot_stand_in_for_city_lead(city_drive, monkeypatch, permission):
+  d = city_drive
+  d.h.params = NS(get_int=lambda name: 2 if name == 'AutoBlinkerControl' else 0,
+                  get_bool=lambda name: name in ('CanfdBlinkerKick', 'AtcPreLaneChange'), get_float=lambda _: 0.)
+  d.h._update_params_periodic = DesireHelper._update_params_periodic.__get__(d.h)
+  monkeypatch.setattr('openpilot.selfdrive.controls.lib.desire_helper.read_json', lambda path, default:
+                      {'time': d.now, 'direction': 2, 'mask': 2, permission: 'accepted:1'}
+                      if path.name == 'boundary-indicator.json' else {})
+  d.cs.rightBlinker, d.cs.blinkerLamp = True, 2
+  d.step(12)
+  assert d.h.city_lane_signal.request_ns == 0
+  if permission == 'tbt_lane_request':
+    assert d.h.tbt_lane_signal
+    assert d.h.driver_blinker_state == 0 and d.h.lane_change_state == LCS.preLaneChange
+    d.cs.turnSignalDriverDirection, d.cs.rightBlinkerStalkCount = 2, 1
+    assert d.step() == LCS.laneChangeStarting
+  else:
+    assert d.h.bluetooth_lane_signal == 2 and d.h.lane_change_state == LCS.laneChangeStarting
+  assert d.h.auto_turn_signal == 0
+
+
+@pytest.mark.parametrize('phase,setting,lane,count,external', [
+  ('atc right', True, 2, 3, True), ('turn right prepare', False, 2, 3, False),
+  ('turn right prepare', True, 0, 0, False), ('turn right prepare', True, 3, 3, False),
+])
+def test_independent_right_lamp_scope(city_drive, phase, setting, lane, count, external):
+  from openpilot.selfdrive.controls.lib.desire_lib.city_lane_signal import city_signal_direction
+  d = city_drive
+  d.nav.atcType, d.nav.externalRouteActive = phase, external
+  d.cs.vehicleNaviCurrentLane, d.cs.vehicleNaviLaneCount = lane, count
+  assert city_signal_direction(d.cs, d.nav, setting) == 0
 
 
 def test_automatic_atc_never_crosses_a_recent_solid_line(drive):

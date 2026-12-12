@@ -2065,6 +2065,48 @@ class CarState(NaviHorizon, NaviTbt, CarStateBase):
     self.vehicleNaviEvents.sort(key=lambda event: event["target"])
     self.vehicleNaviEvents = self.vehicleNaviEvents[:VEHICLE_NAVI_MAX_EVENTS]
 
+  def _vehicle_navi_segment_update(self, cp):
+    values = self.navi_segment_4b9
+    if values is None:
+      return 0, None
+
+    timestamp = self._vehicle_navi_message_timestamp(cp, self.navi_segment_msg)
+    if timestamp <= self.vehicleNaviSegmentTimestamp:
+      return 0, None
+    # Only the first 8 bytes carry the ADASIS SEGMENT fields. The wrapped
+    # 0x099 frame has further bytes that must not decide padding.
+    if any(int(values.get(f"BYTE_{i + 1}", 0)) != 0xFF for i in range(8)):
+      return timestamp, values
+
+    # In mode 2 only bumps use route matching. A trailing all-FF padding
+    # frame must not erase the bump route: look back through the frames
+    # received in the same update and use the last real one, with its own
+    # timestamp, so the 2 s route timeout runs from the real frame.
+    # (ej 259883b "순정 내비 방지턱 경로의 FF 패딩 무시")
+    # In other modes (including mode 3) an all-FF padding frame is an
+    # invalid route: return it so the caller clears route-filtered events,
+    # as ej does. navi's b428e03f padding-skip behaviour is NOT kept here.
+    if self.vehicleNaviCanControl != 2:
+      return timestamp, values
+    address = 0x099 if self.navi_segment_msg == CANFD_NAVI_SEGMENT_MSG else 0x4B9
+    batch = getattr(cp, "vl_all", {}).get(self.navi_segment_msg)
+    states = getattr(cp, "message_states", {})
+    state = states.get(address) if hasattr(states, "get") else None
+    timestamps = getattr(state, "timestamps", None) if state is not None else None
+    if not batch or not timestamps:
+      return 0, None
+    first = batch.get("BYTE_1") or []
+    for index, received_ns in enumerate(reversed(timestamps), start=1):
+      if index > len(first) or received_ns <= self.vehicleNaviSegmentTimestamp:
+        break
+      try:
+        candidate = {name: batch[name][-index] for name in values}
+      except (KeyError, IndexError, TypeError):
+        break
+      if any(int(candidate.get(f"BYTE_{i + 1}", 0)) != 0xFF for i in range(8)):
+        return received_ns, candidate
+    return 0, None
+
   def _update_vehicle_navi_events(self, cp, ret, speed_limit_cam, cp_alt=None):
     camera_active = self._update_vehicle_navi_events_and_speed(cp, ret, speed_limit_cam, cp_alt)
     # Geometry-derived turns are an ATC input only. Publish after existing
@@ -2152,40 +2194,44 @@ class CarState(NaviHorizon, NaviTbt, CarStateBase):
     range_section_active = 0 < range_avg_speed <= VEHICLE_NAVI_RANGE_AVG_MAX_SPEED
 
     if self.navi_segment_4b9 is not None:
-      timestamp = self._vehicle_navi_message_timestamp(cp, self.navi_segment_msg)
       # Both legacy 0x4B9 and wrapped 0x099 send all-FF padding after sparse
       # route updates. It neither invalidates the route nor renews its timeout.
-      empty_segment = all(
-        int(self.navi_segment_4b9.get(f"BYTE_{i + 1}", 0)) == 0xff for i in range(8))
-      if timestamp > 0 and not empty_segment:
+      # A non-empty latest frame still marks the segment seen even when its
+      # timestamp is not newer than the stored one.
+      _segment_ts = self._vehicle_navi_message_timestamp(cp, self.navi_segment_msg)
+      if _segment_ts > 0 and any(
+          int(self.navi_segment_4b9.get(f"BYTE_{i + 1}", 0)) != 0xff for i in range(8)):
         self.vehicleNaviSegment4b9Seen = True
-      if timestamp > self.vehicleNaviSegmentTimestamp and not empty_segment:
-        self.vehicleNaviSegmentTimestamp = timestamp
-        segment = self._decode_vehicle_navi_segment(self.navi_segment_4b9)
-        if self._vehicle_navi_curve_timestamp(cp, self.navi_segment_msg):
-          self._apply_vehicle_navi_curve_segment(segment, timestamp)
-        previous_route_state = self.vehicleNaviRouteState
-        previous_path_index = self.vehicleNaviRoutePathIndex
-        self.vehicleNaviRouteState = segment["calculated_route"]
-        self.vehicleNaviRoutePathIndex = (segment["path_index"]
-                                          if segment["calculated_route"] in (0, 1) else None)
-        path_changed = (previous_path_index is not None and
-                        self.vehicleNaviRoutePathIndex is not None and
-                        previous_path_index != self.vehicleNaviRoutePathIndex)
-        self._update_vehicle_navi_segment_road_horizon(
-          segment,
-          reset=(segment["calculated_route"] == 2),
-          path_changed=path_changed,
-        )
-        if segment["calculated_route"] == 2:
-          self.vehicleNaviRouteResetTimestamp = timestamp
-          self._clear_vehicle_navi_events(keep_entered_section=True)
-          self._clear_vehicle_navi_speed_zone()
-          self._clear_vehicle_navi_school_zone()
-        elif (self.vehicleNaviCanControl >= 2 and
-              (segment["calculated_route"] != 1 or
-               (previous_route_state == 1 and previous_path_index != segment["path_index"]))):
-          self._clear_vehicle_navi_route_filtered_events()
+    timestamp, segment_values = self._vehicle_navi_segment_update(cp)
+    if segment_values is not None:
+      if timestamp > 0:
+        self.vehicleNaviSegment4b9Seen = True
+      self.vehicleNaviSegmentTimestamp = timestamp
+      segment = self._decode_vehicle_navi_segment(segment_values)
+      if self._vehicle_navi_curve_timestamp(cp, self.navi_segment_msg):
+        self._apply_vehicle_navi_curve_segment(segment, timestamp)
+      previous_route_state = self.vehicleNaviRouteState
+      previous_path_index = self.vehicleNaviRoutePathIndex
+      self.vehicleNaviRouteState = segment["calculated_route"]
+      self.vehicleNaviRoutePathIndex = (segment["path_index"]
+                                        if segment["calculated_route"] in (0, 1) else None)
+      path_changed = (previous_path_index is not None and
+                      self.vehicleNaviRoutePathIndex is not None and
+                      previous_path_index != self.vehicleNaviRoutePathIndex)
+      self._update_vehicle_navi_segment_road_horizon(
+        segment,
+        reset=(segment["calculated_route"] == 2),
+        path_changed=path_changed,
+      )
+      if segment["calculated_route"] == 2:
+        self.vehicleNaviRouteResetTimestamp = timestamp
+        self._clear_vehicle_navi_events(keep_entered_section=True)
+        self._clear_vehicle_navi_speed_zone()
+        self._clear_vehicle_navi_school_zone()
+      elif (self.vehicleNaviCanControl >= 2 and
+            (segment["calculated_route"] != 1 or
+             (previous_route_state == 1 and previous_path_index != segment["path_index"]))):
+        self._clear_vehicle_navi_route_filtered_events()
 
     position_4de_recent_valid = False
     range_section_active_4de = False

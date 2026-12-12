@@ -405,6 +405,117 @@ def test_vehicle_navi_stale_calculated_route_rejects_route_filtered_bump():
   assert ret.speedBumpDistance == 0
 
 
+def _segment_cp(frames, last_ns):
+  # One fake parser update batch, navi test style: the latest frame wins
+  # (like CANParser vl), vl_all keeps every frame and message_states keeps
+  # every receive timestamp.
+  latest = frames[-1][1]
+  return SimpleNamespace(
+    dat={0x4B9: latest},
+    ts_nanos={"NEW_MSG_4B9": {"BYTE_1": frames[-1][0]}},
+    vl_all={"NEW_MSG_4B9": {
+      f"BYTE_{i + 1}": [frame[1][i] for frame in frames] for i in range(8)}},
+    message_states={0x4B9: SimpleNamespace(timestamps=[frame[0] for frame in frames])},
+    _last_update_nanos=last_ns,
+  )
+
+
+def _segment_values(payload):
+  return {f"BYTE_{i + 1}": byte for i, byte in enumerate(payload)}
+
+
+def test_vehicle_navi_bump_padding_keeps_the_last_real_route_timestamp():
+  # ej 259883b, ported to navi's fake-parser style: a real 0x4B9 route frame
+  # followed by all-FF padding in the same update must keep the bump route
+  # with the real frame's timestamp; padding-only updates must not renew it.
+  state = _car_state()
+  state.vehicleNaviCanControl = 2
+  state.vehicleNaviEvents = [
+    {"type": "bump", "speed": 0, "kind": 6, "target": 200.0},
+    {"type": "camera", "speed": 50, "kind": 1, "target": 300.0},
+  ]
+  real_route = ((8 << 13) | (1 << 22) | (6 << 24)).to_bytes(8, "little")
+  padding = b"\xff" * 8
+  ret = SimpleNamespace(speedLimit=0.0, speedBumpDistance=0.0, schoolZoneActive=False)
+  start = 1_000_000_000
+  expires = start + VEHICLE_NAVI_ROUTE_TIMEOUT_NS
+
+  state.navi_segment_4b9 = _segment_values(padding)
+  state._update_vehicle_navi_events(
+    _segment_cp([(start, real_route), (start + 10, padding)], start + 10), ret, False)
+  assert state.vehicleNaviRoutePathIndex == 8
+  assert state.vehicleNaviSegmentTimestamp == start
+  assert ret.speedBumpDistance == 200.0
+
+  state.navi_segment_4b9 = _segment_values(padding)
+  state._update_vehicle_navi_events(_segment_cp([(expires, padding)], expires), ret, False)
+  assert state.vehicleNaviSegmentTimestamp == start
+  assert ret.speedBumpDistance == 200.0
+
+  state.navi_segment_4b9 = _segment_values(padding)
+  state._update_vehicle_navi_events(_segment_cp([(expires + 1, padding)], expires + 1), ret, False)
+  assert state.vehicleNaviRouteState == 0
+  assert state.vehicleNaviRoutePathIndex is None
+  assert ret.speedBumpDistance == 0
+  assert {event["type"] for event in state.vehicleNaviEvents} == {"camera"}
+
+
+# ej 259883b, ported in full: mode 3 all-FF padding is an invalid route
+# and clears route-filtered events, exactly as ej expects.
+@pytest.mark.parametrize(("mode", "payload", "expected_types"), (
+  (2, b"\xff" * 7 + b"\xfe", {"camera"}),
+  (2, ((9 << 13) | (1 << 22) | (6 << 24)).to_bytes(8, "little"), {"camera"}),
+  (2, ((8 << 13) | (2 << 22) | (6 << 24)).to_bytes(8, "little"), set()),
+  (3, b"\xff" * 8, set()),
+))
+def test_vehicle_navi_padding_does_not_hide_route_changes(mode, payload, expected_types):
+  state = _car_state()
+  state.vehicleNaviCanControl = mode
+  state.vehicleNaviRouteState = 1
+  state.vehicleNaviRoutePathIndex = 8
+  state.vehicleNaviSegmentTimestamp = 1_000_000_000
+  state.vehicleNaviEvents = [
+    {"type": "bump", "speed": 0, "kind": 6, "target": 200.0},
+    {"type": "camera", "speed": 50, "kind": 1, "target": 300.0},
+  ]
+  # __init__-provided ramp state that _apply_vehicle_navi_curve_segment
+  # reads on a route-2 (recalculation) segment; _car_state() omits it.
+  state.vehicleNaviRampHoldSide = 0
+  state.vehicleNaviRampHoldUntilNanos = 0
+  state.vehicleNaviTbtExitNearOdom = None
+  start = 1_000_000_000
+  state.navi_segment_4b9 = _segment_values(payload)
+  cp = _segment_cp([(start, payload), (start + 10, b"\xff" * 8)], start + 10)
+  ret = SimpleNamespace(speedLimit=0.0, speedBumpDistance=0.0, schoolZoneActive=False)
+
+  state._update_vehicle_navi_events(cp, ret, False)
+
+  assert {event["type"] for event in state.vehicleNaviEvents} == expected_types
+
+
+def test_vehicle_navi_mode3_padding_clears_route_filtered_events():
+  # ej 259883b: in mode 3, all-FF padding is an invalid route
+  # (calculated_route 3), so route-filtered bump and camera events clear.
+  state = _car_state()
+  state.vehicleNaviCanControl = 3
+  state.vehicleNaviRouteState = 1
+  state.vehicleNaviRoutePathIndex = 8
+  state.vehicleNaviSegmentTimestamp = 1_000_000_000
+  state.vehicleNaviEvents = [
+    {"type": "bump", "speed": 0, "kind": 6, "target": 200.0},
+    {"type": "camera", "speed": 50, "kind": 1, "target": 300.0},
+  ]
+  start = 1_000_000_000
+  state.navi_segment_4b9 = _segment_values(b"\xff" * 8)
+  cp = _segment_cp([(start, b"\xff" * 8), (start + 10, b"\xff" * 8)], start + 10)
+  ret = SimpleNamespace(speedLimit=0.0, speedBumpDistance=0.0, schoolZoneActive=False)
+
+  state._update_vehicle_navi_events(cp, ret, False)
+
+  assert state.vehicleNaviRouteState == 3
+  assert {event["type"] for event in state.vehicleNaviEvents} == set()
+
+
 def test_vehicle_navi_route_recalculation_clears_events():
   state = _car_state()
   state.vehicleNaviCanControl = True

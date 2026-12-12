@@ -81,6 +81,201 @@ def test_no_join_at_startup_setting_change_or_after_stale_model():
   assert update(p,t=17,mode=2,automatic=('turn','left'))[1]
 
 
+@pytest.mark.parametrize('side', ['left', 'right'])
+@pytest.mark.parametrize('ending', ['started', 'cancel', 'override', 'wrong_id', 'stale', 'isolation', 'mode', 'replaced'])
+def test_city_lane_hold_binds_one_dark_start_and_exact_kick_ack(side, ending):
+  from types import SimpleNamespace as NS
+  from blink_feedback import CityLaneSignal
+
+  p, city = Policy(), CityLaneSignal()
+  bit = 1 if side == 'left' else 2
+  cs = NS(leftBlinker=False, rightBlinker=False, blinkerLamp=0, blinkerLever=0,
+          turnSignalDriverValid=True, turnSignalDriverDirection=0)
+  meta = NS(cityLaneSignalRequestMonoTime=0, autoTurnSignal='none', autoTurnSignalLaneChange=False,
+            laneChangeDirection=side, laneChangeState='preLaneChange', indicatorIsolationMask=0)
+  peer = dict(state='ready', accepted_id=None, first_sent=None)
+
+  def tick(t, *, stale=False, allowed=True):
+    peer['stamp'] = t - (1 if stale else 0)
+    auto = None if meta.cityLaneSignalRequestMonoTime or meta.autoTurnSignal == 'none' else ('lane', side)
+    signal = city.select(t, meta, cs, peer, p, allowed=allowed, automatic=auto)
+    hold = update(p, t=t, mode=2, automatic=signal or auto)[1]
+    return hold, city.report(t, hold, cs, peer, meta, True)
+
+  assert tick(10.) == (None, {})
+  request = meta.cityLaneSignalRequestMonoTime = 10_100_000_000
+  meta.autoTurnSignal, meta.autoTurnSignalLaneChange = side, True
+  hold, report = tick(10.1)
+  assert hold and not report
+  ident = hold['id']
+  meta.indicatorIsolationMask = bit
+  peer.update(accepted_id=ident, first_sent=10.12)
+  assert tick(10.15) == (hold, {})
+  cs.blinkerLamp = bit
+  setattr(cs, side+'Blinker', True)
+  confirmed = {'city_lane_signal': {'request': request, 'id': ident, 'direction': side}}
+  assert tick(10.2) == (hold, confirmed)
+  cs.blinkerLamp = 0  # Normal dark half-cycle after the exact physical response.
+  assert tick(10.25) == (hold, confirmed)
+  if ending == 'started':
+    meta.cityLaneSignalRequestMonoTime, meta.laneChangeState = 0, 'laneChangeStarting'
+    assert tick(10.3) == (hold, {})
+    return
+  if ending == 'cancel':
+    meta.cityLaneSignalRequestMonoTime, meta.autoTurnSignal = 0, 'none'
+  if ending == 'override':
+    cs.turnSignalDriverDirection = bit
+  if ending == 'wrong_id':
+    peer['accepted_id'] = 'another-hold'
+  if ending == 'isolation':
+    meta.indicatorIsolationMask = 0
+  if ending == 'replaced':
+    meta.cityLaneSignalRequestMonoTime += 100_000_000
+  assert tick(10.3, stale=ending == 'stale', allowed=ending != 'mode') == (None, {})
+  meta.cityLaneSignalRequestMonoTime, meta.autoTurnSignal, meta.indicatorIsolationMask = request, side, bit
+  peer['accepted_id'], cs.turnSignalDriverDirection = ident, 0
+  assert tick(10.35) == (None, {})
+
+
+@pytest.mark.parametrize('fault', ['restart', 'existing_hold', 'old_request', 'lit', 'wrong_peer', 'driver'])
+def test_city_lane_never_adopts_an_existing_request_or_hold(fault):
+  from types import SimpleNamespace as NS
+  from blink_feedback import CityLaneSignal
+
+  p, city = Policy(), CityLaneSignal()
+  meta = NS(cityLaneSignalRequestMonoTime=0, autoTurnSignal='right', autoTurnSignalLaneChange=True,
+            laneChangeDirection='right', laneChangeState='preLaneChange')
+  cs = NS(turnSignalDriverValid=True, turnSignalDriverDirection=0, blinkerLever=0,
+          leftBlinker=False, rightBlinker=False, blinkerLamp=0)
+  peer = dict(state='ready', stamp=10., accepted_id=None)
+  if fault != 'restart':
+    city.select(10., meta, cs, peer, p, allowed=True, automatic=None)
+  if fault == 'existing_hold':
+    p.start('right', 'lane', 10.)
+  meta.cityLaneSignalRequestMonoTime = int((9. if fault == 'old_request' else 10.) * 1e9)
+  cs.rightBlinker = fault == 'lit'
+  cs.turnSignalDriverValid = fault != 'driver'
+  peer['accepted_id'] = 'previous' if fault == 'wrong_peer' else None
+  assert city.select(10.1, meta, cs, peer, p, allowed=True, automatic=None) is None
+  p.hold, peer['accepted_id'], cs.rightBlinker, cs.turnSignalDriverValid = None, None, False, True
+  assert city.select(10.15, meta, cs, peer, p, allowed=True, automatic=None) is None
+
+
+@pytest.mark.parametrize('late_first_peer, final_cancel', [(False, 'external'), (True, 'mode')])
+def test_city_source_and_mode_one_kick_through_repeated_lamp_cycles(monkeypatch, tmp_path, late_first_peer, final_cancel):
+  import json
+  from contextlib import nullcontext
+  from types import SimpleNamespace as NS
+  import blink_source as source
+  from test_blinker import Vehicle
+  from openpilot.selfdrive.car import hyundai_kick as kick
+  from openpilot.selfdrive.car.tests.test_hyundai_kick import lever_frame
+  from openpilot.selfdrive.carrot.bluetooth import model, physical
+  from opendbc.car.hyundai import hyundaicanfd
+  from opendbc.car.hyundai.spas import SPAS, frame
+  from opendbc.car.hyundai.tests.test_aprk_blinkers import make_cc, Ecu, D, CarController
+  from opendbc.car.hyundai.values import HyundaiSafetyFlags
+
+  cp = NS(brand='hyundai', passive=False, flags=151004681, carFingerprint='KIA_K8_HEV_PE',
+          safetyConfigs=[NS(safetyParam=HyundaiSafetyFlags.CANFD_BLINKER_KICK)])
+  values = dict(AutoBlinkerControl=2, HyundaiCameraSCC=2, VehicleNaviAtcMode=2, AutoTurnControl=3)
+  settings = NS(get_bool=lambda k: k in ('IsOnroad', 'CanfdBlinkerKick', 'VehicleNaviAtcSeparateSettings'),
+                get=lambda _: b'car', get_int=lambda k: values.get(k, 0))
+  monkeypatch.setattr(hyundaicanfd, 'Params', lambda: settings)
+  owner = NS(held=True, renewed=10., acquire=lambda enabled: setattr(owner, 'held', enabled))
+  monkeypatch.setattr(kick, 'Owner', lambda _: owner)
+  monkeypatch.setattr(kick, 'RUNTIME', tmp_path)
+  gate = kick.KickOutput(cp, settings)
+  cc = make_cc(Ecu(answers=False), mode=1)
+  clock, packets, leases, peer, received = [10.], [], [], {}, set()
+  gate.worker = NS(latest=lambda: packets[-1], process=NS(poll=lambda: None), send=peer.update)
+  sm = Vehicle(speed=16.)
+  cs = sm['carState']
+  cs.blinkerLever = cs.blinkerLamp = 0
+  sm['selfdriveState'].atcTurnStartMonoTime, sm['selfdriveState'].atcTurnDirection = 0, 'none'
+  meta = NS(desire='none', autoTurnSignal='none', autoTurnSignalLaneChange=False, laneChangeDirection='left',
+            laneChangeState='preLaneChange', cityLaneSignalRequestMonoTime=0, indicatorIsolationMask=0)
+  sm['modelV2'], sm['carrotMan'] = NS(meta=meta), NS(atcType='atc left', xDistToTurn=150,
+    xTurnInfo=1, vehicleNaviAtcActive=True, externalRouteActive=False)
+  sm.services, sm.valid, sm.alive = list(sm), dict.fromkeys(sm, True), dict.fromkeys(sm, True)
+  request, next_request = 10_300_000_000, 14_500_000_000
+
+  def tick(_):
+    i = len(packets)
+    clock[0] = 10. + i*.05
+    sm.recv_time = dict.fromkeys(sm, clock[0])
+    meta.indicatorIsolationMask = kick.read_json(tmp_path/'boundary-indicator.json', {}).get('mask', 0)
+    meta.cityLaneSignalRequestMonoTime = request if 6 <= i < 78 else next_request if i >= 90 else 0
+    if i >= 145:  # Simulate a route/setting change before the model receives that update.
+      if final_cancel == 'mode':
+        values['VehicleNaviAtcMode'] = 3
+      else:
+        sm['carrotMan'].externalRouteActive = True
+    meta.autoTurnSignal = 'left' if meta.cityLaneSignalRequestMonoTime else 'none'
+    meta.autoTurnSignalLaneChange = bool(meta.cityLaneSignalRequestMonoTime)
+
+  def send(raw):
+    packets.append(json.loads(raw))
+    for sub in range(5):
+      i = (len(packets)-1)*5 + sub
+      now = 10. + i*.01
+      owner.renewed = now
+      can = [lever_frame(0, now-1e-7)]
+      if i % 2 == 0:
+        can.append((int(now*1e9)-100, [frame(a, i//2 % 256, None, gate.bus) for a in SPAS]))
+      gate.observe_driver(can, cs, now)
+      cc.kick_output_ready = gate.update(True, now)
+      cc.kick_direction = gate.request(cs, now, True, cc.kick_output_ready)
+      cc.kick_request_id = gate.request_id
+      vehicle = NS(can_nanos=int(now*1e9), aprk_stock_nanos=cc.ecu.stock, aprk_ack_nanos=cc.ecu.ack,
+                   out=NS(gearShifter=D, leftBlinker=cs.leftBlinker, rightBlinker=cs.rightBlinker))
+      frames = CarController.aprk_blinkers(cc, vehicle)
+      cc.ecu.tick(round((now+.01)*1e9), frames)
+      cc.frame += 1
+      gate.feedback(cs, now, gate.isolate(frames, sm['modelV2'], now))
+      # Independent physical-lamp fixture starts only after a submitted SPAS frame.
+      cs.blinkerLamp = int(gate.accepted_id is not None and int((now-gate.first_sent)/.35) % 2 == 0)
+      cs.leftBlinker = gate.accepted_id is not None
+
+  def receive(_):
+    i = len(packets)
+    received.add(i)
+    if late_first_peer and i == 6:
+      return b'{}'
+    return json.dumps(peer).encode() if i < 149 else b''
+
+  sm.update = tick
+  sock = NS(setblocking=lambda _: None, recv=receive, send=send)
+  monkeypatch.setitem(sys.modules, 'openpilot.common.params', NS(Params=lambda: settings))
+  monkeypatch.setitem(sys.modules, 'openpilot.cereal', NS(messaging=NS(SubMaster=lambda _: sm),
+    car=NS(CarParams=NS(from_bytes=lambda _: nullcontext(cp)))))
+  monkeypatch.setattr(source.socket, 'socket', lambda **kw: sock)
+  monkeypatch.setattr(source.select, 'select', lambda *args: ([sock] if len(packets) not in received else [], [], []))
+  monkeypatch.setattr(source.time, 'monotonic', lambda: clock[0])
+  monkeypatch.setattr(source.time, 'sleep', lambda _: None)
+  monkeypatch.setattr(model, 'read_json', lambda *args: {})
+  monkeypatch.setattr(model, 'config', dict)
+  monkeypatch.setattr(model, 'atomic_json', lambda path, val: leases.append((val, cs.blinkerLamp, peer.copy()))
+                      if path == physical.HOLD_PATH else None)
+  source.main(0, kick=True)
+  reported_ids = set()
+  for current, end in ((request, 78), (next_request, 145)):
+    reports = [(i, v['city_lane_signal'], lamp, ack) for i, (v, lamp, ack) in enumerate(leases)
+               if v.get('city_lane_signal', {}).get('request') == current]
+    assert reports and reports[-1][0]-reports[0][0] > 40
+    assert [i for i, *_ in reports] == list(range(reports[0][0], end))
+    ids = {r['id'] for _, r, _, _ in reports}
+    assert len(ids) == 1 and not reported_ids & ids
+    reported_ids.update(ids)
+    first, = {a['first_sent'] for _, _, _, a in reports}
+    assert first >= current/1e9
+    assert all(r == {'request':current, 'direction':'left', 'id':ack['accepted_id']} for _, r, _, ack in reports)
+    assert sum(a[2] == 0 and b[2] == 1 for a, b in zip(reports, reports[1:])) >= 3
+    assert packets[end]['hold'] is None and 'city_lane_signal' not in leases[end][0]
+  assert cs.turnSignalDriverValid and cs.turnSignalDriverDirection == cs.leftBlinkerStalkCount == cs.rightBlinkerStalkCount == 0
+  assert not cc.aprk_acked
+
+
 def test_manual_cancel_suppresses_current_automatic_episode():
   p=Policy()
   update(p)

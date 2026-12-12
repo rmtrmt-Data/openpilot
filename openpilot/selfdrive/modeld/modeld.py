@@ -615,6 +615,7 @@ def main(demo=False):
       modelv2_send.modelV2.meta.leverTurn = DH.lever_turn
       modelv2_send.modelV2.meta.autoTurnSignal = DH.auto_turn_signal
       modelv2_send.modelV2.meta.autoTurnSignalLaneChange = DH.auto_turn_signal_lane_change
+      modelv2_send.modelV2.meta.cityLaneSignalRequestMonoTime = DH.city_lane_signal.request_ns
       modelv2_send.modelV2.meta.assistantLaneSignalId = DH.assistant_lane.signal_id
       modelv2_send.modelV2.meta.assistantLaneSignalRoute = DH.assistant_lane.signal_route
       modelv2_send.modelV2.meta.autoTurnSignalDirection = DH.auto_signal_direction

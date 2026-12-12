@@ -19,9 +19,11 @@ from blink_boundary import BoundaryEvents, vehicle_allowed as boundary_vehicle_a
 from blink_observation import ObservationSignals, LowSpeedOwnership, wire_hold, allowed as observation_allowed
 from blink_turn_journey import Travel
 from blink_display import Publisher
-from blink_feedback import ObservationFeedback
+from blink_feedback import CityLaneSignal, ObservationFeedback
 from openpilot.selfdrive.controls.lib.desire_lib.indicator_feedback import TapEcho
 from openpilot.selfdrive.controls.lib.desire_lib.boundary_lane import adjacent_lane
+from openpilot.selfdrive.controls.lib.desire_lib.city_lane_signal import city_signal_direction
+from openpilot.selfdrive.controls.lib.desire_lib.constants import LANE_CHANGE_SPEED_MIN
 
 
 def vehicle_ready(sm, now):
@@ -109,6 +111,7 @@ def main(fd, ble=False, kick=False):
   last_trial = None
   policy, params = Policy(), Params()
   automatic = AutomaticSignals()
+  city = CityLaneSignal()
   voice, voice_tap = VoiceLaneSignal(), ObservationFeedback()
   tbt = TbtBlinker()
   boundary = BoundaryEvents(read_json(RUNTIME/'boundary-indicator.json', {}))
@@ -170,9 +173,11 @@ def main(fd, ble=False, kick=False):
     if auto_fresh:
       meta, ss = sm['modelV2'].meta, sm['selfdriveState']
       position, target = turn_observations(sm, now)
+      lane = (str(meta.autoTurnSignal) if meta.autoTurnSignalLaneChange and sm['carControl'].latActive and
+              not getattr(meta, 'cityLaneSignalRequestMonoTime', 0) else None)
       auto = automatic.update(now, mode, auto_valid,
                               ss.atcTurnStartMonoTime / 1e9, str(ss.atcTurnDirection), sm['carrotMan'].atcType,
-                              str(meta.desire), str(meta.autoTurnSignal) if meta.autoTurnSignalLaneChange and sm['carControl'].latActive else None,
+                              str(meta.desire), lane,
                               speed=cs.vEgo, angle=cs.steeringAngleDeg, heading=turn_heading(sm, now),
                               distance=sm['carrotMan'].xDistToTurn, position=position, target=target,
                               travel=travelled, use_travel=True,
@@ -188,6 +193,22 @@ def main(fd, ble=False, kick=False):
     atc_mode = params.get_int('VehicleNaviAtcMode' if stock_atc_settings else 'AutoTurnControl')
     tbt_distance = right_lane_change_distance(params, highway=confirmed_highway(sm, now), stock_navi=stock_atc_settings)
     tbt_enabled = mode == 2 and atc_mode in (1, 2) and tbt_distance > 0
+    if kick:
+      pre_lane = params.get_bool('VehicleNaviAtcPreLaneChange' if stock_atc_settings else 'AtcPreLaneChange')
+      native_city = mode == 2 and atc_mode in (1, 2) and auto_fresh and not params.get_bool('CanfdBlinkerControl')
+      city_side = city_signal_direction(cs, sm['carrotMan'], pre_lane) if native_city else 0
+      meta = sm['modelV2'].meta if auto_fresh else None
+      requested = getattr(meta, 'cityLaneSignalRequestMonoTime', 0)
+      matching = not requested or city_side and str(meta.autoTurnSignal) == ('left' if city_side == 1 else 'right')
+      city_auto = city.select(now, meta, cs, feedback, policy,
+        allowed=native_city and matching and auto_valid and sm['carControl'].latActive and not commands, automatic=auto)
+      if city_auto is not None:
+        auto = city_auto
+      # A native TBT hold can authorize steering through its own lamp. Reserve
+      # these city moves for the confirmed lead, including on entry from another road.
+      display_hold = tbt.display_only and tbt.phase in ('waiting', 'changing', 'finishing')
+      if city_side == 2 and cs.vEgo >= LANE_CHANGE_SPEED_MIN and not display_hold:
+        tbt_enabled = False
     front_clear = (tbt_enabled and front_radar_available and 'radarState' in sm.services and sm.valid['radarState'] and
                    sm.alive['radarState'] and fresh(sm.recv_time['radarState'], now, .35) and
                    right_front_clear(sm['radarState']))
@@ -343,6 +364,7 @@ def main(fd, ble=False, kick=False):
       atomic_json(HOLD_PATH, {'stamp':now, 'mode':mode, 'fingerprint':fingerprint,
                              'direction':hold['direction'] if hold and activated_id == hold['id'] else None,
                              'tap':observation_feedback.sent(now, feedback, submitted and ok),
+                             **city.report(now, hold, cs, feedback, meta, submitted and ok),
                              **native_start,
                              'override':native_hold and (activated_id is not None or now < release_until or (policy.suppressed and release_until > 0))})
     time.sleep(max(0, now+.05-time.monotonic()))

@@ -255,4 +255,10 @@ Hyundai/Kia CAN-FD can receive compatible 24-byte TBT without a model whitelist,
 
 `AtcPreLaneChange` and `VehicleNaviAtcPreLaneChange` are both OFF by default. Freeway preparation moves one lane at a time within 2 km of a fork. City turn preparation requires verified current/total lane data (currently EV4) and a turn within 500 m. The setting also permits automatic left ATC lane changes. Both sides require fresh inputs, a known dashed boundary, front clearance, rear-side information and sustained confirmation. Recent solid lines, earlier exits and OEM blind-spot warnings block automatic starts. Repeated moves require a confirmed crossing and a new admission check.
 
+For a stock-navigation city turn without a verified ego lane, near-junction planning starts 3.5 seconds of travel at the posted speed earlier, up to 55 m. On a road posted at 50 km/h the preparation point moves from 200 m to about 249 m before the turn.
+
+On supported Panda/SPAS setups with automatic indicators set to 2, ATC can signal while preparing a city lane change. Automatic movement requires confirmed transmission and illumination for the current request, followed by at least 2 seconds and 30 m of travel. The lane marking and traffic gap must still permit the move.
+
+When adjacent traffic obscures the outer lane boundary, a white dashed line and confirmed space on that side can permit an indication within 16 seconds of the junction at the current speed, capped at 200 m. If the adjacent vehicle is still detected, an existing indication can continue through up to 0.35 seconds of lost edge evidence. The move waits for confirmed lane width and clearance.
+
 Enable `VehicleNaviAtcSeparateSettings` to use the stock-specific values. Otherwise `AutoTurnControl*` and `AtcPreLaneChange` apply, so enabling only the stock-specific preparation switch is insufficient. Turning the feature off stops new automatic preparation requests. Restart after updating and first verify instruction direction, distance and lane indications. Automated checks do not replace vehicle validation.

@@ -115,7 +115,9 @@ def extract_road_snapshot(
   tesla_auto_busy = bool(getattr(dh, "tesla_auto_signals", False) and getattr(dh, "_auto_app_direction", 0))
   assistant_lane = getattr(dh, "assistant_lane", None)
   assistant_busy = bool(assistant_lane is not None and getattr(assistant_lane, "active", None))
-  external_lc_busy = tesla_auto_busy or assistant_busy
+  city_signal = getattr(dh, "city_lane_signal", None)
+  city_signal_busy = bool(city_signal is not None and getattr(city_signal, "request_ns", 0))
+  external_lc_busy = tesla_auto_busy or assistant_busy or city_signal_busy
 
   crossing_since = float(getattr(getattr(dh, "crossing", None), "since", -1.0))
 

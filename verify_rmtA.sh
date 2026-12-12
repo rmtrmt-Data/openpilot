@@ -83,7 +83,7 @@ cs = pathlib.Path("openpilot/selfdrive/carrot/carrot_serv.py").read_text(encodin
 assert '_rmta_allow_sources = ("road", "gas", "", "none")' in cs, "Whitelist missing!"
 assert "_rmta_unknown_or_hard_source" in cs
 assert "if (self.k8RmtAAutoOvertake or self.k8KeepRightLane1Return) and (" in cs, "Zero-I/O off-state / L1 SHM gate missing!"
-assert "_rmta_curve_decel_active" in cs, "Curve decel filter missing!"
+assert "_rmta_curve_pause" in cs, "Curve decel filter missing!"
 assert "self.rmta.lc_requested and self.lane_change_direction == LaneChangeDirection.left" in dh, "Opposite torque cancel fix missing!"
 assert "+ 14.0" not in cs
 

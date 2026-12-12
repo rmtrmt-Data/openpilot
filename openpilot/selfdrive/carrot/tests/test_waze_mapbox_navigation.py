@@ -379,6 +379,61 @@ def test_adaptive_highway_fork_speed_keeps_approach_speed(navigation, approach, 
   assert serv.update_auto_turn(45., sm, 3, 900, True, highway=False, controlled_access=True)[2] == pytest.approx(max(road, 50.))
 
 
+@pytest.mark.parametrize("turn,side", [(1, "left"), (2, "right")])
+@pytest.mark.parametrize("separate", [False, True])
+def test_stock_city_lane_window_preserves_speed_map_and_turn(navigation, turn, side, separate):
+  serv, sm, values, _ = navigation
+  values.update(VehicleNaviAtcSeparateSettings=int(separate), AtcPreLaneChange=int(not separate),
+                VehicleNaviAtcPreLaneChange=int(separate))
+  serv.update_params()
+  serv.nRoadLimitSpeed = 50
+  serv.vehicle_navi_tbt_active = True
+  sm["carState"].canValid = True
+
+  def phase(distance):
+    return serv.update_auto_turn(45., sm, turn, distance, True)
+
+  assert phase(249)[1] == f"turn {side} prepare"
+  in_window = phase(248)
+  assert in_window[1] == f"atc {side}"
+  assert serv.atc_activate_count <= 0
+  assert phase(30)[1] == f"turn {side}"
+  values.update(AtcPreLaneChange=int(separate), VehicleNaviAtcPreLaneChange=int(not separate))
+  serv.update_params()
+  baseline = phase(248)
+  assert baseline[1] == f"turn {side} prepare"
+  assert baseline[0] == in_window[0] and baseline[2:] == in_window[2:]
+
+
+def test_city_lane_lookahead_is_capped_at_55_metres(navigation):
+  serv, sm, values, _ = navigation
+  values["AtcPreLaneChange"] = 1
+  serv.update_params()
+  serv.vehicle_navi_tbt_active = sm["carState"].canValid = True
+  serv.nRoadLimitSpeed = 70  # ordinary-road near phase normally begins at 260 m
+  assert serv.update_auto_turn(55., sm, 2, 316., True)[1] == "turn right prepare"
+  assert serv.update_auto_turn(55., sm, 2, 315., True)[1] == "atc right"
+
+
+@pytest.mark.parametrize("block", ["external", "highway", "ramp", "motorway", "tunnel", "roundabout",
+                                    "invalidCAN", "stale", "knownLane", "next", "fork"])
+def test_early_city_lane_window_only_applies_to_current_unpositioned_surface_turn(navigation, block):
+  serv, sm, values, _ = navigation
+  values["AtcPreLaneChange"] = 1
+  serv.update_params()
+  serv.nRoadLimitSpeed = 50
+  serv.vehicle_navi_tbt_active = block != "external"
+  cs = sm["carState"]
+  cs.canValid = block != "invalidCAN"
+  sm.valid["carState"] = block != "stale"
+  cs.naviMotorway, cs.naviTunnel, cs.naviRoundabout = block == "motorway", block == "tunnel", block == "roundabout"
+  if block == "knownLane":
+    cs.vehicleNaviCurrentLane, cs.vehicleNaviLaneCount = 2, 2
+  turn = 4 if block == "fork" else 2
+  result = serv.update_auto_turn(50., sm, turn, 235., block != "next", highway=block == "highway", controlled_access=block == "ramp")
+  assert result[1] == ("fork right prepare" if block == "fork" else "turn right prepare")
+
+
 def test_city_turns_keep_configured_speed_and_slight_turns_are_eased(navigation):
   serv, sm, values, _ = navigation
   values.update(AutoTurnControlSpeedTurn=25, AutoTurnControlHighwaySpeed=0)

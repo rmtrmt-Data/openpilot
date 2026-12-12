@@ -21,6 +21,8 @@ ATC_SLIGHT_TURN_MIN_KPH = 40.0       # stock/CarPlay 0x47/0x0D slight left & 0x4
 ATC_SLIGHT_TURN_DISPLAY_TYPES = (0x47, 0x42, 0x51, 0x2C, 0x0D)
 ATC_OFF_RAMP_DISPLAY_TYPES = (0xA4, 0x11, 0x51, 0x93, 0x95)  # stock/CarPlay highway off-ramp exits (never raise back to mainline limit)
 ATC_EXIT_TAPER_TBT_MAX_GAP_M = 200.0  # Match the vehicle navigation ramp-arm tolerance.
+CITY_LANE_LOOKAHEAD_S = 3.5
+CITY_LANE_LOOKAHEAD_MAX_M = 55.0
 # A freeway "fork left" whose diverging road stock navi places on the right keeps the route on the mainline:
 # 000003c7 2026-12-04 17:42 slowed 105 -> 85 km/h there and the driver had to press the accelerator.
 # City turns follow the real junction angle mapsd measures on the Mapbox road graph (stock navi only):
@@ -370,6 +372,17 @@ class VehicleNaviAtc:
         self.atc_activate_count = max(0, self.atc_activate_count + 1)
       if atc_type in ["turn left", "turn right"] and x_dist_to_turn > start_turn_dist:
         atc_type = "atc left" if atc_type == "turn left" else "atc right"
+
+    if (check_steer and atc_type in ("turn left prepare", "turn right prepare") and
+        self.vehicle_navi_tbt_active and self.stock_city_pre_lane and not controlled_access and
+        sm.valid["carState"] and sm["carState"].canValid and not sm["carState"].naviMotorway):
+      # Advance lane preparation only. Keep the speed profile, map switch and intersection turn at their original distances.
+      lookahead_m = min(CITY_LANE_LOOKAHEAD_MAX_M, max(0.0, road_speed) / 3.6 * CITY_LANE_LOOKAHEAD_S)
+      cs = sm["carState"]
+      # An identified ego lane already uses the 500 m preparation path and its last-lane / repeat checks.
+      has_lane_position = 1 <= cs.vehicleNaviCurrentLane <= cs.vehicleNaviLaneCount < 15
+      if not has_lane_position and not cs.naviTunnel and not cs.naviRoundabout and x_dist_to_turn <= atc_start_dist + lookahead_m:
+        atc_type = "atc left" if x_turn_info == 1 else "atc right"
 
     if map_change > 0 and check_steer:
       #print(f"x_dist_to_turn: {x_dist_to_turn}, atc_start_dist: {atc_start_dist}")
