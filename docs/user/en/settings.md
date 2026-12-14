@@ -120,16 +120,16 @@ Ignoring `x0.01`, `x0.001`, `cm`, `km/h`, or `%` can make a value appear one hun
 
 ## Settings map
 
-The current `carrot_settings.json` contains **234 parameters**. The driver-monitoring exception and `NNFF` are search only; the remaining entries appear in these menus:
+The `carrot_settings.json` catalog contains **249 settings** before vehicle-specific filtering.
 
 | Category | Count | Groups |
 |---|---:|---|
 | Driving control | 143 | Startup and auto, Tesla, buttons and presets, steering, speed and deceleration, Stock Navi (vNAVI), cruise and following gap |
-| ATC · Auto Turn | 16 | General ATC, Stock Navi ATC |
-| Vehicle and hardware | 32 | Hyundai/Kia, CAN FD/HDA, radar, driver monitoring, vehicle assistance, device hardware |
-| Display | 34 | Information, path, brightness/on-road view, external HUD |
+| ATC · Auto Turn | 23 | General ATC, Stock Navi ATC |
+| Vehicle and hardware | 30 | Hyundai/Kia, CAN FD/HDA, radar, driver monitoring, vehicle assistance, device hardware |
+| Display | 35 | Information, path, brightness/on-road view, external HUD |
 | System | 9 | Recording/power, network/map, sound, software |
-| ej | 6 | Minimum-distance clamp, Lead-2 predictive assist |
+| ej | 9 | Minimum-distance clamp, Lead-2 predictive assist, lateral accel limits |
 
 ## ej
 
@@ -157,6 +157,18 @@ When multi-object front/corner radar tracks (`liveTracks`) detect a verified mov
 |---|---|---|
 | Lead-2 braking predictive assist (`Lead2PreDecelEnable`) | Off | Enables gentle acceleration capping and a small `T_FOLLOW` buffer when a confirmed in-lane Lead-2 vehicle brakes sharply. Applies immediately without restarting. |
 
+### ej > Lateral accel limits
+
+These settings limit the curvature request and how rapidly it can change. Each step represents 0.1 in the stated units. Make changes while parked because the next control cycle reads the saved values. Vehicle-specific steering angle and assist authority limits still apply.
+
+| Setting | Default | Behavior |
+|---|---|---|
+| Low-speed lateral accel limit (`LatAccelMaxLow`) | 45 (4.5 m/s²) | Applies at or below 80 km/h. Range 20–60. |
+| High-speed lateral accel limit (`LatAccelMaxHigh`) | 30 (3.0 m/s²) | Applies at or above 120 km/h. Range 20–60. |
+| Lateral jerk limit (`LatJerkMax`) | 50 (5.0 m/s³) | Limits the rate of change of requested lateral acceleration. Range 20–100. |
+
+The controller interpolates between the two acceleration limits from 80 to 120 km/h. At 100 km/h, the defaults give 3.75 m/s² before road roll compensation. Higher limits can allow more abrupt commands. Lower limits can restrict the curvature needed for a turn.
+
 ## ATC · Auto Turn
 
 Open either card directly under **ATC · Auto Turn** at the top of the first settings screen. Existing saved values and defaults are preserved.
@@ -164,7 +176,7 @@ Open either card directly under **ATC · Auto Turn** at the top of the first set
 | Menu | Settings |
 |---|---|
 | General ATC | `AutoTurnControl`, `AutoTurnControlSpeedTurn`, `AutoTurnControlTurnEnd`, `AutoTurnMapChange`, `AtcPreLaneChange`; `AutoTurnControlRightLaneChange` remains in the `AutoTurnControl` detail screen |
-| Stock Navi ATC | `VehicleNaviRouteDrive`, `VehicleNaviForkAtc`, `VehicleNaviForkShadow`, `VehicleNaviAtcSeparateSettings`, `VehicleNaviAtcMode`, `VehicleNaviAtcTurnSpeed`, `VehicleNaviAtcHighwaySpeed`, `UseHiPass`, `VehicleNaviAtcTurnEnd`, `VehicleNaviAtcMapChange`, `VehicleNaviAtcRightLaneChange`, `VehicleNaviAtcPreLaneChange` |
+| Stock Navi ATC | `VehicleNaviRouteDrive`, `VehicleNaviForkAtc`, `VehicleNaviForkShadow`, `VehicleNaviAtcSeparateSettings`, `VehicleNaviAtcMode`, `VehicleNaviAtcRequireLongActive`, `VehicleNaviAtcAngleSignal`, `VehicleNaviAtcSignalShallow`, `VehicleNaviAtcSignalNormal`, `VehicleNaviAtcSignalSharp`, `VehicleNaviAtcTurnSpeed`, `VehicleNaviAtcHighwaySpeed`, `UseHiPass`, `VehicleNaviAtcTurnEnd`, `VehicleNaviAtcMapChange`, `VehicleNaviAtcRightLaneChange`, `VehicleNaviAtcPreLaneChange` |
 
 With **ATC Settings Source** off, stock navigation follows General ATC values; with it on, dedicated stock-navigation values apply. Ordinary lane-change torque, delay, lane-line and BSD settings remain under **Driving → Steering → Lane Change**. See [ATC behavior and limits](lane-change.md).
 
@@ -278,7 +290,7 @@ This card contains stock-navigation camera, section and curve deceleration setti
 
 | Section | Parameters | Purpose |
 |---|---|---|
-| [Cameras, School Zones & Bumps](speed-deceleration.md#speed-camera) | `VehicleNaviCanControl`, `VehicleSpeedCameraControlMode`, `VehicleSpeedCameraDistanceTime`, `VehicleNaviSectionAvgControl`, `VehicleNaviSchoolZoneControl`, `VehicleNaviDecelCancel`(`VehicleNaviDecelCancelBox`, `VehicleNaviDecelCancelMobileZone`, `VehicleNaviDecelCancelBump`, `VehicleNaviDecelCancelUnknown`, `VehicleNaviDecelCancelEarlyWarning`) | Shared support for matching CAN formats, stock camera distance matching and virtual distance, EV4 camera/bump/section support, PV5 warning-confirmed camera handling, and deceleration-cancel details |
+| [Cameras, School Zones & Bumps](speed-deceleration.md#speed-camera) | `VehicleNaviCanControl`, `VehicleSpeedCameraControlMode`, `VehicleSpeedCameraDistanceTime`, `VehicleNaviSectionAvgControl`, `VehicleNaviSchoolZoneControl`, `VehicleNaviDecelCancel`(`VehicleNaviDecelCancelBox`, `VehicleNaviDecelCancelMobileZone`, `VehicleNaviDecelCancelBump`, `VehicleNaviDecelCancelUnknown`, `VehicleNaviDecelCancelEarlyWarning`) | Shared support for matching CAN formats, stock camera distance matching and virtual distance, EV4 camera/bump/section support, K8 Hybrid PE mode 2 bump tracking, PV5 warning-confirmed camera handling, and deceleration-cancel details |
 | [Curve, Ramp & Junction](speed-deceleration.md#curve-turn) | `VehicleNaviCurveControl`, `VehicleNaviCurveMppControl`, `VehicleNaviRampCurveControl`, `VehicleNaviCurveSpeedFactor`, `VehicleNaviCurveCtrlEnd`, `VehicleNaviJunctionAssist` | Stock-navigation main-road curve, conditional exit-ramp slowing, and junction assist |
 
 While external navigation is connected, deceleration, countdowns, and navigation speed displays use it exclusively. Stock navigation remains excluded even without an external guidance item and resumes according to its settings after disconnection or receive timeout is detected.
@@ -435,7 +447,7 @@ driving screen also shows adjacent-lane objects separately from control leads. M
 and other receivers retain their behavior. A marker does not mean braking-target selection
 or Toyota corner-radar support. See the [display conditions](radar.md).
 
-USB external HUD output is fixed at **10 FPS**; while the eGPU is active, rendering, encoding, and USB output switch to **5 FPS**. Changes to eGPU activity apply automatically; changing the H.264 encoder rate restarts the HUD. `ClusterNaviMapFps` remains a separate setting for Android map input.
+On the device USB output, 3D Surround (8) defaults to **15 FPS**. In Carrot Web, use **External HUD → Screen & Camera → Surround (8) frame rate** to select 5–30 FPS in steps of one. Other layouts target **10 FPS**, or **5 FPS** with an active eGPU. Changes to eGPU activity apply automatically; changing the H.264 encoder rate restarts the HUD. `ClusterNaviMapFps` remains a separate setting for Android map input.
 
 Onroad, the main UI uses CPU 6 and the external HUD uses CPU 7 with low-priority normal scheduling (nice 19). Offroad, both return to CPUs 0–3 so CPUs 4–7 can enter power save; always-on debug output follows the same rule. FPS selection, CPU selection, and realtime priority settings have been removed, and previously stored values are ignored. Actual refresh rates may fall below the output cap under load.
 
@@ -465,7 +477,7 @@ The final `ClusterHudScreenMode` layout is:
 
 On `thftgr/carrot-wip-cluster`, onroad P selects the parking screen and R selects the reverse reference screen ahead of the selected mode. P shows the clock, tyre pressures, trip statistics and available battery level; R shows a steering-based guide and blind-spot state. Other gears and offroad restore the existing `carrot-wip` display. The driving layout and device-screen sleep behavior are unchanged.
 
-P/R car images follow the detected supported vehicle, falling back to EV6. Reverse lines use illustrative EV6 geometry; they are not rear-camera video or obstacle detection. Create `/data/ev6_park_screen_off` or `/data/ev6_reverse_screen_off` to disable only that screen. `/data/ev6_weather_off` disables parking weather queries. Weather uses the last position rounded to approximately 1 km for Open-Meteo and caches results for up to one hour.
+P/R car images follow the detected supported vehicle, falling back to EV6. The reverse path uses the configured wheelbase, steering ratio and current steering angle, with EV6 reference values when the configuration is unavailable. The K8 PE track is 1.88 m wide. Create `/data/ev6_park_screen_off` or `/data/ev6_reverse_screen_off` to disable only that screen. `/data/ev6_weather_off` disables parking weather queries. Weather uses the last position rounded to approximately 1 km for Open-Meteo and caches results for up to one hour.
 
 - `-1` uses the full width only in 3D camera views `0` and `1`, with no information panel or world shift. Left-side HUD items retain their margins, right-side gauges and TPMS align to the physical right edge, and the clock, world, and turn signals use the full-display center axis. In road-camera view `2`, it behaves exactly like mode `0`, including automatic navigation/report selection and `ClusterHudPanelLayout`.
 - `0` is the default screen. It shows navigation while live navigation is received and automatically shows the driving report otherwise.
@@ -476,6 +488,7 @@ P/R car images follow the detected supported vehicle, falling back to EV6. Rever
 - `5` always shows the driving report.
 - `6` shows external navigation fullscreen.
 - `7` keeps the driving view on the left and the grayscale Nav model map on the right. It preserves the camera/3D view, speed, steering information and alerts while reusing the shared map image. Missing route, GPS, or map data produces a black image or waiting message. The display refreshes at most twice per second; this setting does not select the driving model.
+- `8` Surround uses the day/night theme and shows traffic, blind spots and lead departure across the full screen. Physical lamp phases and object classes use supported vehicle inputs. The K8 Hybrid PE has dedicated driving, parking and reverse artwork. Road-camera views use the default layout.
 
 `ClusterHudScreenMode=5` shows a live driving report in the information panel. In default screen mode (`0`), the same report is shown automatically while no live navigation is being received, and the navigation panel returns when reception starts. The report background, cards, outlines, primary text, secondary text, and unavailable-value colors follow the active `ClusterHudTheme`, including Auto, Dark, and Light modes. Its large card summarizes driving time, distance, average and maximum speed, the automated-driving ratio, maximum acceleration/deceleration, and hard acceleration/braking/corner counts. The small card presents CPU load, temperature, memory, and disk use as a 2×2 set of circular gauges. Its lower target plots the stored device pitch (P) vertically and yaw (Y) horizontally relative to the calibrated center while retaining the numeric angles. The driving area retains the branch, network address, and frame-rate status; the core-usage text is omitted when it would overlap the report. In road-camera view, detected vehicles are enclosed by transparent rounded frames whose border retains the existing detection color; ungrouped radar detections use smaller transparent rounded markers in their source color. Vehicle frames use one lightweight outline, and frames that would be partially projected at the screen edge or stretched by a noisy radar heading are omitted.
 

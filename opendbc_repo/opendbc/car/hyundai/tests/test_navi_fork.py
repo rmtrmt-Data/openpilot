@@ -109,6 +109,78 @@ def test_distance_order_timeouts_and_parking():
   assert step(obs, [], 8 * SEC) is None
 
 
+def empty_read(obs, packets, **overrides):
+  opts = dict(bus=0, distance=0, speed=20, driving=True, valid=True, explicit_tbt=False)
+  return obs.update(packets, **(opts | overrides))
+
+
+@pytest.mark.parametrize("timestamped", [False, True])
+def test_short_empty_read_keeps_completed_fork_without_publishing(monkeypatch, timestamped):
+  rx = 5 * SEC
+  monkeypatch.setattr("opendbc.car.hyundai.navi_fork.monotonic_ns", lambda: rx)
+  obs = ForkObserver(P)
+  step(obs, fork())
+  before = step(obs, [], 2 * SEC)
+  assert before.atc_eligible and obs.transition(before)
+  for ms in (20, 40):
+    rx = 5 * SEC + ms * 1_000_000
+    packets = [(2 * SEC + ms * 1_000_000, [])] if timestamped else []
+    assert empty_read(obs, packets) is None
+    assert obs.transition(None) is None
+  rx = 5 * SEC + 46_500_000
+  recovered = step(obs, [], 2 * SEC + 46_500_000, distance=1)
+  assert (recovered.side, recovered.distance, recovered.atc_eligible) == ("right", 499, True)
+  assert obs.transition(recovered) is None
+
+
+@pytest.mark.parametrize("receipt_gap,packet_gap,keep", [(99, 99, True), (100, 60, False), (60, 100, False), (60, 0, False)])
+def test_empty_reads_never_extend_grace(monkeypatch, receipt_gap, packet_gap, keep):
+  rx = SEC
+  monkeypatch.setattr("opendbc.car.hyundai.navi_fork.monotonic_ns", lambda: rx)
+  obs = ForkObserver(P)
+  step(obs, fork())
+  for ms in (20, 45):
+    rx = SEC + ms * 1_000_000
+    assert empty_read(obs, []) is None
+  rx = SEC + receipt_gap * 1_000_000
+  assert (step(obs, [], SEC + packet_gap * 1_000_000) is not None) == keep
+
+
+def test_continuous_empty_reads_clear_on_expiry(monkeypatch):
+  rx = SEC
+  monkeypatch.setattr("opendbc.car.hyundai.navi_fork.monotonic_ns", lambda: rx)
+  obs = ForkObserver(P)
+  assert obs.transition(step(obs, fork()))
+  rx += 99_000_000
+  assert empty_read(obs, []) is None and obs.transition(None) is None
+  rx += 1_000_000
+  assert empty_read(obs, []) is None
+  assert obs.transition(None) == "VehicleNaviForkShadow cleared"
+  assert step(obs, [], SEC + 101_000_000) is None
+
+
+@pytest.mark.parametrize("overrides", [dict(valid=False), dict(driving=False), dict(explicit_tbt=True), dict(distance=0)])
+def test_invalid_state_during_empty_read_cancels_fork(monkeypatch, overrides):
+  monkeypatch.setattr("opendbc.car.hyundai.navi_fork.monotonic_ns", lambda: SEC)
+  obs = ForkObserver(P)
+  assert step(obs, fork(), distance=5)
+  assert empty_read(obs, [], **(dict(distance=5) | overrides)) is None
+  assert step(obs, [], SEC + 20_000_000, distance=5) is None
+
+
+def test_empty_read_discards_partial_burst_and_honors_route_cancel(monkeypatch):
+  monkeypatch.setattr("opendbc.car.hyundai.navi_fork.monotonic_ns", lambda: SEC)
+  obs = ForkObserver(P)
+  parts = fork()
+  assert step(obs, parts[:3]) is None
+  assert empty_read(obs, []) is None
+  assert step(obs, parts[3:], SEC + 30_000_000) is None
+  assert step(obs, parts, SEC + 300_000_000)
+  assert empty_read(obs, []) is None
+  assert step(obs, [frame(P.segment, 8 << 13)], SEC + 340_000_000) is None
+  assert step(obs, [], SEC + 350_000_000) is None
+
+
 def test_wrong_bus_padding_conflict_and_mismatched_metadata():
   obs = ForkObserver(P)
   assert step(obs, [(a, b, 1) for a, b, _ in fork()]) is None
@@ -190,6 +262,64 @@ def test_fork_settings_are_independent_and_do_not_promote_shadow_cache(monkeypat
     else:
       assert state.navi_fork is None
     enabled.difference_update(("VehicleNaviForkAtc", "VehicleNaviRouteDrive"))
+
+
+def test_screen_8_observation_does_not_enable_atc_or_prime_it(monkeypatch):
+  for car in (CAR.KIA_K8_HEV_1ST_GEN, CAR.KIA_K8_HEV_PE):
+    state, _ = _make_real_canfd_navi(monkeypatch, car)
+    state.op_params.get_int.side_effect = lambda key: 8 if key == "ClusterHudScreenMode" else 0
+    state._read_vehicle_navi_curve_params()
+    assert state.navi_fork_display == (car == CAR.KIA_K8_HEV_PE)
+    assert not state.navi_fork_atc
+    if state.navi_fork_display:
+      original = state.navi_fork
+      step(original, fork())
+      state.op_params.get_bool.side_effect = {"VehicleNaviForkAtc", "VehicleNaviRouteDrive"}.__contains__
+      state._read_vehicle_navi_curve_params()
+      assert state.navi_fork is not original and not state.navi_fork.points
+
+
+def display_curves(offset=60):
+  return [frame(address, (offset + delta) | (path << 13) | (30 << 23) | (value << 33) | (1 << 53))
+          for address, path, value in ((P.curve, P.path, 411), (P.alt_curve, P.alt_path, 611)) for delta in (0, 40)]
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_display_pair_serialized_without_changing_control(monkeypatch, reverse):
+  ci = CarInterface.__new__(CarInterface)
+  ci.can_parsers = {Bus.pt: SimpleNamespace(bus=0)}
+  ci.CS = SimpleNamespace(navi_fork=ForkObserver(P), navi_fork_atc=False, navi_fork_log=False, navi_fork_display=True,
+                          navi_turn=SimpleNamespace(explicit_tbt_seen=False), totalDistance=0.)
+  def receive(_, packets):
+    return structs.CarState(canValid=True, gearShifter="drive", vEgo=18., vehicleNaviTurnSource=2, vehicleNaviTurnInfo=-1,
+                            vehicleNaviCurveRouteState=3, speedBumpDistance=44.)
+  monkeypatch.setattr(CarInterfaceBase, "update", receive)
+  first = ci.update([(SEC, live() + fork(60, reverse) + display_curves())])
+  assert not first._has("stockDisplayFork")
+  ci.CS.totalDistance = 12.
+  ret = ci.update([(2 * SEC, live() + [frame(P.segment, 2**64-1)])])
+  with structs.CarState.from_bytes(ret.to_bytes()) as cs:
+    branch = cs.stockDisplayFork
+    assert branch.distanceM == 48. and (branch.selectedDeg < branch.otherDeg) == reverse
+    assert list(branch.selectedCurve) == [263] * 10 and list(branch.otherCurve) == [-263] * 10
+    assert (cs.vehicleNaviTurnSource, cs.vehicleNaviTurnInfo, cs.vehicleNaviTurnDistance) == (2, -1, 0.)
+    assert cs.speedBumpDistance == 44.
+  ci.CS.navi_turn.explicit_tbt_seen = True
+  assert not ci.update([(3 * SEC, live())])._has("stockDisplayFork")
+  ci.CS.navi_turn.explicit_tbt_seen = False
+  assert not ci.update([(4 * SEC, live() + [frame(P.segment, (P.path << 13) | (2 << 22))])])._has("stockDisplayFork")
+  assert not ci.update([(5 * SEC, live())])._has("stockDisplayFork")
+
+
+def test_no_display_geometry_from_one_curve_or_from_a_previous_route():
+  obs = ForkObserver(P)
+  curves = display_curves()
+  step(obs, fork(60) + curves[:2])
+  assert obs.display_curves(step(obs, [], 2 * SEC)) is None
+  assert obs.display_curves(step(obs, curves[2:], 3 * SEC)) is not None
+  step(obs, [], 4 * SEC, valid=False)
+  step(obs, fork(60), 5 * SEC)
+  assert obs.display_curves(step(obs, [], 6 * SEC)) is None
 
 
 def test_fork_atc_no_late_or_ambiguous_guidance():

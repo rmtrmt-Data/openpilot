@@ -48,6 +48,25 @@ def submitted(side):
   return [(0x16A, bytes(data), 0)]
 
 
+@pytest.mark.parametrize("already_held", [False, True])
+@pytest.mark.parametrize("brake", [False, True])
+def test_stock_control_revoked_before_worker_refresh(source_output, brake, already_held):
+  gate, _, record, _, cs = source_output
+  hold_record(record, 10.)
+  record['long_required_id'] = 'hold-1'
+  if already_held:
+    assert gate.request(cs, 10., True, True, long_active=True) == 3
+    record.pop('long_required_id')  # a lease cannot shed its requirement
+  cs.brakePressed = brake
+  assert gate.request(cs, 10.01, True, True, long_active=brake) == 0
+  assert gate.request_id is None
+  cs.brakePressed = False
+  assert gate.request(cs, 10.02, True, True, long_active=True) == 0
+  hold_record(record, 10.03, ident='new', direction='right')
+  record['long_required_id'] = 'new'
+  assert gate.request(cs, 10.03, True, True, long_active=True) == 4
+
+
 def test_common_hold_acknowledgement_and_stop(source_output):
   gate, _, record, feedback, cs = source_output
   hold_record(record, 10.)

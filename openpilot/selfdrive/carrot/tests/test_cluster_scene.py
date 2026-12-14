@@ -387,7 +387,7 @@ def test_road_camera_world_reuses_one_projection_for_background_and_overlay(monk
 
   monkeypatch.setattr(renderer, "_current_theme", lambda: theme)
   monkeypatch.setattr(renderer, "_highlight_lane_lit", lambda *_args: False)
-  monkeypatch.setattr(renderer, "_scene_for_state", lambda *_args: scene)
+  monkeypatch.setattr(renderer, "_scene_for_state", lambda *_args, **_kwargs: scene)
   monkeypatch.setattr(renderer, "_select_camera_overlay_stream", lambda *_args: False)
   monkeypatch.setattr(
     renderer,

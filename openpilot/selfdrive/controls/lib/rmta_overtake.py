@@ -184,8 +184,10 @@ class RmtAOvertakeAssist:
     if self._shm_last_val == val and (now - self._shm_last_ts) < 0.4:
       return
     try:
-      with open(OT_SHM_ACTIVE, "w", encoding="ascii") as fp:
+      tmp_p = f"{OT_SHM_ACTIVE}.{os.getpid()}.tmp"
+      with open(tmp_p, "w", encoding="ascii") as fp:
         fp.write(val)
+      os.replace(tmp_p, OT_SHM_ACTIVE)
       self._shm_last_val = val
       self._shm_last_ts = now
     except OSError:
@@ -196,12 +198,12 @@ class RmtAOvertakeAssist:
       st = os.stat(OT_SHM_CAM_STATE)
       if 0.0 <= (time.time() - st.st_mtime) <= self.cfg.shm_cam_ttl_s:
         if st.st_mtime_ns != self._cam_shm_mtime_ns:
-          with open(OT_SHM_CAM_STATE, "r", encoding="ascii") as fp:
-            ch = fp.read(1)
-          self._cam_shm_val = ch if ch in ("0", "P", "H") else "0"
+          with open(OT_SHM_CAM_STATE, "rb") as fp:
+            raw_b = fp.read(1)
+          self._cam_shm_val = raw_b.decode("ascii") if raw_b in (b"0", b"P", b"H") else "0"
           self._cam_shm_mtime_ns = st.st_mtime_ns
         return self._cam_shm_val
-    except OSError:
+    except (OSError, ValueError):
       pass
     return "0"
 
@@ -593,6 +595,8 @@ class RmtAOvertakeAssist:
       return False
     if (not math.isfinite(a_ego_fg)) or a_ego_fg < (-1.5 if is_left else -0.9):
       return False
+    if radarState is None:
+      return False
     tgt_lead = radarState.leadLeft if is_left else radarState.leadRight
     min_d = max(55.0, v_ego * 2.2) if is_auto_right_ret else max(35.0, v_ego * 1.5)
     if not self._target_lane_front_safe(tgt_lead, v_ego, min_d, min_speed_kph=40.0, min_ttc=5.0, closing_check=is_auto_right_ret):
@@ -604,6 +608,11 @@ class RmtAOvertakeAssist:
   def update(self, carstate, modeldata, radarState, carrotMan, lateral_active, driver_st, stalk_press, atc_enabled, atc_pre_lane_move):
     dh = self.dh
     if not (self.auto_overtake or self.keep_right_lane1_return):
+      if self.lc_requested:
+        self._abort_preblink(is_overtake=False, restore_overtake_return=False)
+      self.clear_overtake_all()
+      return
+    if radarState is None:
       if self.lc_requested:
         self._abort_preblink(is_overtake=False, restore_overtake_return=False)
       self.clear_overtake_all()

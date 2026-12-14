@@ -11,6 +11,9 @@ import traceback
 from pathlib import Path
 
 from openpilot.common.params import Params
+from openpilot.selfdrive.carrot.cluster.cluster_config import (
+    CLUSTER_CAMERA_VIEW_MODE_PARAM, CLUSTER_SCREEN_MODE_PARAM, CLUSTER_SURROUND_FPS_PARAM, cluster_live_usb_fps,
+)
 from openpilot.system.hardware import TICI
 
 
@@ -141,6 +144,11 @@ def _read_orientation(params: Params) -> int | None:
     return orientation if orientation in (0, 2) else None
 
 
+def _live_usb_fps(params: Params) -> int:
+    return cluster_live_usb_fps(params.get_int(CLUSTER_SCREEN_MODE_PARAM), params.get_int(CLUSTER_CAMERA_VIEW_MODE_PARAM),
+                                params.get_bool(USBGPU_ACTIVE_PARAM), params.get_int(CLUSTER_SURROUND_FPS_PARAM))
+
+
 def _encoder_sequence(encoder_mode: int) -> list[int]:
     if encoder_mode == ENCODER_AUTO:
         return [ENCODER_HARDWARE, ENCODER_SOFTWARE, ENCODER_JPEG] if TICI else [ENCODER_SOFTWARE, ENCODER_JPEG]
@@ -168,6 +176,7 @@ def _cluster_args(
     active_encoder_mode: int,
     output_mode: str = "usb",
     usbgpu_active: bool = False,
+    usb_fps: int | None = None,
 ) -> list[str]:
     args = [
         "--input",
@@ -179,7 +188,7 @@ def _cluster_args(
         "--cluster-hud-encoder",
         str(configured_encoder_mode),
     ]
-    fps = USBGPU_DISPLAY_FPS if usbgpu_active else 10
+    fps = usb_fps if usb_fps is not None else cluster_live_usb_fps(0, 0, usbgpu_active)
     args.extend(["--fps", str(fps)])
     if output_mode in ("usb", "both"):
         args[4:4] = _encoder_args(active_encoder_mode)
@@ -192,6 +201,7 @@ def _run_cluster_once(
     encoder_mode: int,
     output_mode: str = "usb",
     usbgpu_active: bool = False,
+    usb_fps: int | None = None,
 ) -> None:
     from selfdrive.carrot import cluster_run
     # Install before renderer/encoder dependencies can bind graphics symbols.
@@ -228,6 +238,7 @@ def _run_cluster_once(
                         active_encoder_mode,
                         output_mode,
                         usbgpu_active,
+                        usb_fps,
                     ),
                 ]
                 run_cluster_entry()
@@ -602,16 +613,18 @@ def main() -> None:
             print(f"[cluster_autorun] found {product_label(expected_product_id)}; starting cluster HUD", flush=True)
 
         try:
+            session_fps = _live_usb_fps(params)
             _run_cluster_once(
                 hud_mode,
                 encoder_mode,
-                usbgpu_active=params.get_bool(USBGPU_ACTIVE_PARAM),
+                usb_fps=session_fps,
             )
             next_hud_mode = _read_hud_mode(params)
             next_encoder_mode = _read_encoder_mode(params)
             next_orientation = _read_orientation(params)
             if (
-                next_hud_mode != hud_mode
+                _live_usb_fps(params) != session_fps
+                or next_hud_mode != hud_mode
                 or next_encoder_mode != encoder_mode
                 or (next_orientation is not None and next_orientation != orientation)
             ):

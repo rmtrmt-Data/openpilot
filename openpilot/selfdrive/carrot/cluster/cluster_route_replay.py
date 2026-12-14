@@ -15,10 +15,12 @@ import threading
 import traceback
 import numpy as np
 from bisect import bisect_right
+from collections import deque
 from dataclasses import dataclass, replace
 from functools import cache
 from pathlib import Path
 from typing import Any
+from cluster_object_types import CCNC_ICON_PLATFORMS, DisplayIcon, KINDS, ZONE_LABELS, VehicleShapeMemory, classify_targets
 
 from cluster_config import (
     BLUE,
@@ -50,6 +52,7 @@ from cluster_models import (
     TripReportState,
     radar_position_is_zero,
 )
+from cluster_stock_guidance import StockLaneDisplay, StockLanes, StockTurn, stock_turn
 from cluster_trip_report import TripReportTracker
 from cluster_utils import clamp, smoothstep
 from openpilot.selfdrive.controls.lib.cutin_helpers import (
@@ -165,6 +168,8 @@ CORNER_RADAR_DBC_MESSAGES = {
 CORNER_RADAR_DBC_SIGNAL_NAMES = frozenset(
     {
         "LANE_CHANGING",
+        "FF_DETECT", "FF_DISTANCE", "FF_LATERAL",
+        "FF_DETECT_ALT", "FF_DISTANCE_ALT", "FF_LATERAL_ALT",
         "LF_DETECT",
         "LF_DETECT_DISTANCE",
         "LF_DETECT_LATERAL",
@@ -241,6 +246,7 @@ class RawCornerObject:
     vx: float
     vy: float
     ax: float
+    identity_since: float | None = None
 
 
 @dataclass(slots=True)
@@ -264,6 +270,7 @@ class StableCornerTrack:
     v_lead_filtered_last: float = 0.0
     a_lead_filtered: float = 0.0
     j_lead_filtered: float = 0.0
+    first_t: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -279,6 +286,7 @@ class ReconstructedLiveTrack:
     radarSource: str
     aLead: float = 0.0
     jLead: float = 0.0
+    measured_at: float | None = None
 
 
 class StableCornerObjectTracker:
@@ -294,6 +302,7 @@ class StableCornerObjectTracker:
             self.next_track_id += 1
             self.tracks[track_id] = StableCornerTrack(
                 track_id=track_id,
+                first_t=obj.t,
                 object_id=obj.object_id,
                 group=obj.group,
                 slot=obj.slot,
@@ -313,6 +322,8 @@ class StableCornerObjectTracker:
         predicted_y = match.y + match.vy * dt
         pos_alpha = RAW_CORNER_TRACK_POSITION_ALPHA
         vel_alpha = RAW_CORNER_TRACK_VELOCITY_ALPHA
+        if match.object_id != obj.object_id or dt > .15:
+            match.first_t = obj.t
         match.object_id = obj.object_id
         match.group = obj.group
         match.slot = obj.slot
@@ -372,6 +383,7 @@ class StableCornerObjectTracker:
                 radarSource="corner235" if track.group == "235" else "corner180",
                 aLead=a_lead,
                 jLead=j_lead,
+                measured_at=track.last_t,
             ))
         return tuple(live_tracks)
 
@@ -437,6 +449,8 @@ class StableCornerObjectTracker:
                     probability=clamp(0.35 + min(track.quality, 80) / 100.0, 0.35, 0.92),
                     valid=1,
                     valid_count=track.hits,
+                    measured_at=track.last_t,
+                    identity_since=track.first_t,
                 )
             )
         return sorted_radar_points(points)
@@ -604,6 +618,11 @@ class RouteReplayFrame:
     disk_used_percent: float | None = None
     alert: ClusterAlert | None = None
     car_fingerprint: str = ""
+    reverse_kinematics: tuple[float, float] | None = None  # measured configuration: wheelbase in metres, steering ratio
+    rear_lamps: tuple[bool, bool, bool] | None = None
+    assist_activity: tuple[bool, bool] | None = None  # fresh carControl (latActive, longActive)
+    stock_turn: StockTurn | None = None
+    stock_lanes: StockLanes | None = None
 
 
 @dataclass
@@ -1488,6 +1507,9 @@ class RouteLogParser:
         self.cruise_kph: int | None = None
         self.cruise_gap: int | None = None
         self.lfa_active: bool | None = None
+        # Logs interleave services out of timestamp order. Retain a short, bounded
+        # history so a newer carControl cannot leak into an earlier carState.
+        self._assist_samples: deque[tuple[float, tuple[bool, bool] | None]] = deque(maxlen=32)
         self.active_lane_line: bool | None = None
         self.selfdrive_enabled: bool | None = None
         self.controls_enabled: bool | None = None
@@ -1521,6 +1543,8 @@ class RouteLogParser:
         self.model_road_edges: tuple[tuple[ModelPathPoint, ...], ...] = ()
         self.model_path: tuple[ModelPathPoint, ...] = ()
         self.model_path_source = "none"
+        self._stock_path_t = -math.inf
+        self._stock_lanes = StockLaneDisplay()
         self.model_detections: tuple[DetectedVehicle, ...] = ()
         self.model_detection_t = -999.0
         self.planned_speed_kph: float | None = None
@@ -1603,6 +1627,12 @@ class RouteLogParser:
         self.lane_change_peak_directional_observed_offset = 0.0
         self.ccnc_corner_detections: dict[str, DetectedVehicle] = {}
         self.ccnc_corner_message_t = -999.0
+        self.ccnc_display_icons = ()
+        self.ccnc_display_icon_t = -999.0
+        self.typed_icon_stamp = 0
+        self.typed_icon_t = -999.0
+        self.typed_icons = ()
+        self.vehicle_shapes = VehicleShapeMemory()
         self.adrv_corner_detections: dict[str, DetectedVehicle] = {}
         self.adrv_corner_message_t = -999.0
         self.adrv_lane_changing = 0
@@ -1610,6 +1640,7 @@ class RouteLogParser:
         self.corner_radar_supported = False
         self.car_brand = ""
         self.car_fingerprint = ""
+        self.reverse_kinematics = None
         self.corner_radar_tracks_seen = False
         self.raw_corner_tracker = StableCornerObjectTracker()
         self.raw_corner_objects: dict[tuple[str, int], RawCornerObject] = {}
@@ -1617,6 +1648,7 @@ class RouteLogParser:
         self.live_track_radar_points: dict[str, RadarPoint] = {}
         self.live_track_radar_t = -999.0
         self.radar_detections: tuple[DetectedVehicle, ...] = ()
+        self.radar_id_since: dict[int, float] = {}
         self.radar_detection_t = -999.0
         self.current_speed_kph = 0.0
         self.v_ego_cluster_seen = False
@@ -1635,11 +1667,11 @@ class RouteLogParser:
                 continue
             event_t = float(getattr(event, "logMonoTime", 0)) / 1_000_000_000.0
             if event_type == "carState":
-                frames.append(self._frame_from_car_state(event.carState, event_t))
+                frames.append(self._frame_from_car_state(event.carState, event_t, car_state_valid=bool(safe_get(event, "valid", True))))
             elif event_type == "drivingModelData":
                 self._update_driving_model(event.drivingModelData)
             elif event_type == "modelV2":
-                self._update_model_v2(event.modelV2, event_t)
+                self._update_model_v2(event.modelV2, event_t, valid=event.valid)
             elif event_type == "lateralPlan":
                 self._update_lateral_plan(event.lateralPlan)
             elif event_type in ("navInstructionCarrot", "navInstruction"):
@@ -1654,7 +1686,7 @@ class RouteLogParser:
             elif event_type == "selfdriveState":
                 self._update_selfdrive_state(event.selfdriveState, event_t)
             elif event_type == "carControl":
-                self._update_car_control(event.carControl)
+                self._update_car_control(event.carControl, event_t, valid=event.valid)
             elif event_type == "deviceState":
                 self._update_device_state(event.deviceState)
             elif event_type == "roadCameraState":
@@ -1676,7 +1708,8 @@ class RouteLogParser:
 
         return frames
 
-    def _frame_from_car_state(self, car_state: Any, event_t: float) -> RouteReplayFrame:
+    def _frame_from_car_state(self, car_state: Any, event_t: float, *, display_time: float | None = None,
+                              car_state_valid: bool = True, can_clock_offset: float = 0.) -> RouteReplayFrame:
         speed_mps = max(0.0, safe_float(car_state, "vEgo", 0.0))
         speed_kph = clamp(speed_mps * 3.6, 0.0, MAX_SPEED_KPH)
         self.current_speed_kph = speed_kph
@@ -1696,6 +1729,7 @@ class RouteLogParser:
         self.cruise_kph = self._cruise_kph_from_car_state(car_state)
         cruise_display_state = self._cruise_display_state_from_car_state(car_state, self.cruise_kph)
         gear_text = self._gear_text_from_car_state(car_state)
+        hud_t = event_t if display_time is None else display_time
         car_cruise_gap = self._cruise_gap_from_car_state(car_state)
         if car_cruise_gap is not None:
             self.cruise_gap = car_cruise_gap
@@ -1717,6 +1751,10 @@ class RouteLogParser:
         lane_values = self._lane_values()
         left_signal = bool(safe_get(car_state, "leftBlinker", False))
         right_signal = bool(safe_get(car_state, "rightBlinker", False))
+        lamps = safe_get(car_state, "rearLamps")
+        rear_lamps = None
+        if safe_get(car_state, "canValid", False) and safe_get(lamps, "available", False):
+            rear_lamps = (bool(lamps.leftTurn), bool(lamps.rightTurn), bool(lamps.brake))
         left_blindspot = bool(safe_get(car_state, "leftBlindspot", False))
         right_blindspot = bool(safe_get(car_state, "rightBlindspot", False))
         observed_ego_lane_offset = 0.0
@@ -1744,6 +1782,40 @@ class RouteLogParser:
         if self.recompute_cutins and event_t - self.cutin_detection_t < 0.15:
             detected_vehicles = tuple((*detected_vehicles, *self.cutin_detections))
         radar_points = self._radar_points_from_current_state(event_t)
+        if self.car_fingerprint in CCNC_ICON_PLATFORMS and car_state_valid and safe_get(car_state, "canValid", True):
+            icon_t, icons = self.ccnc_display_icon_t, self.ccnc_display_icons
+            # Live calls this same path with cereal carState alone. Old logs
+            # carry only raw camera-bus frames. A newer empty packet clears all icons.
+            stamp = safe_optional_int(car_state, "stockDisplayIconMonoTime") or 0
+            if stamp > self.typed_icon_stamp:
+                age = safe_optional_int(car_state, "stockDisplayIconAgeMs")
+                self.typed_icon_stamp = stamp
+                stamp_t = stamp / 1e9
+                # On Linux C++ producers can use CLOCK_BOOTTIME whereas Python
+                # services use CLOCK_MONOTONIC. Use the known host offset only
+                # when it agrees better with the age of this incoming packet.
+                if can_clock_offset > .1 and age is not None:
+                    expected_t = event_t - age / 1000.
+                    if abs(stamp_t - can_clock_offset - expected_t) < abs(stamp_t - expected_t):
+                        stamp_t -= can_clock_offset
+                self.typed_icon_t = stamp_t
+                self.typed_icons = tuple(
+                    DisplayIcon(int(v.zone), str(v.kind), int(v.forwardDm) / 10, int(v.lateralDm) / 10)
+                    for v in (safe_get(car_state, "stockDisplayIcons", ()) or ()) if 0 <= int(v.zone) < len(ZONE_LABELS)
+                )
+            if stamp and stamp == self.typed_icon_stamp and self.typed_icon_t >= icon_t:
+                icon_t = self.typed_icon_t
+                age = safe_optional_int(car_state, "stockDisplayIconAgeMs")
+                icons = self.typed_icons if age is not None and 0 <= age <= 100 else ()
+            now = event_t if display_time is None else display_time
+            detected_vehicles, radar_points = classify_targets(detected_vehicles, radar_points, icons, icon_t, now,
+                                                              self.radar_detection_t, self.radar_id_since)
+            detected_vehicles, radar_points = self.vehicle_shapes.update(
+                detected_vehicles, radar_points, icon_t, now, self.radar_detection_t, self.radar_id_since,
+                {"carState": event_t, "CAN 0x162": self.ccnc_corner_message_t, "CAN 0x1ea": self.adrv_corner_message_t},
+            )
+        elif self.vehicle_shapes.tracks:
+            self.vehicle_shapes.clear()
         tpms = tpms_info_from_car_state(car_state)
         ev_mode_valid = bool(safe_get(car_state, "evModeValid", False))
         ev_mode_active = ev_mode_valid and bool(safe_get(car_state, "evModeActive", False))
@@ -1764,6 +1836,7 @@ class RouteLogParser:
 
         return RouteReplayFrame(
             car_fingerprint=self.car_fingerprint,
+            reverse_kinematics=self.reverse_kinematics,
             t=event_t,
             speed_kph=speed_kph,
             accel_mps2=accel_mps2,
@@ -1779,6 +1852,12 @@ class RouteLogParser:
             active_lane_line=self.active_lane_line,
             left_signal=left_signal,
             right_signal=right_signal,
+            rear_lamps=rear_lamps,
+            stock_lanes=self._stock_lanes.read(car_state, valid=car_state_valid and gear_text not in ("P", "R", "N"),
+                                               event_t=event_t, hud_t=hud_t, can_clock_offset=can_clock_offset),
+            stock_turn=stock_turn(car_state, valid=car_state_valid, age=hud_t - event_t,
+                                  path_fresh=0.0 <= hud_t - self._stock_path_t <= .25),
+            assist_activity=self._assist_at(event_t, display_time) if car_state_valid and safe_get(car_state, "canValid", False) else None,
             left_blindspot=left_blindspot,
             right_blindspot=right_blindspot,
             lane_width_m=lane_values["width"],
@@ -1916,7 +1995,7 @@ class RouteLogParser:
         if meta is not None and not self.model_lane_change_seen:
             self._update_lane_change_meta(meta, "drivingModelData")
 
-    def _update_model_v2(self, model: Any, event_t: float) -> None:
+    def _update_model_v2(self, model: Any, event_t: float, *, valid: bool = True) -> None:
         frame_age = safe_optional_int(model, "frameAge")
         self.frame_age = frame_age if frame_age is not None else self.frame_age
         frame_drop_perc = safe_optional_float(model, "frameDropPerc")
@@ -1965,6 +2044,7 @@ class RouteLogParser:
             self.right_road_edge_confidence = road_edge_confidence_from_std(finite_float(road_edge_stds[1]))
 
         model_path = model_path_points_from_model_v2(model)
+        self._stock_path_t = event_t if valid and model_path else -math.inf
         if model_path:
             self.model_path = model_path
             self.model_path_source = "modelV2.position"
@@ -2178,10 +2258,22 @@ class RouteLogParser:
         if cruise_gap is not None:
             self.cruise_gap = cruise_gap
 
-    def _update_car_control(self, car_control: Any) -> None:
+    def _assist_at(self, event_t: float, display_time: float | None) -> tuple[bool, bool] | None:
+        now = event_t if display_time is None else display_time
+        if 0.0 <= now - event_t <= 0.30:
+            for stamp, activity in reversed(self._assist_samples):
+                if stamp <= now:
+                    return activity if now - stamp <= 0.30 else None
+        return None
+
+    def _update_car_control(self, car_control: Any, event_t: float | None = None, *, valid: bool = True) -> None:
         lat_active = safe_get(car_control, "latActive", None)
         if lat_active is not None:
             self.lfa_active = bool(lat_active)
+        long_active = safe_get(car_control, "longActive")
+        if event_t is not None:
+            activity = (bool(lat_active), bool(long_active)) if valid and lat_active is not None and long_active is not None else None
+            self._assist_samples.append((event_t, activity))
 
     def _update_device_state(self, device_state: Any) -> None:
         device_type = safe_get(device_state, "deviceType", None)
@@ -2224,6 +2316,9 @@ class RouteLogParser:
         steer_ratio = safe_optional_float(car_params, "steerRatio")
         if steer_ratio is not None and 1.0 <= steer_ratio <= 40.0:
             self.steer_ratio = steer_ratio
+        self.reverse_kinematics = ((wheelbase_m, steer_ratio)
+                                   if wheelbase_m is not None and 1.5 <= wheelbase_m <= 5.0
+                                   and steer_ratio is not None and 1.0 <= steer_ratio <= 40.0 else None)
         ext_flags = safe_optional_int(car_params, "extFlags")
         if not self.front_radar_only and ext_flags is not None and (ext_flags & CORNER_RADAR_OBJECTS_EXT_FLAGS):
             self.corner_radar_supported = True
@@ -2346,6 +2441,22 @@ class RouteLogParser:
                     radar_track_id=track_id,
                 )
             )
+        if self.car_fingerprint in CCNC_ICON_PLATFORMS:
+            measured_ids = {track_id for lead in (lead_one, safe_get(radar_state, "leadTwo"), *recorded_cutin_leads)
+                            if lead is not None and safe_get(lead, "status", False) and safe_get(lead, "radar", False)
+                            for track_id in (safe_optional_int(lead, "radarTrackId"),)
+                            if track_id is not None and track_id >= 0}
+            previous = {d.radar_track_id: d for d in self.radar_detections}
+            current = {}
+            for d in detections:
+                track_id = d.radar_track_id
+                if track_id not in measured_ids:
+                    continue
+                last = previous.get(track_id)
+                continuous = (last is not None and 0 <= event_t - self.radar_detection_t <= .15 and
+                              abs(d.longitudinal_m - last.longitudinal_m) <= 3. and abs(d.lateral_m - last.lateral_m) <= 1.)
+                current[track_id] = self.radar_id_since.get(track_id, event_t) if continuous else event_t
+            self.radar_id_since = current
         self.radar_detections = tuple(detections)
         self.radar_detection_t = event_t
         if not self.recompute_cutins:
@@ -2379,10 +2490,13 @@ class RouteLogParser:
                     self.cutin_debug_text = "LOG CUT-IN: NO"
 
     def _update_can_detections(self, can_messages: Any, event_t: float, source_service: str = "can") -> None:
-        if self.front_radar_only:
+        k8_icons = self.car_fingerprint in CCNC_ICON_PLATFORMS and source_service == "can"
+        if self.front_radar_only and not k8_icons:
             return
         for can_message in can_messages:
             address = int(safe_get(can_message, "address", -1))
+            if self.front_radar_only and address != CCNC_CORNER_RADAR_ADDRESS:
+                continue
             bus = int(safe_get(can_message, "src", -1))
             if source_service == "can" and bus >= 0x80:
                 continue
@@ -2391,6 +2505,11 @@ class RouteLogParser:
                 for obj in decode_raw_corner_objects(event_t, address, data):
                     raw_key = (obj.group, obj.slot)
                     if raw_corner_object_is_valid(obj):
+                        if k8_icons and self.corner_source == ROUTE_CORNER_SOURCE_RAW:
+                            previous = self.raw_corner_objects.get(raw_key)
+                            continuous = (previous is not None and previous.object_id == obj.object_id and
+                                          0 <= obj.t - previous.t <= .15 and obj.age >= previous.age)
+                            obj = replace(obj, identity_since=previous.identity_since if continuous else obj.t)
                         self.raw_corner_objects[raw_key] = obj
                         self.raw_corner_tracker.update(obj)
                         self.raw_corner_track_t = event_t
@@ -2404,6 +2523,11 @@ class RouteLogParser:
             if len(data) < 24:
                 continue
             corner_values = decode_hyundai_canfd_dbc_message(address, data)
+            if k8_icons and address == CCNC_CORNER_RADAR_ADDRESS and len(data) == 32:
+                self.ccnc_display_icons = raw_display_icons(corner_values)
+                self.ccnc_display_icon_t = event_t
+            if self.front_radar_only:
+                continue
             parsed = parse_corner_radar_message(address, data, corner_values)
             if address == ADRV_CORNER_RADAR_ADDRESS:
                 lane_changing = int(corner_values.get("LANE_CHANGING", 0.0))
@@ -2435,7 +2559,14 @@ class RouteLogParser:
                 allow_legacy_corner_ids=self.car_brand == "hyundai",
             )
             if point is not None and not (self.front_radar_only and point.source == CORNER_OBJECT_SOURCE):
-                points[point.label] = point
+                previous = self.live_track_radar_points.get(point.label)
+                continuous = (previous is not None and previous.valid == point.valid == 1 and
+                              0 <= event_t - self.live_track_radar_t <= .15 and
+                              abs(previous.longitudinal_m - point.longitudinal_m) <= 3. and
+                              abs(previous.lateral_m - point.lateral_m) <= 1.)
+                measured_at = safe_optional_float(track, "measured_at") if isinstance(track, ReconstructedLiveTrack) else None
+                points[point.label] = replace(point, measured_at=event_t if measured_at is None else measured_at,
+                                              identity_since=previous.identity_since if continuous else event_t)
                 if point.source == CORNER_OBJECT_SOURCE:
                     self.corner_radar_tracks_seen = True
         self.live_track_radar_points = points
@@ -3745,6 +3876,7 @@ def frame_to_state(frame: RouteReplayFrame) -> ClusterUiState:
 
     return ClusterUiState(
         car_fingerprint=frame.car_fingerprint,
+        reverse_kinematics=frame.reverse_kinematics,
         speed_kph=frame.speed_kph,
         accel_mps2=frame.accel_mps2,
         steering=frame.steering,
@@ -3758,6 +3890,10 @@ def frame_to_state(frame: RouteReplayFrame) -> ClusterUiState:
         active_lane_line=frame.active_lane_line,
         left_signal=frame.left_signal,
         right_signal=frame.right_signal,
+        rear_lamps=frame.rear_lamps,
+        stock_turn=frame.stock_turn,
+        stock_lanes=frame.stock_lanes,
+        assist_activity=frame.assist_activity,
         left_blindspot=frame.left_blindspot,
         right_blindspot=frame.right_blindspot,
         lane_change=frame.lane_change,
@@ -3951,6 +4087,7 @@ def blend_frames(left: RouteReplayFrame, right: RouteReplayFrame, amount: float)
         lane_change_progress = discrete.lane_change_progress
     return RouteReplayFrame(
         car_fingerprint=discrete.car_fingerprint,
+        reverse_kinematics=discrete.reverse_kinematics,
         t=lerp(left.t, right.t),
         speed_kph=lerp(left.speed_kph, right.speed_kph),
         display_speed_kph=lerp_optional(left.display_speed_kph, right.display_speed_kph),
@@ -3969,6 +4106,10 @@ def blend_frames(left: RouteReplayFrame, right: RouteReplayFrame, amount: float)
         active_lane_line=discrete.active_lane_line,
         left_signal=discrete.left_signal,
         right_signal=discrete.right_signal,
+        rear_lamps=right.rear_lamps if amount >= 1.0 else left.rear_lamps,
+        stock_turn=right.stock_turn if amount >= 1.0 else left.stock_turn,
+        stock_lanes=right.stock_lanes if amount >= 1.0 else left.stock_lanes,
+        assist_activity=right.assist_activity if amount >= 1.0 else left.assist_activity,
         left_blindspot=discrete.left_blindspot,
         right_blindspot=discrete.right_blindspot,
         lane_width_m=lerp(left.lane_width_m, right.lane_width_m),
@@ -4592,6 +4733,41 @@ def parse_corner_radar_message(
 
 
 @cache
+def raw_display_icon_names() -> dict[tuple[str, int], str]:
+    # A standalone replay installation may have the DBC but no native
+    # opendbc module. Read the actual value table, including FF_ALT's cones.
+    root = find_openpilot_root_for_schema(Path(__file__).resolve().parent)
+    dbc = find_opendbc_file(root, "opendbc", "dbc", "generator", "hyundai", "hyundai_canfd.dbc")
+    result = {}
+    if dbc is not None:
+        with open(dbc, encoding="utf-8") as stream:
+            for line in stream:
+                if not line.startswith("VAL_ 354 "):
+                    continue
+                signal = line.split(None, 3)[2]
+                for code, text in re.findall(r'(\d+)\s+"([^"]+)"', line):
+                    kind = text.split()[-1].lower()
+                    if kind in KINDS or kind == "box":
+                        result[signal, int(code)] = kind if kind in KINDS else ""
+    return result
+
+
+def raw_display_icons(values):
+    icons = []
+    names = raw_display_icon_names()
+    for zone, label in enumerate(ZONE_LABELS):
+        if zone < 2:
+            suffix = "_ALT" if zone == 1 else ""
+            code, distance, lateral = ("FF_" + key + suffix for key in ("DETECT", "DISTANCE", "LATERAL"))
+        else:
+            code, distance, lateral = (label + "_" + key for key in ("DETECT", "DETECT_DISTANCE", "DETECT_LATERAL"))
+        kind = names.get((code, int(values.get(code, 0))))
+        if kind is not None:
+            icons.append(DisplayIcon(zone, kind, values.get(distance, 0.), values.get(lateral, 0.)))
+    return tuple(icons)
+
+
+@cache
 def hyundai_canfd_corner_dbc_signals() -> dict[int, dict[str, DbcSignalSpec]]:
     openpilot_root = find_openpilot_root_for_schema(Path(__file__).resolve().parent)
     dbc_path = find_opendbc_file(
@@ -4890,6 +5066,8 @@ def raw_corner_object_to_radar_point(obj: RawCornerObject, ego_speed_kph: float)
         probability=clamp(0.35 + min(obj.quality, 80) / 100.0, 0.35, 0.92),
         valid=1,
         valid_count=obj.age,
+        measured_at=obj.t,
+        identity_since=obj.identity_since,
     )
 
 

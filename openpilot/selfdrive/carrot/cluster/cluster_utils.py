@@ -6,6 +6,12 @@ from cluster_config import (
 )
 
 
+def batch_vertex_functions(rl):
+    """Use native scalar calls for dense batches. Some PyRay builds only expose wrappers."""
+    native = getattr(rl, "raylib", None)
+    return getattr(native, "rlVertex3f", rl.rl_vertex3f), getattr(native, "rlColor4ub", rl.rl_color4ub)
+
+
 def clamp(value: float, low: float, high: float) -> float:
     return max(low, min(high, value))
 

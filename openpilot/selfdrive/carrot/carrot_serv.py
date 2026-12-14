@@ -24,7 +24,8 @@ from openpilot.selfdrive.carrot.signal_road_policy import ROAD_TIMEOUT, navi_mot
 from openpilot.selfdrive.carrot.carrot_navi_control import CarrotNaviControl, parse_carrot_navi_control
 from openpilot.selfdrive.carrot.vehicle_navi_guidance import VehicleNaviGuidance
 from openpilot.selfdrive.carrot.vehicle_navi_atc import (
-  VehicleNaviAtc, OBSTACLE_DECEL_LEAD_SEC, atc_city_turn_speed as atc_city_turn_speed, curve_speed_for_radius as curve_speed_for_radius,
+  StockTurnResumeGuard, VehicleNaviAtc, OBSTACLE_DECEL_LEAD_SEC, atc_city_turn_speed as atc_city_turn_speed,
+  curve_speed_for_radius as curve_speed_for_radius,
 )
 from openpilot.selfdrive.navigation.vehicle_navi_route import read_ramp_status, read_turn_status
 
@@ -213,6 +214,8 @@ class CarrotServ(VehicleNaviGuidance, VehicleNaviAtc):
     self.xDistToTurnNext = 0
     self.vehicleNaviRouteDrive = False
     self.vehicle_navi_tbt_active = False
+    self.last_atc_from_stock = False
+    self.stock_turn_resume = StockTurnResumeGuard()
     self.vehicle_navi_guidance = None
     self.vehicle_navi_tbt_display_type = 0
     self.vehicle_navi_tbt_hold = None
@@ -328,6 +331,7 @@ class CarrotServ(VehicleNaviGuidance, VehicleNaviAtc):
     self.autoTurnControlTurnEnd = self.params.get_int("AutoTurnControlTurnEnd")
     self.vehicleNaviAtcSeparateSettings = self._get_bool_param("VehicleNaviAtcSeparateSettings", False)
     self.vehicleNaviAtcMode = self._get_int_param("VehicleNaviAtcMode", 0)
+    self.vehicleNaviAtcRequireLongActive = self._get_bool_param("VehicleNaviAtcRequireLongActive", False)
     pre_lane_param = "VehicleNaviAtcPreLaneChange" if self.vehicleNaviAtcSeparateSettings else "AtcPreLaneChange"
     self.stock_city_pre_lane = self._get_bool_param(pre_lane_param, False)
     self.vehicleNaviAtcTurnSpeed = self._get_int_param("VehicleNaviAtcTurnSpeed", 20)
@@ -544,6 +548,10 @@ class CarrotServ(VehicleNaviGuidance, VehicleNaviAtc):
       return 0.0
 
     raw_dist = float(getattr(CS, "speedBumpDistance", 0.0))
+    if getattr(CS, "speedBumpRouteManaged", False):
+      # Never extend a route cancellation with the independent 0x093 dropout timer.
+      self._clear_vehicle_bump_hold()
+      return raw_dist
     v_ego = float(getattr(CS, "vEgo", 0.0))
     v_cruise = float(getattr(CS, "vCruise", 0.0))
     gas_pressed = bool(getattr(CS, "gasPressed", False))
@@ -1591,10 +1599,20 @@ class CarrotServ(VehicleNaviGuidance, VehicleNaviAtc):
       pass
 
     atc_mode = self.vehicleNaviAtcMode if self._use_vehicle_navi_atc_settings() else self.autoTurnControl
+    # Indicator holds can outlive the last TBT packet. Keep its source until another owner takes over.
+    if self.vehicle_navi_tbt_active or self.xTurnInfo >= 0 or self.external_navigation_active:
+      self.last_atc_from_stock = self.vehicle_navi_tbt_active
+    requires_long = self.vehicleNaviAtcRequireLongActive and self.last_atc_from_stock
+    now = time.monotonic()
+    long_active = (requires_long and sm.valid.get('carControl', False) and sm.alive.get('carControl', False) and
+                   0 <= now - sm.recv_time['carControl'] < .35 and sm['carControl'].longActive and
+                   sm.valid.get('carState', False) and sm.alive.get('carState', False) and not sm['carState'].brakePressed)
+    nav_blocked = self.stock_turn_resume.blocked(
+      now, requires_long, long_active, self.xTurnInfo, self.xDistToTurn, sm['carState'].steeringAngleDeg if long_active else 0.)
     if atc_mode not in [2, 3]:    # auto turn speed control
       atc_desired = atc_desired_next = 250
 
-    if atc_mode not in [1, 2]:    # auto turn control
+    if atc_mode not in [1, 2] or nav_blocked:
       self.atcType = "none"
 
 
@@ -1713,8 +1731,11 @@ class CarrotServ(VehicleNaviGuidance, VehicleNaviAtc):
     _rmta_cam_state = "H" if _rmta_hard_clear else ("P" if _rmta_cam_pause else "0")
     if (self.k8RmtAAutoOvertake or self.k8KeepRightLane1Return) and (self._rmta_cam_state_last != _rmta_cam_state or (_rmta_now - self._rmta_cam_state_ts) >= 0.4):
       try:
-        with open("/dev/shm/rmta_overtake_cam_state", "w", encoding="ascii") as _fp:
+        _cam_p = "/dev/shm/rmta_overtake_cam_state"
+        _cam_tmp = f"{_cam_p}.{os.getpid()}.tmp"
+        with open(_cam_tmp, "w", encoding="ascii") as _fp:
           _fp.write(_rmta_cam_state)
+        os.replace(_cam_tmp, _cam_p)
         self._rmta_cam_state_last = _rmta_cam_state
         self._rmta_cam_state_ts = _rmta_now
       except OSError:
@@ -1727,8 +1748,8 @@ class CarrotServ(VehicleNaviGuidance, VehicleNaviAtc):
         _st = os.stat(_ot_p)
         if 0.0 <= (time.time() - _st.st_mtime) <= self._rmta_cfg.shm_ot_ttl_s:
           if _st.st_mtime_ns != self._rmta_ot_shm_mtime_ns:
-            with open(_ot_p, "r", encoding="ascii") as _fp:
-              self._rmta_ot_shm_val = (_fp.read(1) == "1")
+            with open(_ot_p, "rb") as _fp:
+              self._rmta_ot_shm_val = (_fp.read(1) == b"1")
             self._rmta_ot_shm_mtime_ns = _st.st_mtime_ns
           _rmta_ot_active = self._rmta_ot_shm_val
       except OSError:
@@ -1774,6 +1795,8 @@ class CarrotServ(VehicleNaviGuidance, VehicleNaviAtc):
     msg.carrotMan.xTurnCountDown = int(left_tbt_sec)
     msg.carrotMan.atcType = self.atcType
     msg.carrotMan.vehicleNaviAtcActive = self.vehicle_navi_tbt_active
+    msg.carrotMan.vehicleNaviAtcRequiresLong = requires_long
+    msg.carrotMan.vehicleNaviAtcBlocked = nav_blocked
     msg.carrotMan.vTurnSpeed = int(vturn_speed)
     msg.carrotMan.szPosRoadName = f"{self.szPosRoadName} {self.debugText}".strip()
     msg.carrotMan.szTBTMainText = self.szTBTMainText

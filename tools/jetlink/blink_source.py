@@ -8,11 +8,13 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from openpilot.common.atc_params import right_lane_change_distance
+from openpilot.common.tbt_signal import navigation_allowed
 from openpilot.selfdrive.carrot.signal_road_policy import signal_detection_suspended as confirmed_highway
 from blink_protocol import LIMIT, encode, finite, fresh
 from blink_policy import Policy, AutomaticSignals
 from blink_voice import VoiceLaneSignal
 from openpilot.selfdrive.controls.lib.desire_lib.assistant_lane import ROOT as ASSISTANT_LANE_ROOT
+from blink_city_turn import CityTurnLead
 from blink_tbt import TbtBlinker, right_front_clear
 from blink_turn_location import observations as turn_observations, navigation_cancelled
 from blink_boundary import BoundaryEvents, vehicle_allowed as boundary_vehicle_allowed
@@ -112,6 +114,7 @@ def main(fd, ble=False, kick=False):
   policy, params = Policy(), Params()
   automatic = AutomaticSignals()
   city = CityLaneSignal()
+  turn_lead = CityTurnLead()
   voice, voice_tap = VoiceLaneSignal(), ObservationFeedback()
   tbt = TbtBlinker()
   boundary = BoundaryEvents(read_json(RUNTIME/'boundary-indicator.json', {}))
@@ -169,13 +172,16 @@ def main(fd, ble=False, kick=False):
     auto_valid = not auto_paused and auto_fresh and ok and automatic_control_allowed(
       cs, sm['carControl'], sm['selfdriveState'], params.get_bool('AlwaysLateral'), automatic.direction is not None)
     auto_valid = auto_valid and not navigation_cancelled(sm, now)
+    # TBT add-on reads direction/distance even when atcType is suppressed. Check the live
+    # control state here too so an outstanding stock request cannot renew an indicator.
+    nav_allowed = auto_fresh and navigation_allowed(sm['carrotMan'], cs, ok and sm['carControl'].longActive)
     auto = None
     if auto_fresh:
       meta, ss = sm['modelV2'].meta, sm['selfdriveState']
       position, target = turn_observations(sm, now)
       lane = (str(meta.autoTurnSignal) if meta.autoTurnSignalLaneChange and sm['carControl'].latActive and
               not getattr(meta, 'cityLaneSignalRequestMonoTime', 0) else None)
-      auto = automatic.update(now, mode, auto_valid,
+      auto = automatic.update(now, mode, auto_valid and nav_allowed,
                               ss.atcTurnStartMonoTime / 1e9, str(ss.atcTurnDirection), sm['carrotMan'].atcType,
                               str(meta.desire), lane,
                               speed=cs.vEgo, angle=cs.steeringAngleDeg, heading=turn_heading(sm, now),
@@ -192,10 +198,10 @@ def main(fd, ble=False, kick=False):
                           params.get_bool('VehicleNaviAtcSeparateSettings'))
     atc_mode = params.get_int('VehicleNaviAtcMode' if stock_atc_settings else 'AutoTurnControl')
     tbt_distance = right_lane_change_distance(params, highway=confirmed_highway(sm, now), stock_navi=stock_atc_settings)
-    tbt_enabled = mode == 2 and atc_mode in (1, 2) and tbt_distance > 0
+    tbt_enabled = nav_allowed and mode == 2 and atc_mode in (1, 2) and tbt_distance > 0
     if kick:
       pre_lane = params.get_bool('VehicleNaviAtcPreLaneChange' if stock_atc_settings else 'AtcPreLaneChange')
-      native_city = mode == 2 and atc_mode in (1, 2) and auto_fresh and not params.get_bool('CanfdBlinkerControl')
+      native_city = nav_allowed and mode == 2 and atc_mode in (1, 2) and auto_fresh and not params.get_bool('CanfdBlinkerControl')
       city_side = city_signal_direction(cs, sm['carrotMan'], pre_lane) if native_city else 0
       meta = sm['modelV2'].meta if auto_fresh else None
       requested = getattr(meta, 'cityLaneSignalRequestMonoTime', 0)
@@ -254,6 +260,15 @@ def main(fd, ble=False, kick=False):
       busy=(auto is not None or bool(commands) or not peer_fresh or feedback.get('state') == 'driver_override'))
     if voice_auto:
       auto = voice_auto
+    # Lowest priority, Kick only. Never synthesize an ATC cue, lane permission or model input.
+    if kick:
+      advance = turn_lead.update(now, params, cs, sm['carrotMan'] if auto_fresh else None, meta, travelled,
+        allowed=(auto_valid and nav_allowed and mode in (1, 2) and atc_mode in (1, 2) and not commands and
+                 not auto and not params.get_bool('CanfdBlinkerControl') and fresh(sm.recv_time['carrotMan'], now, .35) and
+                 peer_fresh and feedback.get('state') != 'driver_override' and turn_heading(sm, now) is not None),
+        hold=policy.hold, peer_ready=feedback.get('state') == 'ready' and not feedback.get('accepted_id'))
+      if advance is not None:
+        auto = advance
     local_observation = (auto is not None and auto[0] == 'observation') or (auto is None and (policy.hold is None or policy.hold['source'] == 'observation'))
     policy_valid = (not auto_paused and ok and model_fresh) if local_observation else auto_valid
     commands, hold = policy.update(now, mode, ok, commands, cs.vEgo, cs.steeringAngleDeg,
@@ -330,6 +345,9 @@ def main(fd, ble=False, kick=False):
               not (cc.enabled or cc.latActive or cc.longActive or ss.enabled or ss.active))
         commands = [trial] if ok and isinstance(trial, dict) and trial.get('id')==last_trial and fresh(trial.get('time'),now) else []
         hold = None
+    # Tag this precise lease, never a Bluetooth/voice command or an observed manual maneuver.
+    stock_hold = (kick and auto_fresh and hold and not voice_hold and hold['source'] in ('lane', 'turn', 'tbt_display') and
+                  getattr(sm['carrotMan'], 'vehicleNaviAtcRequiresLong', False))
     submitted = False
     try:
       sock.send(encode({'stamp': now, 'ok': bool(ok), 'events': commands, 'hold': wire_hold(hold), 'devices':devices,
@@ -342,6 +360,7 @@ def main(fd, ble=False, kick=False):
                         # observation holds remain isolated even with source=lane.
                         'tbt_lane_request': (hold['id'] if kick and hold and not voice_hold and
                           tbt_auto == ('lane', 'right') and hold['source'] == 'lane' and hold['direction'] == 'right' else None),
+                        'long_required_id': hold['id'] if stock_hold else None,
                         'indicator_origin':hold['source'] if hold else None}))
       submitted = True
     except BlockingIOError:

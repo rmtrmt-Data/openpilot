@@ -325,6 +325,48 @@ struct CarState {
 
   stockLaneGeometry @142 :StockLaneGeometry;
 
+  stockDisplayIconMonoTime @143 :UInt64; # receive time of the stock display objects; zero when unavailable
+  stockDisplayIconAgeMs @144 :UInt16;
+  stockDisplayIcons @145 :List(StockDisplayIcon);
+  rearLamps @146 :RearLamps; # fresh physical lamp phases for the external display
+  vehicleNaviTurnAngle @147 :Float32; # selected city turn for advance indication, deg (-left / +right), 0 if unavailable or obscured
+  speedBumpRouteManaged @148 :Bool; # receiver owns distance continuity, zero cancels immediately
+
+  stockMapLaneCount @149 :UInt8; # display-only fresh map count, independent of lane position; 0 unknown
+  stockDisplayFork @150 :StockDisplayFork; # optional schematic for the cluster, never a driving instruction
+
+  struct StockDisplayFork {
+    distanceM @0 :Float32;
+    selectedDeg @1 :Float32; # relative heading, positive right
+    otherDeg @2 :Float32;
+    selectedCurve @3 :List(Int16); # signed curvature (+right), 1e-5/m at 0,10,...,90 m from split
+    otherCurve @4 :List(Int16);
+  }
+
+  struct RearLamps {
+    available @0 :Bool;
+    leftTurn @1 :Bool;
+    rightTurn @2 :Bool;
+    brake @3 :Bool;
+  }
+
+  struct StockDisplayIcon @0xa138f27131867c06 {
+    zone @0 :UInt8; # 0 front, 1 alternate front, 2 left front, 3 right front, 4 left rear, 5 right rear
+    code @1 :UInt8; # stock icon code, including colour
+    forwardDm @2 :UInt16; # longitudinal magnitude in decimetres; zone supplies the direction
+    lateralDm @3 :UInt16;
+    kind @4 :Kind;
+    enum Kind @0x917223a0f866de13 {
+      unknown @0;
+      car @1;
+      truck @2;
+      person @3;
+      bicycle @4;
+      motorcycle @5;
+      cone @6;
+    }
+  }
+
   struct StockLaneGeometry {
     receivedMonoTime @0 :UInt64; # exact CAN observation in boot nanoseconds, zero if missing or stale
     leftValid @1 :Bool;

@@ -1,9 +1,10 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Literal
 
 from cluster_config import DEFAULT_LANE_WIDTH_M, WHITE
+from cluster_stock_guidance import StockLanes, StockTurn
 
 CruiseDisplayState = Literal["off", "paused", "engaged"]
 GitBranchStatusState = Literal["ok", "pull", "missing", "unknown"]
@@ -301,6 +302,7 @@ class DetectedVehicle:
     x_std_m: float | None = None
     y_std_m: float | None = None
     radar_track_id: int | None = None
+    object_kind: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -319,6 +321,9 @@ class RadarPoint:
     in_my_lane: int | None = None
     motion_consistent: bool | None = None
     promotion_held: bool = False
+    object_kind: str = ""
+    measured_at: float | None = field(default=None, compare=False)
+    identity_since: float | None = field(default=None, compare=False)
 
 
 RADAR_ZERO_POSITION_EPS_M = 1e-3
@@ -363,6 +368,14 @@ class ClusterAlert:
 
 
 @dataclass(frozen=True, slots=True)
+class LeadStartSample:
+    track_id: int
+    time_s: float
+    distance_m: float
+    relative_speed_mps: float
+
+
+@dataclass(frozen=True, slots=True)
 class ClusterUiState:
     speed_kph: float
     accel_mps2: float
@@ -394,6 +407,7 @@ class ClusterUiState:
     lanes: tuple[LaneMarking, ...]
     onroad: bool = False
     car_fingerprint: str = ""
+    reverse_kinematics: tuple[float, float] | None = None  # measured configuration: wheelbase in metres, steering ratio
     active_lane_line: bool | None = None
     camera_view_mode: int = 0
     extra_left_lane_visible: bool = False
@@ -515,6 +529,12 @@ class ClusterUiState:
     recorded_cutin_active: bool = False
     recorded_cutin_sound: bool = False
     alert: ClusterAlert | None = None
+    rear_lamps: tuple[bool, bool, bool] | None = None
+    lead_start_sample: LeadStartSample | None = None
+    blindspot_data_valid: bool = True
+    assist_activity: tuple[bool, bool] | None = None  # fresh carControl (latActive, longActive)
+    stock_turn: StockTurn | None = None
+    stock_lanes: StockLanes | None = None
 
 
 @dataclass(frozen=True, slots=True)

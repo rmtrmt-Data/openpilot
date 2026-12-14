@@ -17,7 +17,7 @@ from openpilot.selfdrive.carrot.carrot_man_input import get_carrot_man
 from openpilot.selfdrive.selfdrived.vehicle_faults import inhibit_faulted_controls
 from opendbc.car.vehicle_model import VehicleModel
 from opendbc.car.interfaces import CarInterfaceBase
-from openpilot.selfdrive.controls.lib.drive_helpers import clip_curvature, get_lag_adjusted_curvature, laneless_curvature_smooth_tau
+from openpilot.selfdrive.controls.lib.drive_helpers import clip_curvature, get_lag_adjusted_curvature, laneless_curvature_smooth_tau, read_lat_accel_limits
 from openpilot.selfdrive.controls.lib.lane_boundary_clamp import LaneBoundaryClamp, clamp_maneuver_active
 from openpilot.selfdrive.controls.lib.lane_boundary_profiles import ClampProfile, VEHICLE_PROFILES
 from openpilot.selfdrive.controls.lib.latcontrol import MIN_LATERAL_CONTROL_SPEED
@@ -39,7 +39,7 @@ def control_fixture(*, fingerprint='', clamp_enabled=False, clock=time):
         'MIN_LATERAL_CONTROL_SPEED': MIN_LATERAL_CONTROL_SPEED, 'LaneChangeState': log.LaneChangeState,
         'LaneChangeDirection': log.LaneChangeDirection, 'ACTUATOR_FIELDS': tuple(car.CarControl.Actuators.schema.fields),
         'clip_curvature': clip_curvature, 'get_lag_adjusted_curvature': get_lag_adjusted_curvature,
-        'laneless_curvature_smooth_tau': laneless_curvature_smooth_tau,
+        'laneless_curvature_smooth_tau': laneless_curvature_smooth_tau, 'read_lat_accel_limits': read_lat_accel_limits,
         'time': clock, 'get_carrot_man': get_carrot_man, 'clamp_maneuver_active': clamp_maneuver_active,
         'resolve_vehicle_model_steer_ratio': resolve_vehicle_model_steer_ratio,
         'lateral_vehicle_parameters': lateral_vehicle_parameters,
@@ -70,7 +70,8 @@ def control_fixture(*, fingerprint='', clamp_enabled=False, clock=time):
   sm['carState'].gearShifter = 'drive'
   sm['carState'].latEnabled = True
   settings = {'AlwaysLateral': True, 'SteerRatioRate': 88, 'CustomSR': 0, 'LatSmoothSec': 13, 'ClampEnable': clamp_enabled}
-  params = NS(get=settings.get, get_float=lambda k: float(settings.get(k, 0)), get_int=lambda k: int(settings.get(k, 0)),
+  params = NS(get=lambda key, default=None, **kw: settings.get(key, default),
+              get_float=lambda k: float(settings.get(k, 0)), get_int=lambda k: int(settings.get(k, 0)),
               get_bool=lambda k: bool(settings.get(k, False)))
   control = NS(CP=cp, CI=ci, sm=sm, params=params, VM=VehicleModel(cp), LaC=LatControlTorque(cp, ci),
                LoC=NS(reset=lambda: None, update=lambda *args: (0.0, 0.0, 0.0), long_control_state='off'),
@@ -168,6 +169,27 @@ def test_lane_tuning_reads_only_when_used_and_remains_live(active, lane, points,
     for key in ('LatSmoothSec', 'SteerActuatorDelay'):
       assert reads.count(key) == int(active and lane and points)
     assert 'SteerRatioRate' in reads and 'CustomSR' in reads
+
+
+def test_live_curvature_limits_keep_defaults_and_follow_settings():
+  values = {}
+  params = NS(get=lambda k, *, return_default: values.get(k))
+  defaults = read_lat_accel_limits(params)
+  assert defaults == (4.5, 3., 5.)
+  for v in (4., 80 / 3.6, 100 / 3.6, 120 / 3.6, 40.):
+    assert clip_curvature(v, .01, .05, .01) == clip_curvature(v, .01, .05, .01, *defaults)
+  values.update(LatAccelMaxLow=40, LatAccelMaxHigh=20, LatJerkMax=30)
+  limits = read_lat_accel_limits(params)
+  assert limits == (4., 2., 3.)
+  for kph, expected in ((80., 4.), (100., 3.), (120., 2.)):
+    speed = kph / 3.6
+    for side in (-1., 1.):
+      result, limited = clip_curvature(speed, side * .05, side * .05, 0., *limits)
+      assert limited
+      assert result * speed ** 2 == pytest.approx(side * expected)
+  assert clip_curvature(10., 0., .1, 0., *limits)[0] == pytest.approx(3. * DT_CTRL / 100.)
+  values.update(LatAccelMaxLow=math.nan, LatAccelMaxHigh=math.inf, LatJerkMax='bad')
+  assert read_lat_accel_limits(params) == defaults
 
 
 def test_laneless_low_speed_smooth_tau_damps_straight_wobble_only():

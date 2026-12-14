@@ -4,7 +4,7 @@ from unittest.mock import Mock
 import pytest
 
 from opendbc.can import CANPacker
-from opendbc.car import interfaces, structs
+from opendbc.car import Bus, interfaces, structs
 from opendbc.car.hyundai import carstate, hyundaicanfd
 from opendbc.car.hyundai.interface import CarInterface
 from opendbc.car.hyundai.values import CAR, HyundaiFlags
@@ -155,3 +155,65 @@ def test_shape_heading_curvature_sign_saturation_and_position_only_fallback(monk
   geom_pos = ci_pos.update([(STAMP, [f_pos])]).stockLaneGeometry
   assert geom_pos.leftValid and geom_pos.rightValid
   assert not geom_pos.leftShapeValid and not geom_pos.rightShapeValid
+
+
+@pytest.mark.parametrize("vehicle,hda2,panda_count", [
+  (CAR.KIA_K8_HEV_PE, False, 1), (CAR.KIA_K8_HEV_PE, True, 2), (CAR.KIA_K8_HEV_1ST_GEN, False, 1)])
+def test_display_lamps_follow_physical_bus_and_expire(monkeypatch, vehicle, hda2, panda_count):
+  ci = vehicle_interface(monkeypatch, vehicle, hda2, panda_count)
+  bus = (panda_count - 1) * 4
+  packer = CANPacker(ci.can_parsers[Bus.pt].dbc_name)
+  t0 = 1_000_000_000
+  def packet(msg, values, src):
+    return packer.make_can_msg(msg, src, values)
+
+  def lamps(ms, frames):
+    state = ci.update([(t0 + ms * 1_000_000, frames)])
+    l = state.rearLamps
+    return l.available, l.leftTurn, l.rightTurn, l.brake
+
+  hazard = {"LEFT_LAMP_ALT": 1, "RIGHT_LAMP": 1}
+  braking = {"DISPLAY_STOP_LAMP": 1, "DISPLAY_STOP_LAMP_CONFIRM": 1}
+  assert lamps(0, [packet("BLINKERS", hazard, bus + 2)]) == (False,) * 4
+  on = lamps(10, [packet("BLINKERS", hazard, bus), packet("BRAKE_LIGHT_412", braking, bus)])
+  if vehicle != CAR.KIA_K8_HEV_PE:
+    assert on == (False,) * 4
+    return
+  assert on == (True,) * 4
+  assert lamps(30, [packet("BLINKERS", {}, bus)]) == (True, False, False, True)
+  assert lamps(40, [packet("BRAKE_LIGHT_412", {"STOP_LAMP": 1, "DISPLAY_STOP_LAMP": 1}, bus)]) == (True, False, False, False)
+  assert lamps(541, []) == (False,) * 4
+
+
+@pytest.mark.parametrize("vehicle,pandas", [(CAR.KIA_K8_HEV_PE, 1), (CAR.KIA_K8_HEV_PE, 2), (CAR.KIA_K8_HEV_1ST_GEN, 1)])
+def test_display_icons_bus_class_distance_expiry_and_clear(monkeypatch, vehicle, pandas):
+  ci = vehicle_interface(monkeypatch, vehicle, True, pandas)
+  bus = 2 + (pandas - 1) * 4
+  packer = CANPacker(ci.can_parsers[Bus.pt].dbc_name)
+  def icon(counter, src, code):
+    return packer.make_can_msg("CCNC_0x162", src, {"COUNTER": counter, "RF_DETECT": code,
+                               "RF_DETECT_DISTANCE": 13.2, "RF_DETECT_LATERAL": 2.9})
+  def update(ms, frames):
+    return ci.update([(STAMP + ms * 1_000_000, frames)])
+  assert not update(0, [icon(1, bus - 2, 5)]).stockDisplayIcons
+  state = update(5, [icon(2, bus, 5)])
+  if vehicle == CAR.KIA_K8_HEV_1ST_GEN:
+    assert not state.stockDisplayIcons and state.stockDisplayIconMonoTime == 0
+    return
+  assert [(v.zone, str(v.kind), v.forwardDm, v.lateralDm) for v in state.stockDisplayIcons] == [(3, "truck", 132, 29)]
+  assert update(11, []).stockDisplayIconAgeMs == 6
+  assert not update(106, []).stockDisplayIcons
+  assert update(120, [icon(3, bus, 5)]).stockDisplayIcons
+  clear = update(140, [icon(4, bus, 0)])
+  assert clear.stockDisplayIconMonoTime > 0 and not clear.stockDisplayIcons
+
+
+def test_display_count_is_available_without_a_current_lane(monkeypatch):
+  ci = vehicle_interface(monkeypatch, CAR.KIA_K8_HEV_PE, True)
+  pt = ci.can_parsers[Bus.pt].bus
+  pos = (0x4B4, bytes([0] * 6 + [3 << 2, 0]), pt)
+  cam = (0x1EA, bytes([255] * 32), 2)
+  result = ci.update([STAMP, [pos, cam]])
+  assert result.stockMapLaneCount == 3
+  assert (result.vehicleNaviCurrentLane, result.vehicleNaviLaneCount) == (0, 0)
+  assert ci.update([STAMP + 1_100_000_000, [cam]]).stockMapLaneCount == 0

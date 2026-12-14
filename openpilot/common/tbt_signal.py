@@ -2,6 +2,12 @@
 import math
 
 
+def navigation_allowed(nav, cs, long_active):
+  """The source can veto a maneuver. Consumers must also check their newer control sample."""
+  return not getattr(nav, 'vehicleNaviAtcBlocked', False) and (
+    not getattr(nav, 'vehicleNaviAtcRequiresLong', False) or (long_active and not getattr(cs, 'brakePressed', False)))
+
+
 def lane_request(journal, now):
   stamp = journal.get('time')
   request = journal.get('tbt_lane_request')

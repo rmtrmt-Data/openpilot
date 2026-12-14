@@ -32,7 +32,8 @@ def drive(monkeypatch):
     for _ in range(n):
       state.now += 0.05
       cs.laneLineInfoMonoTime = int((state.now - (1.0 if state.stale_line else 0.01)) * 1e9)
-      helper.update(cs, md, state.lateral, probability, nav, radar, atc_valid=state.valid, indicator_valid=state.indicator_valid)
+      helper.update(cs, md, state.lateral, probability, nav, radar, atc_valid=state.valid, indicator_valid=state.indicator_valid,
+                    long_active=getattr(state, 'long_active', False))
     return helper.lane_change_state
 
   monkeypatch.setattr('openpilot.selfdrive.controls.lib.desire_helper.time.monotonic', lambda: state.now)
@@ -382,8 +383,10 @@ def city_light(d, side, request):
 
 @pytest.mark.parametrize(('speed', 'wait_ticks'), [(20., 39), (10., 59)])
 @pytest.mark.parametrize(('atc_type', 'side'), [('atc right', 2), ('turn left prepare', 1)])
-def test_city_waits_for_its_actual_lamp_time_and_distance(city_drive, speed, wait_ticks, atc_type, side):
+@pytest.mark.parametrize('require_long', [False, True])
+def test_city_waits_for_its_actual_lamp_time_and_distance(city_drive, speed, wait_ticks, atc_type, side, require_long):
   d = city_drive
+  d.nav.vehicleNaviAtcRequiresLong = d.long_active = require_long
   d.cs.vEgo = speed
   d.nav.atcType, d.nav.xTurnInfo = atc_type, side
   request = city_request(d, side)
@@ -396,6 +399,46 @@ def test_city_waits_for_its_actual_lamp_time_and_distance(city_drive, speed, wai
   assert d.step(3) == LCS.laneChangeStarting
   assert d.h.city_lane_signal.request_ns == 0 and d.h.auto_turn_signal == side
   assert d.h.auto_turn_signal_lane_change
+
+
+@pytest.mark.parametrize("side,torque", [(1, 1.), (2, -1.)])
+def test_city_steering_effort_without_stalk_or_pre_signal_cannot_start(city_drive, side, torque):
+  d = city_drive
+  d.nav.atcType, d.nav.xTurnInfo = ('atc left' if side == 1 else 'atc right'), side
+  d.cs.leftLaneLine = d.cs.rightLaneLine = 11
+  d.step(10)
+  d.cs.steeringPressed, d.cs.steeringTorque = True, torque
+  for line in (11, 10):
+    d.cs.leftLaneLine = d.cs.rightLaneLine = line
+    for _ in range(20):
+      assert d.step() != LCS.laneChangeStarting
+      assert not d.h.city_lane_signal.request_ns
+
+
+@pytest.mark.parametrize('veto', ['brake', 'source'])
+def test_city_brake_or_source_veto_revokes_fresh_signal(city_drive, veto):
+  d = city_drive
+  d.nav.vehicleNaviAtcRequiresLong = d.long_active = True
+  city_light(d, 2, city_request(d, 2))
+  assert d.step(5) == LCS.preLaneChange
+  d.cs.brakePressed = veto == 'brake'
+  d.nav.vehicleNaviAtcBlocked = veto == 'source'
+  assert d.step() == LCS.off
+  assert not d.h.city_lane_signal.request_ns and not d.h.auto_turn_signal
+
+
+def test_stock_prepare_requires_long_control_even_with_earlier_atc_message(city_drive):
+  d = city_drive
+  d.nav.vehicleNaviAtcRequiresLong = True
+  assert d.step(30) == LCS.off and not d.h.city_lane_signal.request_ns
+  d.long_active = True
+  req = city_request(d, 2)
+  city_light(d, 2, req)
+  d.long_active = False
+  assert d.step(10) == LCS.off and not d.h.city_lane_signal.request_ns
+  assert d.h.auto_turn_signal == 0
+  d.cs.blinkerLever = d.cs.turnSignalDriverDirection = 2
+  assert d.step() == LCS.preLaneChange and d.h.driver_blinker_state == 2
 
 
 def test_city_can_indicate_while_waiting_for_front_gap(city_drive):
@@ -524,6 +567,41 @@ def obscured_city_lane(city_drive, monkeypatch):
 
   monkeypatch.setattr(d.h, '_process_sides', process)
   return d, observed
+
+
+@pytest.mark.parametrize('loss', ['recover', 'long', 'narrow', 'geometry', 'bsd', 'solid', 'nan'])
+def test_city_width_dip_only_preserves_a_lit_signal(obscured_city_lane, loss):
+  d, observed = obscured_city_lane
+  observed.width, observed.traffic = True, False
+  req = city_request(d, 2)
+  city_light(d, 2, req)
+  assert d.step(39) == LCS.preLaneChange
+  observed.width = False
+  d.md.laneLines[3].y = [4.2] * 33
+  d.h.right.lane_width_queue.clear()
+  d.h.right.lane_width_sum = 0.
+  if loss == 'narrow':
+    d.md.laneLines[3].y = [3.9] * 33
+  elif loss == 'nan':
+    d.h.right.lane_width_sum = float('nan')
+  elif loss == 'geometry':
+    observed.geometry = False
+  elif loss == 'bsd':
+    d.cs.rightBlindspotOem = True
+  elif loss == 'solid':
+    d.cs.rightLaneLine = 11
+  if loss in ('recover', 'long'):
+    for _ in range(5):
+      assert d.step() == LCS.preLaneChange and d.h.city_lane_signal.request_ns == req
+    if loss == 'recover':
+      observed.width = True
+      d.md.laneLines[3].y = [5.4] * 33
+      assert d.step(3) == LCS.laneChangeStarting
+      return
+    d.step(5)
+  else:
+    d.step()
+  assert d.h.city_lane_signal.request_ns == 0 and d.h.lane_change_state == LCS.off
 
 
 def test_obscured_lane_requires_fresh_evidence_and_never_grants_steering(obscured_city_lane):

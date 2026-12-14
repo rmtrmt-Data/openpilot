@@ -2,8 +2,58 @@
 set -euo pipefail
 
 echo "=========================================="
-echo "  navi-rmtA 1l 6-Layer Verification Suite"
+echo "  navi-rmtA 1u 6-Layer Verification Suite"
 echo "=========================================="
+
+
+REQUIRED_UPSTREAM_SHA="9c5bdfea80316dbdc9cc0ed8816195665de7eb27"
+
+# Layer 0: Repo-root, CRLF/BOM, conflict markers & upstream ancestor guard
+echo "[Layer 0] Repo-root, CRLF/BOM, conflict markers & upstream sync check..."
+if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  TOPLEVEL="$(git rev-parse --show-toplevel)"
+  if [[ "$(pwd -P)" != "$(cd "$TOPLEVEL" && pwd -P)" ]]; then
+    echo "FAIL: verify_rmtA.sh must be run from Git repo root ($TOPLEVEL), not $(pwd -P)!" >&2
+    exit 1
+  fi
+  if [[ -f SConstruct ]]; then
+    ANCESTOR_OK=0
+    if git merge-base --is-ancestor "$REQUIRED_UPSTREAM_SHA" HEAD 2>/dev/null; then
+      ANCESTOR_OK=1
+    elif [[ -f .git/MERGE_HEAD ]] && git merge-base --is-ancestor "$REQUIRED_UPSTREAM_SHA" MERGE_HEAD 2>/dev/null; then
+      ANCESTOR_OK=1
+    fi
+    if [[ "$ANCESTOR_OK" != "1" ]]; then
+      echo "FAIL: Upstream commit $REQUIRED_UPSTREAM_SHA is NOT merged into HEAD/MERGE_HEAD! Run 'git merge upstream/navi' first." >&2
+      exit 1
+    fi
+    echo "  PASS: Upstream ancestor $REQUIRED_UPSTREAM_SHA verified in repo root."
+  fi
+fi
+
+python3 - << 'PYEOF'
+import pathlib, re
+
+patch_files = [
+  "openpilot/common/params_keys.h",
+  "openpilot/selfdrive/carrot/carrot_serv.py",
+  "openpilot/selfdrive/carrot_settings.json",
+  "openpilot/selfdrive/controls/lib/desire_helper.py",
+  "openpilot/selfdrive/controls/lib/longitudinal_planner.py",
+  "openpilot/selfdrive/controls/lib/rmta_adapter.py",
+  "openpilot/selfdrive/controls/lib/rmta_config.py",
+  "openpilot/selfdrive/controls/lib/rmta_overtake.py",
+  "verify_rmtA.sh",
+]
+marker_re = re.compile(r"^(<{7}|={7}|>{7})(\s|$)", re.MULTILINE)
+for fn in patch_files:
+  raw_b = pathlib.Path(fn).read_bytes()
+  assert not raw_b.startswith(b"\xef\xbb\xbf"), f"UTF-8 BOM detected in {fn}"
+  assert b"\r\n" not in raw_b, f"CRLF line endings detected in {fn}"
+  txt = raw_b.decode("utf-8")
+  assert not marker_re.search(txt), f"Git conflict marker detected in {fn}"
+print("  PASS: 9/9 patch files clean (LF-only, no BOM, 0 conflict markers).")
+PYEOF
 
 # Layer 1: Python bytecode syntax check (6/6)
 echo "[Layer 1] py_compile check..."
@@ -34,9 +84,25 @@ for k in bool_keys:
 for k in int_keys:
   assert f'{{"{k}", {{PERSISTENT, INT, "0"}}}}' in pk
 assert "K8OvertakeAccelMargin" not in pk and "K8Arterial70Allow" not in pk
+import re
+from collections import Counter
+pk_no_cmt = re.sub(r'/\*.*?\*/|//[^\n]*', '', pk, flags=re.DOTALL)
+pk_regex_keys = re.findall(r'^\s*\{\s*"([^"]+)"\s*,\s*\{', pk_no_cmt, flags=re.MULTILINE)
+pk_dups = [k for k, c in Counter(pk_regex_keys).items() if c > 1]
+assert not pk_dups, f"Duplicate keys in params_keys.h: {pk_dups}"
+assert pk_no_cmt.count("{") == pk_no_cmt.count("}"), "Unbalanced braces in params_keys.h!"
+for k in bool_keys + int_keys:
+  assert k in pk_regex_keys, f"params_check.py regex missed key: {k}"
+for up_k in ("ClusterHudSurroundFps", "VehicleNaviAtcRequireLongActive", "VehicleNaviAtcAngleSignal", "VehicleNaviAtcSignalShallow", "VehicleNaviAtcSignalNormal", "VehicleNaviAtcSignalSharp", "LatAccelMaxLow", "LatAccelMaxHigh", "LatJerkMax"):
+  assert f'"{up_k}"' in pk, f"Upstream key missing in params_keys.h: {up_k}"
 
 csj = json.loads(pathlib.Path("openpilot/selfdrive/carrot_settings.json").read_text(encoding="utf-8"))
+p_names = [p["name"] for p in csj["params"]]
+p_dups = [k for k, c in Counter(p_names).items() if c > 1]
+assert not p_dups, f"Duplicate params in carrot_settings.json: {p_dups}"
 params_map = {p["name"]: p for p in csj["params"]}
+for up_lat in ("LatAccelMaxLow", "LatAccelMaxHigh", "LatJerkMax"):
+  assert up_lat in params_map, f"Upstream 9c5bdfea key missing in carrot_settings.json: {up_lat}"
 for k in bool_keys:
   assert k in params_map and params_map[k]["default"] == 0 and params_map[k].get("control") == "toggle"
   assert "etitle" in params_map[k] and "ctitle" in params_map[k]
@@ -84,6 +150,10 @@ assert '_rmta_allow_sources = ("road", "gas", "", "none")' in cs, "Whitelist mis
 assert "_rmta_unknown_or_hard_source" in cs
 assert "if (self.k8RmtAAutoOvertake or self.k8KeepRightLane1Return) and (" in cs, "Zero-I/O off-state / L1 SHM gate missing!"
 assert "_rmta_curve_pause" in cs, "Curve decel filter missing!"
+assert "speedBumpRouteManaged" in cs and "StockTurnResumeGuard" in cs, "Upstream 1p carrot_serv sync missing!"
+assert "navigation_allowed" in dh and "rmta_signal_active" in dh, "Upstream 1p desire_helper sync/guard missing!"
+ra = pathlib.Path("openpilot/selfdrive/controls/lib/rmta_adapter.py").read_text(encoding="utf-8")
+assert "blocked_direction" in ra, "CityLaneSignal blocked_direction yield missing!"
 assert "self.rmta.lc_requested and self.lane_change_direction == LaneChangeDirection.left" in dh, "Opposite torque cancel fix missing!"
 assert "+ 14.0" not in cs
 
@@ -94,6 +164,7 @@ assert "+ 14.0" not in lp
 
 rmta = pathlib.Path("openpilot/selfdrive/controls/lib/rmta_overtake.py").read_text(encoding="utf-8")
 assert "from openpilot.selfdrive.controls.lib.rmta_adapter import extract_road_snapshot" in rmta
+assert "os.replace(" in rmta and "os.replace(" in cs, "Atomic os.replace SHM write missing!"
 assert "snap.external_lc_busy" in rmta
 assert "_overtake_elapsed_s >= 60.0" not in rmta
 assert "is_curve_road_ok" not in rmta
@@ -152,12 +223,31 @@ assert load_rmta_config(FakeParams({"K8OvertakeBoostKph": 99})).overtake_boost_k
 assert load_rmta_config(FakeParams({"K8OvertakeBoostKph": -5})).overtake_boost_kph == 0.0
 assert load_rmta_config(FakeParams({})).overtake_boost_kph == 0.0
 
-# Test 2: Whitelist logic blocks unknown future branch decel source ("future_curve_v2")
-allow = ("road", "gas", "", "none")
-single_cam = ("cam", "sdi", "hda", "police", "waze")
-assert ("road" not in allow and "road" not in single_cam) is False
-assert ("hda" not in allow and "hda" not in single_cam) is False
-assert ("future_curve_v2" not in allow and "future_curve_v2" not in single_cam) is True
+# Test 2: Live execution of actual carrot_serv.py whitelist/curve/hard-clear block
+import pathlib as _pl, textwrap as _tw
+_cs_lines = _pl.Path("openpilot/selfdrive/carrot/carrot_serv.py").read_text(encoding="utf-8").splitlines()
+_cs_i0 = next(i for i, l in enumerate(_cs_lines) if "_rmta_allow_sources =" in l)
+_cs_i1 = next(i for i in range(_cs_i0, len(_cs_lines)) if "_rmta_cam_state =" in _cs_lines[i])
+_cs_block = compile(_tw.dedent("\n".join(_cs_lines[_cs_i0:_cs_i1 + 1])), "<carrot_serv_live>", "exec")
+def _run_cs_block(source, desired_speed=110.0, v_cruise=110.0, tunnel=False):
+  _self = types.SimpleNamespace(
+    _rmta_cfg=RmtAConfig(), k8RmtAAutoOvertake=True, atcType="none",
+    autoNaviRearCameraHoldDistance=100.0, totalDistance=1000.0, _rmta_post_cam_hold_until_m=0.0,
+  )
+  _ns = {
+    "self": _self,
+    "CS": types.SimpleNamespace(vCruiseCluster=v_cruise, vCruise=v_cruise, naviTunnel=tunnel, naviRoundabout=False, schoolZoneActive=False, vehicleNaviSectionActive=False, speedBumpDistance=0.0),
+    "source": source, "desired_speed": desired_speed, "_rmta_low_limit_zone": False,
+    "rear_camera_holding": False, "vehicle_camera_speed": 999.0, "sdi_speed": 999.0, "sdi_source": "", "delta_dist": 1.0,
+  }
+  exec(_cs_block, _ns)
+  return _ns["_rmta_cam_state"]
+assert _run_cs_block("road", 110.0, 110.0) == "0"
+assert _run_cs_block("vturn", 95.0, 110.0) == "P"
+assert _run_cs_block("cam", 100.0, 110.0) == "P"
+assert _run_cs_block("hda", 100.0, 110.0) == "P"
+assert _run_cs_block("future_curve_v2", 110.0, 110.0) == "H"
+assert _run_cs_block("road", 110.0, 110.0, tunnel=True) == "H"
 
 # Test 3: Cross-branch minimal CarState + external_lc_busy yield
 side_min = types.SimpleNamespace(
@@ -245,8 +335,41 @@ assert load_rmta_config(FakeParams({"K8OvertakeBoostKph": 14})).overtake_boost_m
 assert RmtAConfig(overtake_boost_max_s=9999.0).sanitized().overtake_boost_max_s == 600.0
 assert RmtAConfig(overtake_boost_max_s=5.0).sanitized().overtake_boost_max_s == 30.0
 
-print("  PASS: All 1l behavioral, whitelist, UI, K8ArterialRoadMode(0/1/2), 12s red-grace & 5-fix tests PASSED.")
+print("  PASS: All 1u behavioral, whitelist, UI, K8ArterialRoadMode(0/1/2), 12s red-grace & upstream sync tests PASSED.")
 PYEOF
+
+
+# Layer 5: Full-repo caller contract & Cap'n Proto schema check (Codespaces / Comma 4)
+echo "[Layer 5] Caller contract & Cap'n Proto schema check..."
+if [[ -f openpilot/selfdrive/modeld/modeld.py && -f openpilot/cereal/custom.capnp && -f opendbc_repo/opendbc/car/car.capnp ]]; then
+  python3 - << 'PYEOF'
+import ast, pathlib
+
+dh_src = pathlib.Path("openpilot/selfdrive/controls/lib/desire_helper.py").read_text(encoding="utf-8")
+dh_tree = ast.parse(dh_src)
+dh_args = set()
+for node in ast.walk(dh_tree):
+  if isinstance(node, ast.FunctionDef) and node.name == "update":
+    dh_args = {a.arg for a in node.args.args + node.args.kwonlyargs}
+    break
+assert "long_active" in dh_args, "DesireHelper.update missing long_active parameter!"
+
+md_src = pathlib.Path("openpilot/selfdrive/modeld/modeld.py").read_text(encoding="utf-8")
+assert "long_active=" in md_src, "modeld.py caller missing long_active= argument!"
+
+custom_capnp = pathlib.Path("openpilot/cereal/custom.capnp").read_text(encoding="utf-8")
+for fld in ("vehicleNaviAtcRequiresLong", "vehicleNaviAtcBlocked"):
+  assert fld in custom_capnp, f"custom.capnp missing {fld}"
+
+car_capnp = pathlib.Path("opendbc_repo/opendbc/car/car.capnp").read_text(encoding="utf-8")
+for fld in ("vehicleNaviTurnAngle", "speedBumpRouteManaged"):
+  assert fld in car_capnp, f"car.capnp missing {fld}"
+
+print("  PASS: modeld.py -> DH.update(long_active) & capnp schema fields verified.")
+PYEOF
+else
+  echo "  SKIP (standalone patch dir): full-repo modeld.py/capnp checks run automatically in Codespaces."
+fi
 
 echo "=========================================="
 echo "  ALL VERIFICATION LAYERS PASSED (100%)"

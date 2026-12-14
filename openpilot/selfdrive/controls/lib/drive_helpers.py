@@ -1,3 +1,5 @@
+import math
+
 import numpy as np
 from openpilot.cereal import log
 from opendbc.car.vehicle_model import ACCELERATION_DUE_TO_GRAVITY
@@ -100,10 +102,15 @@ def laneless_curvature_smooth_tau(v_ego: float, target_curvature: float, prev_cu
   straight_weight = float(np.interp(curv_mag, LANELESS_LOW_SPEED_CURV_BP, [1.0, 0.0]))
   return LANELESS_CURVATURE_SMOOTH_TAU + LANELESS_LOW_SPEED_SMOOTH_EXTRA_TAU * speed_weight * straight_weight
 
-def clip_curvature(v_ego, prev_curvature, new_curvature, roll):
-  # This function respects ISO lateral jerk and acceleration limits + a max curvature
+def clip_curvature(v_ego, prev_curvature, new_curvature, roll,
+                   max_lat_accel_low=MAX_LATERAL_ACCEL_NO_ROLL_LOW_SPEED,
+                   max_lat_accel_high=MAX_LATERAL_ACCEL_NO_ROLL,
+                   max_lat_jerk=MAX_LATERAL_JERK):
+  # This function respects ISO lateral jerk and acceleration limits + a max curvature.
+  # The limits default to the EU-guideline constants; controlsd overrides them with
+  # the LatAccelMaxLow/High and LatJerkMax params (ej tab, real-time adjustable).
   v_ego = max(v_ego, MIN_SPEED)
-  max_curvature_rate = MAX_LATERAL_JERK / (v_ego ** 2)  # inexact calculation, check https://github.com/commaai/openpilot/pull/24755
+  max_curvature_rate = max_lat_jerk / (v_ego ** 2)  # inexact calculation, check https://github.com/commaai/openpilot/pull/24755
   new_curvature = np.clip(new_curvature,
                           prev_curvature - max_curvature_rate * DT_CTRL,
                           prev_curvature + max_curvature_rate * DT_CTRL)
@@ -114,7 +121,7 @@ def clip_curvature(v_ego, prev_curvature, new_curvature, roll):
   max_lateral_accel_no_roll = float(np.interp(
     v_ego,
     [80 / 3.6, 120 / 3.6],
-    [MAX_LATERAL_ACCEL_NO_ROLL_LOW_SPEED, MAX_LATERAL_ACCEL_NO_ROLL],
+    [max_lat_accel_low, max_lat_accel_high],
   ))
   max_lat_accel = max_lateral_accel_no_roll + roll_compensation
   min_lat_accel = -max_lateral_accel_no_roll + roll_compensation
@@ -122,6 +129,36 @@ def clip_curvature(v_ego, prev_curvature, new_curvature, roll):
 
   new_curvature, limited_max_curv = clamp(new_curvature, -MAX_CURVATURE, MAX_CURVATURE)
   return float(new_curvature), limited_accel or limited_max_curv
+
+
+def read_lat_accel_limits(params):
+  """clip_curvature에 쓸 횡가속/저크 한도를 파라미터에서 읽는다.
+
+  단위: 파라미터 값은 0.1 m/s^2 (횡가속) / 0.1 m/s^3 (저크) 단위의 정수.
+  예: LatAccelMaxLow=45 -> 4.5 m/s^2.
+  - 값 파일이 없으면 params_keys.h에 등록된 기본값(저속 45 / 고속 30 / 저크 50)을 쓴다.
+  - 키가 등록되지 않은 구 빌드(UnknownKeyName)나 읽기 오류 시 상수 기본값으로 폴백한다.
+  - 0 이하나 비정상 값은 안전 범위로 클립한다. 한도가 0이 되면 곡률이 0으로 잘려
+    조향이 안 되므로, 하한 0.5 m/s^2를 둔다.
+  """
+  try:
+    low = params.get("LatAccelMaxLow", return_default=True)
+    high = params.get("LatAccelMaxHigh", return_default=True)
+    jerk = params.get("LatJerkMax", return_default=True)
+    low = float(low) * 0.1 if low is not None else MAX_LATERAL_ACCEL_NO_ROLL_LOW_SPEED
+    high = float(high) * 0.1 if high is not None else MAX_LATERAL_ACCEL_NO_ROLL
+    jerk = float(jerk) * 0.1 if jerk is not None else MAX_LATERAL_JERK
+  except Exception:
+    return (MAX_LATERAL_ACCEL_NO_ROLL_LOW_SPEED, MAX_LATERAL_ACCEL_NO_ROLL, MAX_LATERAL_JERK)
+  if not math.isfinite(low):
+    low = MAX_LATERAL_ACCEL_NO_ROLL_LOW_SPEED
+  if not math.isfinite(high):
+    high = MAX_LATERAL_ACCEL_NO_ROLL
+  if not math.isfinite(jerk):
+    jerk = MAX_LATERAL_JERK
+  return (float(np.clip(low, 0.5, 10.0)),
+          float(np.clip(high, 0.5, 10.0)),
+          float(np.clip(jerk, 0.5, 20.0)))
 
 
 def get_accel_from_plan(speeds, accels, t_idxs, action_t=DT_MDL, vEgoStopping=0.05):

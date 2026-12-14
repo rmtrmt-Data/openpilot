@@ -79,6 +79,9 @@ _TEXT = {
 }
 
 
+KOREAN_HUD_LABELS = tuple(_TEXT[CLUSTER_LANGUAGE_KO].values())
+
+
 def normalize_cluster_language(value: object, default: str = CLUSTER_LANGUAGE_EN) -> str:
     if isinstance(value, bytes):
         value = value.decode("utf-8", "ignore")

@@ -1,0 +1,72 @@
+--- a/EN-Vehicle-Navigation-CAN-Deceleration-Mode.md
++++ b/EN-Vehicle-Navigation-CAN-Deceleration-Mode.md
+@@ -30,3 +30,20 @@
+ <!-- CARROT:MANUAL:BEGIN VehicleNaviCanControl -->
+-<!-- CARROT:REVIEW reviewed-for="" -->
++<!-- CARROT:REVIEW reviewed-for="e3e230df4a69365a722fe326090a7e3a35918898c728c44cb1e2f6b9591c348c" reviewed-at="2026-12-13T00:00:00+09:00" -->
++<!-- CARROT:SECTION:BEGIN BEHAVIOR -->
++### Behavior
++
++In mode 2 the K8 Hybrid PE tracks a confirmed bump originally within 500 m for up to 60 seconds using distance travelled.
++<!-- CARROT:SECTION:END BEHAVIOR -->
++
++<!-- CARROT:SECTION:BEGIN USAGE -->
++### Usage
++
++Disconnect external navigation and enable bump control. Once the same route is confirmed again and intervening junctions are behind the car, tracking can apply within 80 m if the next turn is more than 20 m beyond the bump.
++<!-- CARROT:SECTION:END USAGE -->
++
++<!-- CARROT:SECTION:BEGIN REFERENCE -->
++### Reference
++
++Rerouting or signs of departure cancel tracking. A shallow fork can delay detection.
++<!-- CARROT:SECTION:END REFERENCE -->
+ <!-- CARROT:MANUAL:END VehicleNaviCanControl -->
+--- a/KO-차량-내비-CAN-감속-적용-모드.md
++++ b/KO-차량-내비-CAN-감속-적용-모드.md
+@@ -30,3 +30,20 @@
+ <!-- CARROT:MANUAL:BEGIN VehicleNaviCanControl -->
+-<!-- CARROT:REVIEW reviewed-for="" -->
++<!-- CARROT:REVIEW reviewed-for="e3e230df4a69365a722fe326090a7e3a35918898c728c44cb1e2f6b9591c348c" reviewed-at="2026-12-13T00:00:00+09:00" -->
++<!-- CARROT:SECTION:BEGIN BEHAVIOR -->
++### 동작
++
++모드 2에서는 경로가 일치할 때 등록한 방지턱을 K8 하이브리드 PE가 최대 60초 동안 주행거리로 추적합니다. 최초 안내가 500m 이내인 경우에만 해당합니다.
++<!-- CARROT:SECTION:END BEHAVIOR -->
++
++<!-- CARROT:SECTION:BEGIN USAGE -->
++### 사용
++
++외부 내비 연결을 끊고 방지턱 감속을 켭니다. 같은 경로가 다시 확인되고 중간 교차로를 지난 뒤, 다음 회전보다 20m 넘게 앞에 있는 방지턱에 대해 80m 이내에서 추정 거리를 사용합니다.
++<!-- CARROT:SECTION:END USAGE -->
++
++<!-- CARROT:SECTION:BEGIN REFERENCE -->
++### 참고
++
++재탐색이나 경로 이탈 징후가 있으면 추적을 중단합니다. 완만한 분기에서는 이탈을 늦게 감지할 수 있습니다.
++<!-- CARROT:SECTION:END REFERENCE -->
+ <!-- CARROT:MANUAL:END VehicleNaviCanControl -->
+--- a/ZH-车辆导航-CAN-减速应用模式.md
++++ b/ZH-车辆导航-CAN-减速应用模式.md
+@@ -30,3 +30,20 @@
+ <!-- CARROT:MANUAL:BEGIN VehicleNaviCanControl -->
+-<!-- CARROT:REVIEW reviewed-for="" -->
++<!-- CARROT:REVIEW reviewed-for="e3e230df4a69365a722fe326090a7e3a35918898c728c44cb1e2f6b9591c348c" reviewed-at="2026-12-13T00:00:00+09:00" -->
++<!-- CARROT:SECTION:BEGIN BEHAVIOR -->
++### 行为
++
++在模式 2 下，K8 混动 PE 按行驶里程跟踪首次预告在 500 米以内且与路线匹配的减速带，最多 60 秒。
++<!-- CARROT:SECTION:END BEHAVIOR -->
++
++<!-- CARROT:SECTION:BEGIN USAGE -->
++### 使用
++
++断开外部导航并启用减速带减速。再次确认相同路线并通过中间路口后，若下一个转弯在减速带后方超过 20 米，可在 80 米内使用估算距离。
++<!-- CARROT:SECTION:END USAGE -->
++
++<!-- CARROT:SECTION:BEGIN REFERENCE -->
++### 参考
++
++重新规划或出现偏离迹象时停止跟踪。小角度岔路可能导致延迟识别。
++<!-- CARROT:SECTION:END REFERENCE -->
+ <!-- CARROT:MANUAL:END VehicleNaviCanControl -->

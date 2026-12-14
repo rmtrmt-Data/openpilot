@@ -1,0 +1,72 @@
+--- a/KO-외부-HUD-화면-모드(0).md
++++ b/KO-외부-HUD-화면-모드(0).md
+@@ -31,3 +31,15 @@
+ <!-- CARROT:MANUAL:BEGIN ClusterHudScreenMode -->
+ <!-- CARROT:REVIEW reviewed-for="" -->
++<!-- CARROT:SECTION:BEGIN BEHAVIOR -->
++### 동작
++
++콤마 USB에서 8번 서라운드의 기본값은 15 FPS입니다. 화면·카메라의 8번 서라운드 FPS에서 5~30 FPS를 선택할 수 있습니다. 3D 뷰에서는 주변 차량과 도로를 전체 폭으로 그리고 속도와 주행 보조 상태를 가장자리에 표시합니다. 로드카메라 뷰는 기본 화면을 사용하고, onroad P/R에서는 주차·후진 화면을 먼저 표시합니다.
++<!-- CARROT:SECTION:END BEHAVIOR -->
++
++<!-- CARROT:SECTION:BEGIN USAGE -->
++### 사용
++
++외부 HUD 화면 모드에서 서라운드를 선택합니다. 외부 HUD 테마의 라이트는 주간, 다크는 야간 화면으로 표시합니다. 자동은 기기 현지 시각 기준 06:00부터 18:00까지 주간 화면을 표시합니다.
++<!-- CARROT:SECTION:END USAGE -->
++
+ <!-- CARROT:MANUAL:END ClusterHudScreenMode -->
+--- a/EN-External-HUD-Screen-Mode(0).md
++++ b/EN-External-HUD-Screen-Mode(0).md
+@@ -31,3 +31,15 @@
+ <!-- CARROT:MANUAL:BEGIN ClusterHudScreenMode -->
+ <!-- CARROT:REVIEW reviewed-for="" -->
++<!-- CARROT:SECTION:BEGIN BEHAVIOR -->
++### Behavior
++
++On the device USB output, 3D Surround (8) defaults to 15 FPS. Use Surround (8) frame rate under Screen & Camera to select 5–30 FPS. In 3D views, the road and adjacent vehicles fill the screen, with speed and driving assist status at the edges. Road-camera view uses the default layout. Onroad P/R prioritizes parking and reverse screens.
++<!-- CARROT:SECTION:END BEHAVIOR -->
++
++<!-- CARROT:SECTION:BEGIN USAGE -->
++### Usage
++
++Select Surround in External HUD Screen Mode. Select Light for day or Dark for night in External HUD Theme. Auto uses the day view from 06:00 until 18:00 device local time.
++<!-- CARROT:SECTION:END USAGE -->
++
+ <!-- CARROT:MANUAL:END ClusterHudScreenMode -->
+--- a/KO-8번-서라운드-FPS.md
++++ b/KO-8번-서라운드-FPS.md
+@@ -29,3 +29,14 @@
+ <!-- CARROT:MANUAL:BEGIN ClusterHudSurroundFps -->
+-<!-- CARROT:REVIEW reviewed-for="" -->
++<!-- CARROT:REVIEW reviewed-for="9df51cda4841e6d2c75386d4b01421409a7e1c424ef2b0de718df35c7d4c9782" reviewed-at="2026-12-12T21:10:58+09:00" -->
++<!-- CARROT:SECTION:BEGIN BEHAVIOR -->
++### 동작
++
++값을 올리면 USB 화면이 초당 더 자주 갱신되며 실제 프레임 수는 기기 부하에 따라 달라집니다.
++<!-- CARROT:SECTION:END BEHAVIOR -->
++
++<!-- CARROT:SECTION:BEGIN USAGE -->
++### 사용
++
++화면 모드에서 8번 서라운드와 3D 보기를 선택한 뒤 조절합니다. H.264 출력은 변경 시 외부 HUD가 잠시 다시 연결됩니다.
++<!-- CARROT:SECTION:END USAGE -->
+ <!-- CARROT:MANUAL:END ClusterHudSurroundFps -->
+--- a/EN-Surround-(8)-frame-rate.md
++++ b/EN-Surround-(8)-frame-rate.md
+@@ -29,3 +29,14 @@
+ <!-- CARROT:MANUAL:BEGIN ClusterHudSurroundFps -->
+-<!-- CARROT:REVIEW reviewed-for="" -->
++<!-- CARROT:REVIEW reviewed-for="9df51cda4841e6d2c75386d4b01421409a7e1c424ef2b0de718df35c7d4c9782" reviewed-at="2026-12-12T21:10:58+09:00" -->
++<!-- CARROT:SECTION:BEGIN BEHAVIOR -->
++### Behavior
++
++A higher target refreshes the USB display more frequently. The achieved frame rate depends on device load.
++<!-- CARROT:SECTION:END BEHAVIOR -->
++
++<!-- CARROT:SECTION:BEGIN USAGE -->
++### Usage
++
++Select screen mode 8 with a 3D view before adjusting. The external HUD briefly reconnects when changing the H.264 frame rate.
++<!-- CARROT:SECTION:END USAGE -->
+ <!-- CARROT:MANUAL:END ClusterHudSurroundFps -->

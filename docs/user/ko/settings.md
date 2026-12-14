@@ -120,16 +120,16 @@ Carrot Web 설정 화면에서는 다음 기능을 사용할 수 있습니다.
 
 ## 전체 설정 지도
 
-현재 `carrot_settings.json`에는 **234개 파라미터**가 있습니다. 운전자 감시 예외 설정과 `NNFF` 2개는 검색으로만 표시되며, 나머지는 아래 메뉴에 표시됩니다.
+차종별 표시 조건을 적용하기 전 `carrot_settings.json`에 등록된 설정은 **249개**입니다.
 
 | 대분류 | 항목 수 | 중분류 |
 |---|---:|---|
 | 주행 제어 | 143 | 시작·오토, Tesla, 버튼·프리셋, 차량 조향, 속도·감속, 순정 내비 (vNAVI), 크루즈·차간 |
-| ATC · 자동회전 | 16 | 공통 ATC, 순정 내비 ATC |
-| 차량·하드웨어 | 32 | 현대·기아, CANFD·HDA, 레이더, 운전자 모니터링, 차량 보조, 기기 하드웨어 |
-| 화면 표시 | 34 | 정보 표시, 경로 표시, 밝기·주행화면, 외부 HUD |
+| ATC · 자동회전 | 23 | 공통 ATC, 순정 내비 ATC |
+| 차량·하드웨어 | 30 | 현대·기아, CANFD·HDA, 레이더, 운전자 모니터링, 차량 보조, 기기 하드웨어 |
+| 화면 표시 | 35 | 정보 표시, 경로 표시, 밝기·주행화면, 외부 HUD |
 | 시스템 | 9 | 녹화·전원, 네트워크·지도, 사운드, 소프트웨어 |
-| ej | 6 | 최소거리 클램프, 앞의 앞차 선행 대응 |
+| ej | 9 | 최소거리 클램프, 앞의 앞차 선행 대응, 횡가속 한도 |
 
 ## ej
 
@@ -157,6 +157,18 @@ K8 하이브리드 PE에서는 순정 카메라와 모델이 같은 차선을 �
 |---|---|---|
 | 앞의 앞차 감속 선행 대응 (`Lead2PreDecelEnable`) | 꺼짐 | 켜면 앞의 앞차 급감속 포착 시 부드러운 가속 억제와 차간 시간 여유 확보를 적용합니다. 재시작 없이 즉시 반영됩니다. |
 
+### ej > 횡가속 한도
+
+커브에서 목표 경로를 얼마나 휘게 할지, 그 휘어짐을 얼마나 빨리 바꿀지 제한합니다. 숫자 1은 실제 단위 0.1에 해당합니다. 저장하면 다음 제어 계산부터 반영되므로 정차 상태에서 설정하세요. 차종에 따라 적용되는 핸들 각도와 조향 보조 힘의 제한은 그대로입니다.
+
+| 설정 | 기본값 | 동작 |
+|---|---|---|
+| 저속 횡가속 한도 (`LatAccelMaxLow`) | 45 (4.5 m/s²) | 80 km/h 이하에서 적용합니다. 범위는 20~60입니다. |
+| 고속 횡가속 한도 (`LatAccelMaxHigh`) | 30 (3.0 m/s²) | 120 km/h 이상에서 적용합니다. 범위는 20~60입니다. |
+| 횡저크 한도 (`LatJerkMax`) | 50 (5.0 m/s³) | 요청 횡가속도의 변화 속도를 제한합니다. 범위는 20~100입니다. |
+
+80~120 km/h에서는 두 횡가속 한도를 속도에 비례해 섞습니다. 기본값으로 100 km/h를 달리면 도로 기울기를 반영하기 전 한도는 3.75 m/s²입니다. 값을 높이면 더 급한 조향 요청이 허용될 수 있으며, 값을 낮추면 커브에 필요한 만큼 돌지 못할 수 있습니다.
+
 ## ATC · 자동회전
 
 설정 첫 화면 맨 위의 **ATC · 자동회전** 구역에서 원하는 카드를 바로 엽니다. 기존 설정값과 기본값은 유지됩니다.
@@ -164,7 +176,7 @@ K8 하이브리드 PE에서는 순정 카메라와 모델이 같은 차선을 �
 | 메뉴 | 설정 |
 |---|---|
 | 공통 ATC | `AutoTurnControl`, `AutoTurnControlSpeedTurn`, `AutoTurnControlTurnEnd`, `AutoTurnMapChange`, `AtcPreLaneChange`; 우회전 전 차로변경 거리는 `AutoTurnControl` 상세의 `AutoTurnControlRightLaneChange` |
-| 순정 내비 ATC | `VehicleNaviRouteDrive`, `VehicleNaviForkAtc`, `VehicleNaviForkShadow`, `VehicleNaviAtcSeparateSettings`, `VehicleNaviAtcMode`, `VehicleNaviAtcTurnSpeed`, `VehicleNaviAtcHighwaySpeed`, `UseHiPass`, `VehicleNaviAtcTurnEnd`, `VehicleNaviAtcMapChange`, `VehicleNaviAtcRightLaneChange`, `VehicleNaviAtcPreLaneChange` |
+| 순정 내비 ATC | `VehicleNaviRouteDrive`, `VehicleNaviForkAtc`, `VehicleNaviForkShadow`, `VehicleNaviAtcSeparateSettings`, `VehicleNaviAtcMode`, `VehicleNaviAtcRequireLongActive`, `VehicleNaviAtcAngleSignal`, `VehicleNaviAtcSignalShallow`, `VehicleNaviAtcSignalNormal`, `VehicleNaviAtcSignalSharp`, `VehicleNaviAtcTurnSpeed`, `VehicleNaviAtcHighwaySpeed`, `UseHiPass`, `VehicleNaviAtcTurnEnd`, `VehicleNaviAtcMapChange`, `VehicleNaviAtcRightLaneChange`, `VehicleNaviAtcPreLaneChange` |
 
 순정 내비의 **ATC 설정 출처**를 끄면 공통 ATC 값을 따르고, 켜면 순정 내비 전용 값을 사용합니다. 일반 차로변경의 토크·지연·차선·BSD 조건은 **주행 제어 → 차량 조향 → 차로 변경**에 있습니다. [ATC 동작과 제한](lane-change.md)을 확인하세요.
 
@@ -278,7 +290,7 @@ VW MEB(ID.4 포함)에도 수동 조향비와 학습 비율이 적용됩니다. 
 
 | 세부 구역 | 파라미터 | 용도 |
 |---|---|---|
-| [단속·스쿨존·방지턱](speed-deceleration.md#speed-camera) | `VehicleNaviCanControl`, `VehicleSpeedCameraControlMode`, `VehicleSpeedCameraDistanceTime`, `VehicleNaviSectionAvgControl`, `VehicleNaviSchoolZoneControl`, `VehicleNaviDecelCancel`(`VehicleNaviDecelCancelBox`, `VehicleNaviDecelCancelMobileZone`, `VehicleNaviDecelCancelBump`, `VehicleNaviDecelCancelUnknown`, `VehicleNaviDecelCancelEarlyWarning`) | 동일 CAN 형식의 차종 공통 지원, 순정 카메라 거리 연결·가상거리, EV4 카메라·방지턱·구간단속 지원, PV5 단속 유지·해제 및 감속 취소 세부 항목 |
+| [단속·스쿨존·방지턱](speed-deceleration.md#speed-camera) | `VehicleNaviCanControl`, `VehicleSpeedCameraControlMode`, `VehicleSpeedCameraDistanceTime`, `VehicleNaviSectionAvgControl`, `VehicleNaviSchoolZoneControl`, `VehicleNaviDecelCancel`(`VehicleNaviDecelCancelBox`, `VehicleNaviDecelCancelMobileZone`, `VehicleNaviDecelCancelBump`, `VehicleNaviDecelCancelUnknown`, `VehicleNaviDecelCancelEarlyWarning`) | 동일 CAN 형식의 차종 공통 지원, 순정 카메라 거리 연결·가상거리, EV4 카메라·방지턱·구간단속 지원, K8 하이브리드 PE 모드 2 방지턱 거리 추적, PV5 단속 유지·해제 및 감속 취소 세부 항목 |
 | [커브·램프·분기](speed-deceleration.md#curve-turn) | `VehicleNaviCurveControl`, `VehicleNaviCurveMppControl`, `VehicleNaviRampCurveControl`, `VehicleNaviCurveSpeedFactor`, `VehicleNaviCurveCtrlEnd`, `VehicleNaviJunctionAssist` | 순정 내비 본선 커브·조건부 진출 램프 사전 감속 및 분기·합류 보조 |
 
 외부 내비 연결 중에는 감속·카운트다운·내비 속도 표시에 외부 내비만 사용합니다. 외부 내비의 안내 항목이 없어도 순정 내비는 제외하며, 연결 종료 또는 수신 시간 초과가 확인되면 순정 내비 설정을 다시 적용합니다.
@@ -419,7 +431,7 @@ Jetson HUD에는 `jetSON` 아래에 Jetson 내부 센서의 최고 온도가 표
 | 경로 표시 | `ShowPathMode`, `ShowPathColor`, `ShowPathColorCruiseOff`, `ShowPathModeLane`, `ShowPathColorLane` | 레인리스·레인모드·크루즈 OFF 상태의 경로 모양과 색상 |
 | 밝기·주행화면 | `ShowCustomBrightness`, `ShowModelView`, `ShowCameraWithCluster` | 주행 중 밝기, 카메라·모델 표시 조합과 외부 HUD 연결 중 본체 카메라 표시 |
 | 외부 HUD·기본 | `ClusterHud`, `ClusterHudBrightness`, `ClusterHudOrientation`, `ClusterHudMirror`, `ClusterHudTheme`, `ClusterNaviMapTheme`, `ClusterNaviMapType`, `ClusterNaviMapFps` | TURZX 외부 HUD, 밝기, 화면 회전, 미러링과 지도 테마 |
-| 외부 HUD·화면·카메라 | `ClusterHudEncoder`, `ClusterHudScreenMode`, `ClusterHudPanelLayout`, `ClusterHudCameraViewMode` | 인코더와 화면·카메라·좌우 패널 구성 |
+| 외부 HUD·화면·카메라 | `ClusterHudEncoder`, `ClusterHudScreenMode`, `ClusterHudSurroundFps`, `ClusterHudPanelLayout`, `ClusterHudCameraViewMode` | 인코더와 화면·카메라·좌우 패널 구성 |
 | 외부 HUD·레이더 표시 | `ClusterHudRadarInfo`, `ClusterHudRadarDisplay`, `ClusterHudRadarSourceColor` | 외부 HUD의 레이더 정보와 색상 |
 | 외부 HUD·디버그 | `ClusterHudDebug` | 진단 정보 |
 
@@ -427,7 +439,7 @@ ARS 표시 스트림을 지원하는 RAV4 2022에서는 장치 기본 주행 화
 제어용 앞차 목록과 분리한 옆 차선 객체도 표시합니다. 1/2와 다른 수신기의 동작은 유지합니다.
 표시가 제동 대상 선택이나 Toyota 코너레이더 지원을 뜻하지는 않습니다. [표시 조건](radar.md)을 참고하세요.
 
-USB 외부 HUD 출력은 **10 FPS**로 고정되며, eGPU가 활성화되면 렌더링·인코딩·USB 출력 모두 **5 FPS**로 전환됩니다. eGPU 활성 상태가 바뀌면 자동 반영되며, H.264 인코더의 FPS 변경에는 HUD 재시작이 동반됩니다. Android 지도 입력의 `ClusterNaviMapFps`는 별도 설정입니다.
+본체 USB의 8번 3D 서라운드는 기본 **15 FPS**입니다. 당근웹의 **외부 HUD → 화면·카메라 → 8번 서라운드 FPS**에서 5~30 FPS를 1씩 조절할 수 있습니다. 다른 화면은 **10 FPS**, eGPU가 활성화되면 **5 FPS**입니다. eGPU 활성 상태가 바뀌면 자동 반영되며, H.264 인코더의 FPS 변경에는 HUD 재시작이 동반됩니다. Android 지도 입력의 `ClusterNaviMapFps`는 별도 설정입니다.
 
 Onroad에서는 본체 UI가 CPU 6번, 외부 HUD가 CPU 7번을 일반 스케줄링의 낮은 우선순위(nice 19)로 사용합니다. Offroad에서는 4~7번 코어 절전에 대응해 0~3번으로 복귀하며, 항상 켜짐 디버그 출력도 같은 복귀 규칙을 따릅니다. FPS·CPU 코어 선택과 실시간 우선순위 설정은 제거되어 이전 저장값은 적용되지 않습니다. 부하가 높으면 실제 갱신율은 출력 제한보다 낮아질 수 있습니다.
 
@@ -457,7 +469,7 @@ Onroad에서는 본체 UI가 CPU 6번, 외부 HUD가 CPU 7번을 일반 스케�
 
 `thftgr/carrot-wip-cluster`에서는 onroad 상태의 P 기어에서 주차 화면, R 기어에서 후진 참고 화면이 선택한 모드보다 우선합니다. P는 시계·공기압·주행 통계·제공되는 배터리 값을, R은 조향각에 따른 예상 경로와 후측방 상태를 표시합니다. 다른 기어 또는 offroad에서는 기존 `carrot-wip` 화면으로 돌아갑니다. 주행 화면과 본체 화면 꺼짐 동작은 바뀌지 않습니다.
 
-P/R 차량 그림은 인식된 지원 차종을 따르며 일치하는 모델이 없으면 EV6를 사용합니다. 후진 선은 EV6 제원의 참고 그림이며 실제 후방 영상이나 장애물 검출 결과가 아닙니다. `/data/ev6_park_screen_off` 또는 `/data/ev6_reverse_screen_off` 파일로 해당 화면만 끌 수 있습니다. 주차 날씨 조회는 `/data/ev6_weather_off`로 끌 수 있으며, 마지막 위치를 약 1km 단위로 반올림해 Open-Meteo에 조회하고 최대 1시간 동안 캐시합니다.
+P/R 차량 그림은 인식된 지원 차종을 따르며 일치하는 모델이 없으면 EV6를 사용합니다. 후진 예상선은 차량 설정의 축거·조향비와 현재 조향각으로 그립니다. 제원을 읽지 못하면 EV6 기준값을 사용하며 K8 PE의 예상선 폭은 1.88 m입니다. `/data/ev6_park_screen_off` 또는 `/data/ev6_reverse_screen_off` 파일로 해당 화면만 끌 수 있습니다. 주차 날씨 조회는 `/data/ev6_weather_off`로 끌 수 있으며, 마지막 위치를 약 1km 단위로 반올림해 Open-Meteo에 조회하고 최대 1시간 동안 캐시합니다.
 
 - `-1`은 카메라 뷰 `0`, `1`의 3D 화면에서만 정보 패널과 월드 이동을 제거하고 전체 폭을 사용합니다. 왼쪽 HUD는 기존 여백을 유지하고, 오른쪽 게이지·TPMS는 물리 화면 오른쪽 여백에 맞추며, 시계·월드·방향지시등은 전체 화면 중앙축을 사용합니다. 로드카메라 뷰 `2`에서는 내비 유무에 따른 자동 주행 리포트와 `ClusterHudPanelLayout`까지 `0`과 완전히 동일하게 동작합니다.
 - `0`은 기본 화면입니다. 내비가 수신되면 내비 패널을, 수신되지 않으면 주행 리포트를 자동으로 표시합니다.
@@ -468,6 +480,7 @@ P/R 차량 그림은 인식된 지원 차종을 따르며 일치하는 모델이
 - `5`는 주행 리포트를 항상 표시합니다.
 - `6`은 외부 내비를 전체화면으로 표시합니다.
 - `7`은 왼쪽 주행 화면과 오른쪽 Nav 모델 흑백 지도를 함께 표시합니다. 카메라/3D 주행 화면, 속도·조향 정보와 경고를 유지하며 공유 렌더링 이미지를 사용합니다. 경로·GPS·지도 데이터가 없으면 검은 화면 또는 대기 문구를 표시합니다. 지도 표시는 최대 초당 2회 갱신하며, 이 설정은 주행 모델 선택을 바꾸지 않습니다.
+- `8` 서라운드는 주야간 테마에 맞춰 주변 차량, 사각지대, 앞차 출발을 전체 폭으로 표시합니다. 지원되는 차량은 실제 등화 상태와 주변 물체 종류를 표시합니다. K8 하이브리드 PE는 전용 주행·주차·후진 그림을 사용합니다. 로드카메라 뷰에서는 기본 레이아웃을 사용합니다.
 
 `ClusterHudScreenMode=5`는 정보 패널에 실시간 주행 리포트를 표시합니다. 기본 화면 모드(`0`)에서도 실시간 내비가 수신되지 않는 동안에는 이 리포트가 자동으로 표시되고, 수신이 시작되면 내비 패널로 돌아갑니다. 리포트 배경·카드·테두리·기본/보조 글자와 값이 없는 상태의 색상은 현재 `ClusterHudTheme`를 따라 자동·다크·라이트 모드에 맞게 전환됩니다. 넓은 카드에는 주행 시간·거리·평균/최고 속도·자동주행 비율·최대 가감속·급가감속/급코너 횟수를 큰 글씨로 표시합니다. 작은 카드는 CPU·온도·메모리·디스크 사용량을 2×2 원형 게이지로 표시하고, 하단 타깃은 저장된 디바이스 피치(P)와 요(Y)를 정상 중심점 대비 상하·좌우 방향으로 시각화하면서 각도 숫자도 함께 표시합니다. 주행 화면 아래에는 브랜치·네트워크 주소·프레임률 상태를 계속 표시하고, 리포트와 겹치는 코어 사용량 문구만 생략합니다. 로드카메라 화면에서는 감지 차량을 내부가 투명한 라운드 사각 프레임으로 감싸고 기존 감지 색상을 테두리에 적용합니다. 그룹화되지 않은 레이더 감지점은 같은 방식의 작은 소스 색상 표식으로 표시합니다. 차량 프레임은 가벼운 단일 테두리로 그리고, 화면 경계에서 일부만 투영되거나 레이더 방위값 때문에 비정상적으로 길어지는 프레임은 표시하지 않습니다.
 

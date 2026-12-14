@@ -18,7 +18,8 @@ from cluster_live import (
   standby_state,
 )
 import cluster_live
-from cluster_models import ClusterAlert
+from cluster_models import ClusterAlert, LeadStartSample
+from cluster_scene import build_cluster_scene
 
 
 @pytest.mark.parametrize(
@@ -60,6 +61,7 @@ def test_deceleration_source_display_label(source, expected) -> None:
     ("ramp:v", "ramp", 3),
     ("school", "school", 3),
     ("route", "route", 4),
+    ("vturn", "vturn", 2),
     ("model", "model", 2),
   ),
 )
@@ -207,6 +209,179 @@ def test_live_cluster_uses_authoritative_recorded_cutin_without_recomputation() 
   parser._update_live_tracks(SimpleNamespace(points=()), 1.0)
 
   assert not parser.recompute_cutins
+
+
+@pytest.fixture
+def lead_start_source():
+  source = object.__new__(OpenpilotLiveSource)
+  car = SimpleNamespace(gearShifter="drive", standstill=True, vEgoRaw=0.0)
+  lead = SimpleNamespace(status=True, radar=True, radarTrackId=43)
+  track = SimpleNamespace(trackId=43, measured=True, dRel=8.0, vRel=1.1)
+  data = {
+    "deviceState": SimpleNamespace(started=True),
+    "carState": car,
+    "radarState": SimpleNamespace(leadOne=lead),
+    "liveTracks": SimpleNamespace(points=(track,)),
+  }
+  source._service_data = data.get
+  source._energy_gauge_label = "fuel"
+  source._current_carrot_navi = lambda _now: None
+  source._carrot_navi_media = None
+  source.sm = SimpleNamespace(
+    valid=dict.fromkeys(data, True),
+    logMonoTime={"carState": 9_995_000_000, "radarState": 9_990_000_000, "liveTracks": 9_980_000_000},
+    alive={"deviceState": True},
+  )
+  return source, data, car, lead, track
+
+
+def test_live_lead_start_uses_measurement_and_time_only_onroad(lead_start_source, monkeypatch) -> None:
+  source, data, _, lead, _ = lead_start_source
+  lead.dRel = 20.0
+  lead.vRel = 0.0
+  monkeypatch.setattr(cluster_live.time, "monotonic", lambda: 10.0)
+
+  assert source._with_live_hud_state(standby_state()).lead_start_sample == LeadStartSample(43, 9.98, 8.0, 1.1)
+  data["deviceState"].started = False
+  assert source._with_live_hud_state(standby_state()).lead_start_sample is None
+
+
+def test_stock_directions_must_not_outlive_car_state_or_the_drive(lead_start_source, monkeypatch) -> None:
+  from cluster_stock_guidance import StockLanes, StockTurn
+  source, data, _, _, _ = lead_start_source
+  monkeypatch.setattr(cluster_live.time, "monotonic", lambda: 10.0)
+  turn = StockTurn(2, 22., path_fresh=True)
+  state = replace(standby_state(), stock_turn=turn, stock_lanes=StockLanes(3, 2))
+  assert source._with_live_hud_state(state).stock_lanes == StockLanes(3, 2)
+  assert source._with_live_hud_state(state).stock_turn == turn
+  source.sm.valid["carState"] = False
+  assert source._with_live_hud_state(state).stock_lanes is None
+  assert source._with_live_hud_state(state).stock_turn is None
+  source.sm.valid["carState"] = True
+  source.sm.logMonoTime["carState"] = 8_000_000_000
+  assert source._with_live_hud_state(state).stock_lanes is None
+  assert source._with_live_hud_state(state).stock_turn is None
+  source.sm.logMonoTime["carState"] = 9_995_000_000
+  data["deviceState"].started = False
+  assert source._with_live_hud_state(state).stock_lanes is None
+  assert source._with_live_hud_state(state).stock_turn is None
+
+
+def test_surround_assist_needs_live_controls_and_onroad_state(lead_start_source, monkeypatch) -> None:
+  source, data, _, _, _ = lead_start_source
+  monkeypatch.setattr(cluster_live.time, "monotonic", lambda: 10.0)
+  state = replace(standby_state(), assist_activity=(True, False))
+  source.sm.valid["carControl"] = True
+  source.sm.logMonoTime["carControl"] = 9_990_000_000
+  assert source._with_live_hud_state(state).assist_activity == (True, False)
+  source.sm.valid["carControl"] = False
+  assert source._with_live_hud_state(state).assist_activity is None
+  source.sm.valid["carControl"] = True
+  source.sm.logMonoTime["carControl"] = 9_600_000_000
+  assert source._with_live_hud_state(state).assist_activity is None
+  source.sm.logMonoTime["carControl"] = 9_990_000_000
+  data["deviceState"].started = False
+  assert source._with_live_hud_state(state).assist_activity is None
+
+
+def test_live_blindspot_data_validity_requires_fresh_car_state_and_valid_can(lead_start_source, monkeypatch) -> None:
+  source, _, car, _, _ = lead_start_source
+  monkeypatch.setattr(cluster_live.time, "monotonic", lambda: 10.0)
+  state = replace(standby_state(), left_blindspot=True)
+
+  assert source._with_live_hud_state(state).blindspot_data_valid
+  car.canValid = False
+  decorated = source._with_live_hud_state(state)
+  assert not decorated.blindspot_data_valid
+  assert decorated.left_blindspot
+  car.canValid = True
+  source.sm.logMonoTime["carState"] = 9_600_000_000
+  assert not source._with_live_hud_state(state).blindspot_data_valid
+
+
+@pytest.mark.parametrize("service", ("carState", "radarState", "liveTracks"))
+def test_live_lead_start_requires_valid_fresh_samples(lead_start_source, service) -> None:
+  source, _, car, _, _ = lead_start_source
+  source.sm.valid.pop(service)
+  assert source._lead_start_sample(car, 10.0) is None
+  source.sm.valid[service] = True
+  for stamp in (0, 9_600_000_000, 10_001_000_000):
+    source.sm.logMonoTime[service] = stamp
+    assert source._lead_start_sample(car, 10.0) is None
+
+
+@pytest.mark.parametrize(("item", "key", "value"), (
+  ("car", "gearShifter", "park"),
+  ("car", "standstill", False),
+  ("car", "vEgoRaw", -0.2),
+  ("car", "vEgoRaw", float("nan")),
+  ("lead", "status", False),
+  ("lead", "radar", False),
+  ("lead", "radarTrackId", -1),
+  ("track", "trackId", 44),
+  ("track", "measured", False),
+  ("track", "dRel", 0.0),
+  ("track", "dRel", float("inf")),
+  ("track", "vRel", float("nan")),
+))
+def test_live_lead_start_rejects_ineligible_ego_or_track(lead_start_source, item, key, value) -> None:
+  source, _, car, lead, track = lead_start_source
+  setattr({"car": car, "lead": lead, "track": track}[item], key, value)
+  assert source._lead_start_sample(car, 10.0) is None
+
+
+@pytest.fixture
+def startup_cluster(monkeypatch):
+  class SubMaster(dict):
+    def update(self, _timeout_ms):
+      pass
+
+  source = object.__new__(OpenpilotLiveSource)
+  source.sm = SubMaster()
+  source.services = ("carParams",)
+  source.parser = live_route_parser()
+  source.timeout_ms = source.frames = 0
+  source.profile_enabled = source._current_car_params_loaded = False
+  source._standby_state = standby_state()
+  source._service_alive = lambda service: service in source.sm
+  source._service_updated = lambda service: service in source.sm
+  source._with_debug_state = source._with_live_hud_state = lambda state: state
+  source.params = {}
+  source.messaging = SimpleNamespace(log_from_bytes=lambda payload, _schema: payload)
+  monkeypatch.setitem(sys.modules, "openpilot.cereal", SimpleNamespace(car=SimpleNamespace(CarParams=object())))
+  return source, source.params
+
+
+def test_k8_model_is_selected_in_first_standby_frame(startup_cluster, monkeypatch) -> None:
+  source, params = startup_cluster
+  params["CarParamsPersistent"] = SimpleNamespace(carFingerprint="KIA_K8_HEV_PE", wheelbase=4.25)
+  wheelbase = source.parser.wheelbase_m
+  source._load_cached_car_params()
+  monkeypatch.setattr("cluster_scene.clean_ui_enabled", lambda: False)
+
+  state = source.update()
+
+  assert build_cluster_scene(state).vehicles[0].model_name == "k8"
+  assert source.parser.wheelbase_m == wheelbase
+
+  # card wrote the new fingerprint before its first carState, but the HUD missed its IPC message.
+  params["CarParams"] = SimpleNamespace(carFingerprint="KIA_EV6", wheelbase=2.9)
+  source.sm["carState"] = SimpleNamespace(vEgo=0.0)
+  assert source.update().car_fingerprint == "KIA_EV6"
+  assert source.parser.wheelbase_m == 2.9
+
+
+def test_current_vehicle_identity_overrides_saved_and_standby_identity(startup_cluster) -> None:
+  source, params = startup_cluster
+  params["CarParamsPersistent"] = SimpleNamespace(carFingerprint="KIA_K8_HEV_PE")
+  params["CarParams"] = SimpleNamespace(carFingerprint="KIA_EV6")
+  source._load_cached_car_params()
+  assert source.update().car_fingerprint == "KIA_EV6"
+
+  source.sm["carParams"] = SimpleNamespace(carFingerprint="HYUNDAI_IONIQ_5")
+  assert source.update().car_fingerprint == "HYUNDAI_IONIQ_5"
+  source.sm["carState"] = SimpleNamespace(vEgo=0.0)
+  assert source.update().car_fingerprint == "HYUNDAI_IONIQ_5"
 
 
 def test_live_onroad_state_is_unknown_until_device_state_is_alive() -> None:

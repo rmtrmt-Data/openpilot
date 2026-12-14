@@ -222,8 +222,9 @@ class LongitudinalPlanner:
         st_c = os.stat('/dev/shm/rmta_overtake_cam_state')
         if 0.0 <= (time.time() - st_c.st_mtime) <= self._rmta_cfg.shm_cam_ttl_s:
           if st_c.st_mtime_ns != self._rmta_cam_shm_mtime_ns:
-            with open('/dev/shm/rmta_overtake_cam_state', 'r', encoding='ascii') as fp:
-              self._rmta_cam_shm_val = fp.read(1)
+            with open('/dev/shm/rmta_overtake_cam_state', 'rb') as fp:
+              _b = fp.read(1)
+              self._rmta_cam_shm_val = _b.decode('ascii') if _b in (b'0', b'P', b'H') else '0'
             self._rmta_cam_shm_mtime_ns = st_c.st_mtime_ns
           cam_state_lp = self._rmta_cam_shm_val
       except OSError:
@@ -242,8 +243,8 @@ class LongitudinalPlanner:
         st = os.stat(ot_p)
         if 0.0 <= (time.time() - st.st_mtime) <= self._rmta_cfg.shm_ot_ttl_s:
           if st.st_mtime_ns != self._rmta_ot_shm_mtime_ns:
-            with open(ot_p, 'r', encoding='ascii') as fp:
-              self._rmta_ot_shm_val = (fp.read(1) == '1')
+            with open(ot_p, 'rb') as fp:
+              self._rmta_ot_shm_val = (fp.read(1) == b'1')
             self._rmta_ot_shm_mtime_ns = st.st_mtime_ns
           ot_active_now = self._rmta_ot_shm_val
       except OSError:

@@ -106,6 +106,7 @@ window.CarrotVisionCompact = (() => {
       // Appended (must match compact_state.py / native order). Green EV telltale.
       // Decoder is append-tolerant, so shorter recorded frames stay decodable.
       ["evModeValid", "bool"], ["evModeActive", "bool"],
+      ["vehicleNaviCurrentLane", "u8"], ["vehicleNaviLaneCount", "u8"], ["vehicleNaviJunctionLane", "u8"],
     ]]],
     [2, ["controlsState", [
       ["enabled", "bool"], ["vCruiseCluster", "f32"], ["activeLaneLine", "bool"],

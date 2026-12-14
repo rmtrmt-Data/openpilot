@@ -11,6 +11,7 @@ class NaviProfile:
   wrapped: bool = False
   legacy_segment: bool = False
   fork: ForkProtocol | None = None
+  sparse_bump_path: int | None = None
 
   def configure(self, state):
     # Keep the existing state flags for the separate camera and speed-zone receivers.
@@ -46,7 +47,7 @@ LEGACY_FORK = ForkProtocol(hda=0x4A3, position=0x4B4, segment=0x4B9, alt_segment
 PROFILES = {
   "KIA_EV4": WRAPPED,
   "KIA_PV5": MIXED,
-  "KIA_K8_HEV_PE": NaviProfile(fork=LEGACY_FORK),
+  "KIA_K8_HEV_PE": NaviProfile(fork=LEGACY_FORK, sparse_bump_path=LEGACY_FORK.path),
 }
 
 

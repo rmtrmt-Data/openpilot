@@ -10,7 +10,7 @@ from openpilot.selfdrive.carrot.tests.test_vehicle_navi_curve_junction import _m
 from openpilot.selfdrive.carrot.tests.test_vehicle_speed_camera_control import _serv
 
 
-@pytest.fixture(params=[CAR.HYUNDAI_IONIQ_5_PE, CAR.HYUNDAI_IONIQ_5_N, CAR.KIA_EV6_PE, CAR.KIA_EV4, CAR.KIA_PV5])
+@pytest.fixture(params=[CAR.KIA_K8_HEV_PE, CAR.HYUNDAI_IONIQ_5_PE, CAR.HYUNDAI_IONIQ_5_N, CAR.KIA_EV6_PE, CAR.KIA_EV4, CAR.KIA_PV5])
 def navi(monkeypatch, request):
   cs, parsers, packer = _make_hyundai_state(monkeypatch, request.param)
   wrapped = request.param in (CAR.KIA_EV4, CAR.KIA_PV5)
@@ -36,10 +36,22 @@ def navi(monkeypatch, request):
   return SimpleNamespace(cs=cs, parsers=parsers, frame=frame, tick=tick, settled=settled, stub=stub, heartbeat=heartbeat, route=route)
 
 
+def test_only_expose_angle_after_nearer_branch_is_passed(navi):
+  n = navi
+  nearer = n.stub(offset=30, angle=0., STUB_BRANCH_TYPE=0x49, STUB_SUB_PATH_FLAGS=1)
+  ret = n.settled(1.01, nearer, n.stub(offset=105, angle=94.21875))
+  assert ret.vehicleNaviTurnAngle == 0 and ret.vehicleNaviTurnInfo == 2 and ret.vehicleNaviTurnDistance == 105
+  n.cs.totalDistance += 36
+  ret = n.tick(2.04, *n.heartbeat())
+  assert ret.vehicleNaviTurnAngle == 94.21875 and ret.vehicleNaviTurnDistance == 69
+  assert n.tick(2.05, n.route(2), *n.heartbeat()).vehicleNaviTurnAngle == 0
+
+
 def test_selected_route_reaches_atc_contract_and_counts_down(navi):
   n = navi
   ret = n.settled(1.01, n.stub())  # Recorded owner payload: 54m, -84.375deg, rattr=0xAD.
   assert (ret.vehicleNaviTurnSource, ret.vehicleNaviTurnInfo, ret.vehicleNaviTurnDistance) == (2, 1, 54)
+  assert ret.vehicleNaviTurnAngle == -84.375
   n.cs.totalDistance = 20
   # Repeated receipt of the same horizon offset cannot move the target.
   ret = n.tick(2.03)
@@ -47,10 +59,11 @@ def test_selected_route_reaches_atc_contract_and_counts_down(navi):
   ret = n.tick(2.04, n.stub(offset=34))
   assert ret.vehicleNaviTurnDistance == 34
   assert len(n.cs.navi_turn.points) == 1
-  serialized = structs.CarState(vehicleNaviTurnSource=ret.vehicleNaviTurnSource,
+  serialized = structs.CarState(vehicleNaviTurnSource=ret.vehicleNaviTurnSource, vehicleNaviTurnAngle=ret.vehicleNaviTurnAngle,
                                 vehicleNaviTurnInfo=ret.vehicleNaviTurnInfo, vehicleNaviTurnDistance=ret.vehicleNaviTurnDistance)
   with structs.CarState.from_bytes(serialized.to_bytes()) as reader:
     assert reader.vehicleNaviTurnSource == 2 and reader.vehicleNaviTurnInfo == 1
+    assert reader.vehicleNaviTurnAngle == -84.375
 
 
 @pytest.mark.parametrize('extra', [{'STUB_ROAD_ATTR': 0xA6}, {'STUB_PATH_INDEX': 9},

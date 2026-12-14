@@ -138,6 +138,9 @@ def test_cluster_autorun_restarts_without_delay_after_orientation_change(monkeyp
     cluster_autorun.HUD_DEBUG_PARAM: 1,
     cluster_autorun.HUD_ENCODER_PARAM: cluster_autorun.ENCODER_HARDWARE,
     cluster_autorun.HUD_ORIENTATION_PARAM: 0,
+    cluster_autorun.CLUSTER_SCREEN_MODE_PARAM: 0,
+    cluster_autorun.CLUSTER_CAMERA_VIEW_MODE_PARAM: 0,
+    cluster_autorun.CLUSTER_SURROUND_FPS_PARAM: 15,
   }
   runs = []
 

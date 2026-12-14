@@ -513,6 +513,21 @@ def test_section_source_wins_tie_over_spot_camera_source():
   assert source == "hda_section"
 
 
+def test_route_managed_bump_does_not_reappear_after_route_cancel():
+  serv = _serv(1)
+  cs = _car_state(distance=0)
+  cs.vEgo = 11.
+  cs.speedBumpDistance = 50.
+  assert serv._effective_vehicle_bump_distance(cs, 0.5, 10.) == 50.
+  cs.speedBumpRouteManaged = True
+  cs.speedBumpDistance = 49.
+  assert serv._effective_vehicle_bump_distance(cs, 0.5, 10.1) == 49.
+  cs.speedBumpDistance = 0.
+  assert serv._effective_vehicle_bump_distance(cs, 0.5, 10.2) == 0.
+  cs.speedBumpRouteManaged = False
+  assert serv._effective_vehicle_bump_distance(cs, 0.5, 10.3) == 0.
+
+
 def test_vehicle_bump_dropout_hold_bridges_brief_can_gap_and_clears_on_override():
   serv = _serv(1)
   CS = _car_state(distance=0)

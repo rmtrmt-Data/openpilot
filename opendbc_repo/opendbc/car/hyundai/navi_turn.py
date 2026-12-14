@@ -25,21 +25,24 @@ class NaviTurn:
     self.path = None
     self.route_time = self.reset_time = 0
     self.points = []
+    self.intersections = []
+    self.angle = 0.
     self.last_time = self.last_distance = None
     self.explicit_tbt_seen = False
 
   def update(self, cp, distance, *, hda_fresh, link_class, tbt_present=False):
+    self.angle = 0.  # Publish only alongside a positive, current selected-route turn below.
     now = cp._last_update_nanos
     # A disappearing explicit instruction stream is a fault/cancel boundary,
     # not permission to replace it with less specific horizon geometry.
     self.explicit_tbt_seen |= tbt_present
     tbt_present = self.explicit_tbt_seen
     if not math.isfinite(distance):
-      self.path, self.points = None, []
+      self.path, self.points, self.intersections = None, [], []
       return None
     if ((self.last_time is not None and now < self.last_time) or
         (self.last_distance is not None and distance < self.last_distance - 0.5)):
-      self.path, self.points = None, []
+      self.path, self.points, self.intersections = None, [], []
       self.reset_time = now
       self.seen = {self.segment: now, self.stub: now}
       self.last_distance = distance
@@ -58,7 +61,8 @@ class NaviTurn:
             int(position.get('POS_OFFSET', 8191)) != 8191 and
             int(position.get('POS_RANGE_AVG_SPEED', 511)) < 510)
     if not live or tbt_present:
-      self.points = []
+      self.points, self.intersections = [], []
+    self.intersections = [x for x in self.intersections if x >= distance - 5.]
 
     packets = []
     for address, key in ((self.segment, 'BYTE_1'), (self.stub, 'STUB_OFFSET')):
@@ -66,7 +70,7 @@ class NaviTurn:
       count = len(values.get(key, ()))
       if count and (state is None or count > len(state.timestamps) or any(len(v) != count for v in values.values())):
         # A lost reset in an unalignable burst must not leave old turns armed.
-        self.path, self.points = None, []
+        self.path, self.points, self.intersections = None, [], []
         self.reset_time = now
         self.seen = {self.segment: now, self.stub: now}
         return None
@@ -87,19 +91,30 @@ class NaviTurn:
         if raw & 8191 == 8191:
           route = 3
         if route != 1 or path in (0, 63) or path != self.path:
-          self.points = []
+          self.points, self.intersections = [], []
           self.reset_time = timestamp
         self.path = path if route == 1 and path not in (0, 63) else None
         self.route_time = timestamp
       elif live and not tbt_present and timestamp > self.reset_time and self.path is not None:
-        if (int(values['STUB_BRANCH_TYPE']) != 0xA9 or int(values['STUB_SUB_PATH_FLAGS']) != 0 or
-            int(values['STUB_PATH_INDEX']) != self.path):
+        kind, flags = int(values['STUB_BRANCH_TYPE']), int(values['STUB_SUB_PATH_FLAGS'])
+        if int(values['STUB_PATH_INDEX']) != self.path:
+          continue
+        # A nearer through road or alternate branch can make an early lamp ambiguous.
+        # These markers can only veto advance indication, never create a steering target.
+        offset = float(values['STUB_OFFSET'])
+        if (kind, flags) in ((0xA9, 0), (0x49, 1)) and 0 < offset <= 2000:
+          node = distance + offset
+          if not any(abs(node - old) < 8 for old in self.intersections):
+            self.intersections.append(node)
+            self.intersections.sort()
+            del self.intersections[64:]
+        if kind != 0xA9 or flags != 0:
           continue
         if not int(values['STUB_ROAD_ATTR']) & 8:
-          self.points, self.path = [], None
+          self.points, self.path, self.intersections = [], None, []
           self.reset_time = timestamp
           continue
-        offset, angle = float(values['STUB_OFFSET']), float(values['STUB_TURN_ANGLE'])
+        angle = float(values['STUB_TURN_ANGLE'])
         # Only clear city left/right turns. Small bends/forks, U-turns and
         # roundabouts need explicit TBT; do not invent their maneuver type.
         if not (0 < offset <= 2000 and 45 <= abs(angle) <= 135):
@@ -124,7 +139,7 @@ class NaviTurn:
         del self.points[32:]
 
     if self.path is None or not 0 <= now - self.route_time <= 600_000_000_000:
-      self.path, self.points = None, []
+      self.path, self.points, self.intersections = None, [], []
     if not live or tbt_present:
       return None
     remaining = []
@@ -144,4 +159,6 @@ class NaviTurn:
     # Allow the next point to disambiguate compound turns before publishing.
     if now - point['created'] < 1_000_000_000:
       return None
+    if point['target'] > distance and not any(x < point['target'] - 15. for x in self.intersections):
+      self.angle = point['angle']
     return point['side'], point['target'] - distance

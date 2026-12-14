@@ -38,3 +38,11 @@ def test_usb_hot_unplug_is_recognized_through_wrapped_pipeline_errors():
     assert cluster_autorun._is_usb_disconnect_error(exc)
 
   assert not cluster_autorun._is_usb_disconnect_error(RuntimeError("encoder failed"))
+
+
+def test_surround_rate_reaches_manager_render_and_panel_args():
+  from types import SimpleNamespace
+  params = SimpleNamespace(get_bool=lambda key: True, get_int=lambda key: 8 if key == "ClusterHudScreenMode" else 0)
+  fps = cluster_autorun._live_usb_fps(params)
+  args = cluster_autorun._cluster_args(1, 0, cluster_autorun.ENCODER_HARDWARE, usb_fps=fps)
+  assert args[args.index("--fps") + 1] == args[args.index("--usb-display-fps") + 1] == "15"

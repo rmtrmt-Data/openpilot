@@ -1,0 +1,288 @@
+--- a/EN-Advance-turn-signals-by-navigation-angle.md
++++ b/EN-Advance-turn-signals-by-navigation-angle.md
+@@ -28,3 +28,20 @@
+ <!-- CARROT:MANUAL:BEGIN VehicleNaviAtcAngleSignal -->
+-<!-- CARROT:REVIEW reviewed-for="" -->
++<!-- CARROT:REVIEW reviewed-for="998b30030a1d7a963dc7a8d2063f41e2bd8ac861cbdb2c6e81da7d7628fdee01" reviewed-at="2026-12-13T00:00:00+09:00" -->
++<!-- CARROT:SECTION:BEGIN BEHAVIOR -->
++### Behavior
++
++On requests an earlier indicator for a selected city turn. Off retains normal ATC signalling.
++<!-- CARROT:SECTION:END BEHAVIOR -->
++
++<!-- CARROT:SECTION:BEGIN USAGE -->
++### Usage
++
++Check CAN-FD Kick, automatic indicators and stock navigation turn mode. Lever input and lane signals take priority.
++<!-- CARROT:SECTION:END USAGE -->
++
++<!-- CARROT:SECTION:BEGIN REFERENCE -->
++### Reference
++
++The navigation point can differ from the junction entrance. Verify the physical indicator.
++<!-- CARROT:SECTION:END REFERENCE -->
+ <!-- CARROT:MANUAL:END VehicleNaviAtcAngleSignal -->
+--- a/EN-Normal-turn-signal-distance.md
++++ b/EN-Normal-turn-signal-distance.md
+@@ -30,3 +30,20 @@
+ <!-- CARROT:MANUAL:BEGIN VehicleNaviAtcSignalNormal -->
+-<!-- CARROT:REVIEW reviewed-for="" -->
++<!-- CARROT:REVIEW reviewed-for="f927ffa5349c3cc190c945155a42031e1e05652c2b04f4dbe409b38b8d688a5f" reviewed-at="2026-12-13T00:00:00+09:00" -->
++<!-- CARROT:SECTION:BEGIN BEHAVIOR -->
++### Behavior
++
++Increase the distance for earlier indication in this angle band or decrease it for later indication. Six seconds of travel take precedence when longer, up to 120 m.
++<!-- CARROT:SECTION:END BEHAVIOR -->
++
++<!-- CARROT:SECTION:BEGIN USAGE -->
++### Usage
++
++Check CAN-FD Kick, automatic indicators and stock navigation turn mode. Lever input and lane signals take priority.
++<!-- CARROT:SECTION:END USAGE -->
++
++<!-- CARROT:SECTION:BEGIN REFERENCE -->
++### Reference
++
++The navigation point can differ from the junction entrance. Verify the physical indicator.
++<!-- CARROT:SECTION:END REFERENCE -->
+ <!-- CARROT:MANUAL:END VehicleNaviAtcSignalNormal -->
+--- a/EN-Shallow-turn-signal-distance.md
++++ b/EN-Shallow-turn-signal-distance.md
+@@ -30,3 +30,20 @@
+ <!-- CARROT:MANUAL:BEGIN VehicleNaviAtcSignalShallow -->
+-<!-- CARROT:REVIEW reviewed-for="" -->
++<!-- CARROT:REVIEW reviewed-for="15855352b0aa22844969f8ec72598471c30568a14ad92a483cd67ab3615f0751" reviewed-at="2026-12-13T00:00:00+09:00" -->
++<!-- CARROT:SECTION:BEGIN BEHAVIOR -->
++### Behavior
++
++Increase the distance for earlier indication in this angle band or decrease it for later indication. Six seconds of travel take precedence when longer, up to 120 m.
++<!-- CARROT:SECTION:END BEHAVIOR -->
++
++<!-- CARROT:SECTION:BEGIN USAGE -->
++### Usage
++
++Check CAN-FD Kick, automatic indicators and stock navigation turn mode. Lever input and lane signals take priority.
++<!-- CARROT:SECTION:END USAGE -->
++
++<!-- CARROT:SECTION:BEGIN REFERENCE -->
++### Reference
++
++The navigation point can differ from the junction entrance. Verify the physical indicator.
++<!-- CARROT:SECTION:END REFERENCE -->
+ <!-- CARROT:MANUAL:END VehicleNaviAtcSignalShallow -->
+--- a/EN-Sharp-turn-signal-distance.md
++++ b/EN-Sharp-turn-signal-distance.md
+@@ -30,3 +30,20 @@
+ <!-- CARROT:MANUAL:BEGIN VehicleNaviAtcSignalSharp -->
+-<!-- CARROT:REVIEW reviewed-for="" -->
++<!-- CARROT:REVIEW reviewed-for="b85a9ee6a20c4e23c31a5d2624259808326fb0da679c9f4f9587afefc9b74c56" reviewed-at="2026-12-13T00:00:00+09:00" -->
++<!-- CARROT:SECTION:BEGIN BEHAVIOR -->
++### Behavior
++
++Increase the distance for earlier indication in this angle band or decrease it for later indication. Six seconds of travel take precedence when longer, up to 120 m.
++<!-- CARROT:SECTION:END BEHAVIOR -->
++
++<!-- CARROT:SECTION:BEGIN USAGE -->
++### Usage
++
++Check CAN-FD Kick, automatic indicators and stock navigation turn mode. Lever input and lane signals take priority.
++<!-- CARROT:SECTION:END USAGE -->
++
++<!-- CARROT:SECTION:BEGIN REFERENCE -->
++### Reference
++
++The navigation point can differ from the junction entrance. Verify the physical indicator.
++<!-- CARROT:SECTION:END REFERENCE -->
+ <!-- CARROT:MANUAL:END VehicleNaviAtcSignalSharp -->
+--- a/KO-급한-회전-점등-거리.md
++++ b/KO-급한-회전-점등-거리.md
+@@ -30,3 +30,20 @@
+ <!-- CARROT:MANUAL:BEGIN VehicleNaviAtcSignalSharp -->
+-<!-- CARROT:REVIEW reviewed-for="" -->
++<!-- CARROT:REVIEW reviewed-for="b85a9ee6a20c4e23c31a5d2624259808326fb0da679c9f4f9587afefc9b74c56" reviewed-at="2026-12-13T00:00:00+09:00" -->
++<!-- CARROT:SECTION:BEGIN BEHAVIOR -->
++### 동작
++
++값을 올리면 이 각도의 회전을 더 먼 거리에서 알리고, 내리면 더 가까이에서 알립니다. 현재 속도로 6초간 갈 거리가 더 길면 그 거리를 최대 120m까지 적용합니다.
++<!-- CARROT:SECTION:END BEHAVIOR -->
++
++<!-- CARROT:SECTION:BEGIN USAGE -->
++### 사용
++
++CAN-FD Kick과 자동 방향지시등, 순정 내비 회전 모드를 확인하세요. 레버 조작과 차선변경 신호가 우선입니다.
++<!-- CARROT:SECTION:END USAGE -->
++
++<!-- CARROT:SECTION:BEGIN REFERENCE -->
++### 참고
++
++지도 회전 지점과 교차로 입구가 다를 수 있습니다. 운전자가 실제 점등 시점을 확인해야 합니다.
++<!-- CARROT:SECTION:END REFERENCE -->
+ <!-- CARROT:MANUAL:END VehicleNaviAtcSignalSharp -->
+--- a/KO-완만한-회전-점등-거리.md
++++ b/KO-완만한-회전-점등-거리.md
+@@ -30,3 +30,20 @@
+ <!-- CARROT:MANUAL:BEGIN VehicleNaviAtcSignalShallow -->
+-<!-- CARROT:REVIEW reviewed-for="" -->
++<!-- CARROT:REVIEW reviewed-for="15855352b0aa22844969f8ec72598471c30568a14ad92a483cd67ab3615f0751" reviewed-at="2026-12-13T00:00:00+09:00" -->
++<!-- CARROT:SECTION:BEGIN BEHAVIOR -->
++### 동작
++
++값을 올리면 이 각도의 회전을 더 먼 거리에서 알리고, 내리면 더 가까이에서 알립니다. 현재 속도로 6초간 갈 거리가 더 길면 그 거리를 최대 120m까지 적용합니다.
++<!-- CARROT:SECTION:END BEHAVIOR -->
++
++<!-- CARROT:SECTION:BEGIN USAGE -->
++### 사용
++
++CAN-FD Kick과 자동 방향지시등, 순정 내비 회전 모드를 확인하세요. 레버 조작과 차선변경 신호가 우선입니다.
++<!-- CARROT:SECTION:END USAGE -->
++
++<!-- CARROT:SECTION:BEGIN REFERENCE -->
++### 참고
++
++지도 회전 지점과 교차로 입구가 다를 수 있습니다. 운전자가 실제 점등 시점을 확인해야 합니다.
++<!-- CARROT:SECTION:END REFERENCE -->
+ <!-- CARROT:MANUAL:END VehicleNaviAtcSignalShallow -->
+--- a/KO-일반-회전-점등-거리.md
++++ b/KO-일반-회전-점등-거리.md
+@@ -30,3 +30,20 @@
+ <!-- CARROT:MANUAL:BEGIN VehicleNaviAtcSignalNormal -->
+-<!-- CARROT:REVIEW reviewed-for="" -->
++<!-- CARROT:REVIEW reviewed-for="f927ffa5349c3cc190c945155a42031e1e05652c2b04f4dbe409b38b8d688a5f" reviewed-at="2026-12-13T00:00:00+09:00" -->
++<!-- CARROT:SECTION:BEGIN BEHAVIOR -->
++### 동작
++
++값을 올리면 이 각도의 회전을 더 먼 거리에서 알리고, 내리면 더 가까이에서 알립니다. 현재 속도로 6초간 갈 거리가 더 길면 그 거리를 최대 120m까지 적용합니다.
++<!-- CARROT:SECTION:END BEHAVIOR -->
++
++<!-- CARROT:SECTION:BEGIN USAGE -->
++### 사용
++
++CAN-FD Kick과 자동 방향지시등, 순정 내비 회전 모드를 확인하세요. 레버 조작과 차선변경 신호가 우선입니다.
++<!-- CARROT:SECTION:END USAGE -->
++
++<!-- CARROT:SECTION:BEGIN REFERENCE -->
++### 참고
++
++지도 회전 지점과 교차로 입구가 다를 수 있습니다. 운전자가 실제 점등 시점을 확인해야 합니다.
++<!-- CARROT:SECTION:END REFERENCE -->
+ <!-- CARROT:MANUAL:END VehicleNaviAtcSignalNormal -->
+--- a/KO-회전각별-방향지시등-사전-점등.md
++++ b/KO-회전각별-방향지시등-사전-점등.md
+@@ -28,3 +28,20 @@
+ <!-- CARROT:MANUAL:BEGIN VehicleNaviAtcAngleSignal -->
+-<!-- CARROT:REVIEW reviewed-for="" -->
++<!-- CARROT:REVIEW reviewed-for="998b30030a1d7a963dc7a8d2063f41e2bd8ac861cbdb2c6e81da7d7628fdee01" reviewed-at="2026-12-13T00:00:00+09:00" -->
++<!-- CARROT:SECTION:BEGIN BEHAVIOR -->
++### 동작
++
++켜면 선택된 일반도로 회전 지점에 접근할 때 방향지시등만 먼저 요청합니다. 끄면 기존 ATC 신호를 따릅니다.
++<!-- CARROT:SECTION:END BEHAVIOR -->
++
++<!-- CARROT:SECTION:BEGIN USAGE -->
++### 사용
++
++CAN-FD Kick과 자동 방향지시등, 순정 내비 회전 모드를 확인하세요. 레버 조작과 차선변경 신호가 우선입니다.
++<!-- CARROT:SECTION:END USAGE -->
++
++<!-- CARROT:SECTION:BEGIN REFERENCE -->
++### 참고
++
++지도 회전 지점과 교차로 입구가 다를 수 있습니다. 운전자가 실제 점등 시점을 확인해야 합니다.
++<!-- CARROT:SECTION:END REFERENCE -->
+ <!-- CARROT:MANUAL:END VehicleNaviAtcAngleSignal -->
+--- a/ZH-急转弯打灯距离.md
++++ b/ZH-急转弯打灯距离.md
+@@ -30,3 +30,20 @@
+ <!-- CARROT:MANUAL:BEGIN VehicleNaviAtcSignalSharp -->
+-<!-- CARROT:REVIEW reviewed-for="" -->
++<!-- CARROT:REVIEW reviewed-for="b85a9ee6a20c4e23c31a5d2624259808326fb0da679c9f4f9587afefc9b74c56" reviewed-at="2026-12-13T00:00:00+09:00" -->
++<!-- CARROT:SECTION:BEGIN BEHAVIOR -->
++### 行为
++
++调大可更早请求打灯，调小则推迟。如果当前车速下六秒行程更长，则使用该距离，最多 120 米。
++<!-- CARROT:SECTION:END BEHAVIOR -->
++
++<!-- CARROT:SECTION:BEGIN USAGE -->
++### 使用
++
++请检查 CAN-FD Kick、自动打灯和原车导航转弯模式。手动拨杆和变道信号优先。
++<!-- CARROT:SECTION:END USAGE -->
++
++<!-- CARROT:SECTION:BEGIN REFERENCE -->
++### 参考
++
++导航转弯点与实际路口入口可能不同。请确认转向灯实际亮起。
++<!-- CARROT:SECTION:END REFERENCE -->
+ <!-- CARROT:MANUAL:END VehicleNaviAtcSignalSharp -->
+--- a/ZH-按导航转角提前打灯.md
++++ b/ZH-按导航转角提前打灯.md
+@@ -28,3 +28,20 @@
+ <!-- CARROT:MANUAL:BEGIN VehicleNaviAtcAngleSignal -->
+-<!-- CARROT:REVIEW reviewed-for="" -->
++<!-- CARROT:REVIEW reviewed-for="998b30030a1d7a963dc7a8d2063f41e2bd8ac861cbdb2c6e81da7d7628fdee01" reviewed-at="2026-12-13T00:00:00+09:00" -->
++<!-- CARROT:SECTION:BEGIN BEHAVIOR -->
++### 行为
++
++开启后，进入普通道路导航转弯预告距离时提前请求打灯。关闭时沿用原有 ATC 时机。
++<!-- CARROT:SECTION:END BEHAVIOR -->
++
++<!-- CARROT:SECTION:BEGIN USAGE -->
++### 使用
++
++请检查 CAN-FD Kick、自动打灯和原车导航转弯模式。手动拨杆和变道信号优先。
++<!-- CARROT:SECTION:END USAGE -->
++
++<!-- CARROT:SECTION:BEGIN REFERENCE -->
++### 参考
++
++导航转弯点与实际路口入口可能不同。请确认转向灯实际亮起。
++<!-- CARROT:SECTION:END REFERENCE -->
+ <!-- CARROT:MANUAL:END VehicleNaviAtcAngleSignal -->
+--- a/ZH-普通转弯打灯距离.md
++++ b/ZH-普通转弯打灯距离.md
+@@ -30,3 +30,20 @@
+ <!-- CARROT:MANUAL:BEGIN VehicleNaviAtcSignalNormal -->
+-<!-- CARROT:REVIEW reviewed-for="" -->
++<!-- CARROT:REVIEW reviewed-for="f927ffa5349c3cc190c945155a42031e1e05652c2b04f4dbe409b38b8d688a5f" reviewed-at="2026-12-13T00:00:00+09:00" -->
++<!-- CARROT:SECTION:BEGIN BEHAVIOR -->
++### 行为
++
++调大可更早请求打灯，调小则推迟。如果当前车速下六秒行程更长，则使用该距离，最多 120 米。
++<!-- CARROT:SECTION:END BEHAVIOR -->
++
++<!-- CARROT:SECTION:BEGIN USAGE -->
++### 使用
++
++请检查 CAN-FD Kick、自动打灯和原车导航转弯模式。手动拨杆和变道信号优先。
++<!-- CARROT:SECTION:END USAGE -->
++
++<!-- CARROT:SECTION:BEGIN REFERENCE -->
++### 参考
++
++导航转弯点与实际路口入口可能不同。请确认转向灯实际亮起。
++<!-- CARROT:SECTION:END REFERENCE -->
+ <!-- CARROT:MANUAL:END VehicleNaviAtcSignalNormal -->
+--- a/ZH-缓转弯打灯距离.md
++++ b/ZH-缓转弯打灯距离.md
+@@ -30,3 +30,20 @@
+ <!-- CARROT:MANUAL:BEGIN VehicleNaviAtcSignalShallow -->
+-<!-- CARROT:REVIEW reviewed-for="" -->
++<!-- CARROT:REVIEW reviewed-for="15855352b0aa22844969f8ec72598471c30568a14ad92a483cd67ab3615f0751" reviewed-at="2026-12-13T00:00:00+09:00" -->
++<!-- CARROT:SECTION:BEGIN BEHAVIOR -->
++### 行为
++
++调大可更早请求打灯，调小则推迟。如果当前车速下六秒行程更长，则使用该距离，最多 120 米。
++<!-- CARROT:SECTION:END BEHAVIOR -->
++
++<!-- CARROT:SECTION:BEGIN USAGE -->
++### 使用
++
++请检查 CAN-FD Kick、自动打灯和原车导航转弯模式。手动拨杆和变道信号优先。
++<!-- CARROT:SECTION:END USAGE -->
++
++<!-- CARROT:SECTION:BEGIN REFERENCE -->
++### 参考
++
++导航转弯点与实际路口入口可能不同。请确认转向灯实际亮起。
++<!-- CARROT:SECTION:END REFERENCE -->
+ <!-- CARROT:MANUAL:END VehicleNaviAtcSignalShallow -->

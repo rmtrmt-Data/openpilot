@@ -13,6 +13,7 @@ from cluster_config import (
   CLUSTER_PANEL_LAYOUT_DRIVING_RIGHT,
   CLUSTER_SCREEN_MODE_DEBUG_SYSTEM,
   CLUSTER_SCREEN_MODE_FULLSCREEN_3D,
+  CLUSTER_SCREEN_MODE_SURROUND,
   CLUSTER_SCREEN_MODE_TRIP_REPORT,
   cluster_camera_view_is_road_camera,
   cluster_camera_view_prefers_wide,
@@ -91,3 +92,9 @@ def test_cluster_wide_camera_zoom_increases_smoothly_with_speed():
   assert factors == sorted(factors)
   assert factors[0] == 1.0
   assert factors[-1] == 1.55
+
+
+def test_cluster_screen_mode_eight_selects_surround_and_accepts_previous_setting():
+  assert CLUSTER_SCREEN_MODE_SURROUND == 8
+  for value in (8, 9, "surround"):
+    assert normalize_cluster_screen_mode(value) == CLUSTER_SCREEN_MODE_SURROUND

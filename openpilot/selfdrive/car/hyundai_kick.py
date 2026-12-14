@@ -37,6 +37,7 @@ class KickOutput:
     self.bluetooth_lane_id = self.bluetooth_lane_device = None
     self.bluetooth_tap = None
     self.request_side = 0
+    self.request_requires_long = False
     self.accepted_id = None
     self.last_sent = -1.
     self.first_sent = None
@@ -113,7 +114,7 @@ class KickOutput:
     driver_valid = self.driver_direction is not None and 0 <= now - self.driver_stamp < .35
     return enabled and self.owner.held and self.contract_admitted and driver_valid and not driver_active
 
-  def request(self, cs, now, initialized, ready, *, clock=None, model=None, lateral_active=False):
+  def request(self, cs, now, initialized, ready, *, clock=None, model=None, lateral_active=False, long_active=False):
     """Translate the existing source's fresh hold/tap into a leased SPAS direction."""
     enabled = self.configured and self.params.get_bool('IsOnroad') and self.params.get_bool('CanfdBlinkerKick')
     if self.worker is not None and (not enabled or self.worker.process.poll() is not None):
@@ -148,7 +149,12 @@ class KickOutput:
     ident = candidate.get('id')
     side = {'left': 3, 'right': 4}.get(candidate.get('direction'), 0)
     valid_request = isinstance(ident, str) and 0 < len(ident) <= 100 and side != 0
+    requires_long = valid_request and record.get('long_required_id') == ident
+    # Recheck immediately before applying CC, even when the worker still has an older, fresh lease.
+    long_ok = long_active and not getattr(cs, 'brakePressed', False)
     if self.request_id is not None:
+      if ident == self.request_id and requires_long:
+        self.request_requires_long = True
       continuing = (self.tapping and now < self.tap_until or
                     not self.tapping and valid_request and ident == self.request_id and side == self.request_side)
       if self.bluetooth_tap is not None:
@@ -156,7 +162,8 @@ class KickOutput:
         continuing = (healthy and hold is None and isinstance(devices, list) and self.bluetooth_tap.device in devices and
                       self.bluetooth_tap.update(now, cs, model, lateral_active))
       opposite = cs.rightBlinker if self.request_side == 3 else cs.leftBlinker
-      ended = not healthy or not continuing or opposite or now - self.request_started >= 300.
+      ended = (not healthy or not continuing or opposite or now - self.request_started >= 300. or
+               (self.request_requires_long and not long_ok))
       if self.bluetooth_lane_id is not None and (ended or not self.bluetooth_lane_live(now)):
         try:
           previous = read_json(RUNTIME/'boundary-indicator.json', {})
@@ -192,7 +199,9 @@ class KickOutput:
     if valid_request and ident not in self.seen:
       # Consume rejected/expired requests too. Recovery requires a new policy edge.
       self.seen.append(ident)
-      if healthy and self.request_id is None and fresh(candidate.get('time'), now, .4) and not (cs.leftBlinker or cs.rightBlinker):
+      if (healthy and self.request_id is None and fresh(candidate.get('time'), now, .4) and
+          not (cs.leftBlinker or cs.rightBlinker) and (not requires_long or long_ok)):
+        self.request_requires_long = requires_long
         self.request_id, self.request_side = ident, side
         self.request_started, self.tap_until = now, now + 1.6
         self.tbt_lane_id = (ident if side == 4 and isinstance(hold, dict) and hold.get('source') == 'lane' and

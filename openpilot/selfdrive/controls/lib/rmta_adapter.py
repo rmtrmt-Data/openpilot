@@ -1,5 +1,5 @@
 """
-navi-rmtA 1l 브랜치 호환 신호 어댑터 (Cross-Branch Adapter).
+navi-rmtA 1p 브랜치 호환 신호 어댑터 (Cross-Branch Adapter).
 
 서로 다른 CarrotPilot/openpilot 브랜치(navi, ej, carrot-wip 등)의 CarState, CarrotMan,
 DesireHelper 필드 차이를 한 곳에서 표준화해 rmta_overtake.py에 전달합니다.
@@ -116,7 +116,7 @@ def extract_road_snapshot(
   assistant_lane = getattr(dh, "assistant_lane", None)
   assistant_busy = bool(assistant_lane is not None and getattr(assistant_lane, "active", None))
   city_signal = getattr(dh, "city_lane_signal", None)
-  city_signal_busy = bool(city_signal is not None and getattr(city_signal, "request_ns", 0))
+  city_signal_busy = bool(city_signal is not None and (getattr(city_signal, "request_ns", 0) or getattr(city_signal, "blocked_direction", 0)))
   external_lc_busy = tesla_auto_busy or assistant_busy or city_signal_busy
 
   crossing_since = float(getattr(getattr(dh, "crossing", None), "since", -1.0))

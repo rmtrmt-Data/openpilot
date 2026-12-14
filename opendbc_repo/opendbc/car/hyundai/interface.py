@@ -35,9 +35,14 @@ class CarInterface(CarInterfaceBase):
     ret = super().update(can_packets)
     # Passive geometry has independent freshness and never participates in CAN health.
     geometry = getattr(self.CS, "stock_lane_geometry", None)
-    if geometry is not None and can_packets:
+    display = getattr(self.CS, "stock_cluster_display", None)
+    if (geometry is not None or display is not None) and can_packets:
       batches = can_packets if isinstance(can_packets[0], (list, tuple)) else (can_packets,)
-      geometry.publish(ret, batches, batches[-1][0])
+      now = batches[-1][0]
+      if geometry is not None:
+        geometry.publish(ret, batches, now)
+      if display is not None:
+        display.publish(ret, batches, now)
     observer = self.CS.navi_fork
     if observer is not None:
       # Never pass a writable CarState or an ATC object into the observer.
@@ -54,8 +59,27 @@ class CarInterface(CarInterfaceBase):
         turn = observer.atc_turn(observation, ret, self.CS.vehicleNaviCurvePathIndex)
         if turn is not None:
           ret.vehicleNaviTurnSource = 3
+          ret.vehicleNaviTurnAngle = 0.
           ret.vehicleNaviTurnInfo, ret.vehicleNaviTurnDistance = turn
           ret.vehicleNaviTurnDisplayType = 0
+      # A screen-only observation must not write any of the ATC/TBT fields.
+      # ForkObserver validates the calculated path itself and ignores all-FF padding.
+      # In some speed modes that padding makes the separate curve-speed state unavailable.
+      if (getattr(self.CS, "navi_fork_display", False) and not self.CS.navi_turn.explicit_tbt_seen and
+          observation is not None and observation.atc_eligible and
+          (ret.vehicleNaviTurnSource == 3 or (ret.vehicleNaviTurnSource == 2 and ret.vehicleNaviTurnInfo == -1))):
+        fork = ret.init("stockDisplayFork")
+        fork.distanceM = observation.distance
+        fork.selectedDeg = observation.selected_angle
+        fork.otherDeg = observation.selected_angle - observation.delta
+        curves = observer.display_curves(observation)
+        if curves is not None:
+          fork.selectedCurve, fork.otherCurve = curves
+    tracker = getattr(self.CS, 'route_bumps', None)
+    if tracker is not None and (not ret.canValid or ret.canTimeout or ret.vehicleNaviTurnSource == 3):
+      if tracker.active is not None:
+        ret.speedBumpDistance = 0.
+      tracker.clear()
     return ret
 
   @staticmethod

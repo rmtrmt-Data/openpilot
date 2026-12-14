@@ -6,6 +6,8 @@ from openpilot.selfdrive.controls.lib.desire_lib.atc_lanes import AtcLanePolicy,
 
 OCCUPIED_LANE_SIGNAL_LOOKAHEAD_S = 16.
 SIGNAL_EDGE_MEMORY_S = .35
+SIGNAL_WIDTH_MEMORY_S = .4
+SIGNAL_WIDTH_FLOOR_M = 2.35
 
 
 def city_signal_direction(cs, nav, pre_lane_enabled):
@@ -34,7 +36,7 @@ class CityLaneSignal:
     self.hold_id = None
     self.first_light = self.last_light = self.last_update = self.last_speed = self.distance = 0.
     self.last_traffic = -math.inf
-    self.last_open_edge = -math.inf
+    self.last_open_edge = self.last_open_lane = -math.inf
     self.turn_distance = self.turn_source = 0
 
   def end(self, *, cancelled):
@@ -44,7 +46,7 @@ class CityLaneSignal:
     self.hold_id = None
     self.first_light = self.last_light = self.distance = 0.
     self.last_traffic = -math.inf
-    self.last_open_edge = -math.inf
+    self.last_open_edge = self.last_open_lane = -math.inf
 
   def update(self, now, direction, cs, isolation, feedback, turn_distance):
     if self.blocked_direction == direction:
@@ -104,9 +106,15 @@ class CityLaneSignal:
     traffic = side.object_detected_count > 0 or front_clear is False
     if traffic:
       self.last_traffic = now
+    same_request = self.request_ns and self.direction == direction
+    # Only bridge a small width dip after physical light confirmation, never arm or steer on memory.
+    if same_request and side.lane_available and side.lane_change_available_geom:
+      self.last_open_lane = now
+    width_dip = (same_request and self.first_light and not side.lane_available and side.lane_change_available_geom and
+                 0 <= now - self.last_open_lane <= SIGNAL_WIDTH_MEMORY_S and
+                 SIGNAL_WIDTH_FLOOR_M <= side.lane_width < math.inf)
     # A departing object and the adjacent boundary use different filters. Bridge their brief handoff
     # only while this request still has fresh geometry and the same dashed boundary.
-    same_request = self.request_ns and self.direction == direction
     traffic_clearing = same_request and 0 <= now - self.last_traffic <= .4
     obscured_lane = (near and turn_distance <= min(200., OCCUPIED_LANE_SIGNAL_LOOKAHEAD_S * cs.vEgo) and
                      side.lane_line_info_raw in (10, 15) and (traffic or traffic_clearing))
@@ -123,6 +131,6 @@ class CityLaneSignal:
             cs.turnSignalDriverValid and cs.turnSignalDriverDirection == 0 and not cs.blinkerLever and not cs.steeringPressed and
             not cs.steerFaultTemporary and not cs.steerFaultPermanent and not cs.cruiseCancelState and
             not cs.naviTunnel and not cs.naviRoundabout and cs.tbtRearInputsAvailable and not bsd and
-            not outermost and (side.lane_available or obscured_lane) and (side.lane_change_available_geom or keep_lamp) and
+            not outermost and (side.lane_available or obscured_lane or width_dip) and (side.lane_change_available_geom or keep_lamp) and
             side.lane_line_info_raw in (10, 15, 30, 35) and
             line_time > 0 and 0 <= now - line_time < .35)

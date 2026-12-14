@@ -14,6 +14,7 @@ from cluster_models import (
     ClusterUiState,
     DebugPlotSnapshot,
     LaneMarking,
+    LeadStartSample,
     LiveDebugInfo,
     ModelPathPoint,
     NaviDebugInfo,
@@ -54,6 +55,8 @@ ACCELERATION_DUE_TO_GRAVITY = 9.80665
 DEFAULT_MAX_LATERAL_ACCEL = 3.0
 SELFDRIVE_STATE_TIMEOUT_SECONDS = 5.0
 SELFDRIVE_UNRESPONSIVE_TIMEOUT_SECONDS = 10.0
+LIVE_HUD_SENSOR_MAX_AGE_SECONDS = 0.30
+LEAD_START_MAX_EGO_SPEED_KPH = 0.6
 
 
 def deceleration_source_display_label(source: str | None) -> str:
@@ -146,6 +149,7 @@ class OpenpilotLiveSource:
         self.last_state: ClusterUiState | None = None
         self.start_t = time.monotonic()
         self.frames = 0
+        self._current_car_params_loaded = False
         self.params: Any | None = None
         self.params_memory: Any | None = None
         self._energy_gauge_label = "fuel"
@@ -195,16 +199,29 @@ class OpenpilotLiveSource:
             pass
 
     def _load_cached_car_params(self) -> None:
+        self._apply_current_car_params(self._read_cached_car_params("CarParams"))
+        if not self._current_car_params_loaded:
+            # Only the display identity is usable from the previous drive.
+            cached = self._read_cached_car_params("CarParamsPersistent")
+            self.parser.car_fingerprint = str(safe_get(cached, "carFingerprint", "") or "")
+
+    def _read_cached_car_params(self, key: str) -> Any | None:
         if self.params is None:
-            return
+            return None
         try:
             from openpilot.cereal import car
 
-            car_params_bytes = self.params.get("CarParams")
+            car_params_bytes = self.params.get(key)
             if car_params_bytes:
-                self.parser._update_car_params(self.messaging.log_from_bytes(car_params_bytes, car.CarParams))
+                return self.messaging.log_from_bytes(car_params_bytes, car.CarParams)
         except Exception:
             pass
+        return None
+
+    def _apply_current_car_params(self, car_params: Any) -> None:
+        if safe_get(car_params, "carFingerprint", ""):
+            self.parser._update_car_params(car_params)
+            self._current_car_params_loaded = True
 
     def _load_cached_calibration(self) -> None:
         if self.params is None or self.log is None:
@@ -311,9 +328,16 @@ class OpenpilotLiveSource:
         if onroad_state is not None:
             self.parser.trip_report_tracker.set_onroad(onroad_state)
         if self._service_alive("carState"):
+            if self.frames == 0 and not self._current_car_params_loaded:
+                # card writes CarParams before sending carState. Its initial IPC message can be missed.
+                self._apply_current_car_params(self._read_cached_car_params("CarParams"))
             profile_stage = self._profile_start()
             event_t = self._service_time("carState")
-            frame = self.parser._frame_from_car_state(self.sm["carState"], event_t)
+            display_time = time.monotonic()
+            can_clock_offset = time.clock_gettime(time.CLOCK_BOOTTIME) - display_time if hasattr(time, "CLOCK_BOOTTIME") else 0.
+            frame = self.parser._frame_from_car_state(self.sm["carState"], event_t, display_time=display_time,
+                                                      car_state_valid=self._service_valid("carState"),
+                                                      can_clock_offset=can_clock_offset)
             self._profile_add("source.live.car_frame", profile_stage)
 
             profile_stage = self._profile_start()
@@ -325,6 +349,8 @@ class OpenpilotLiveSource:
             return self.last_state
 
         profile_stage = self._profile_start()
+        if self._standby_state.car_fingerprint != self.parser.car_fingerprint:
+            self._standby_state = replace(self._standby_state, car_fingerprint=self.parser.car_fingerprint)
         state = self._standby_state
         self._profile_add("source.live.standby_state", profile_stage)
 
@@ -454,6 +480,7 @@ class OpenpilotLiveSource:
             vehicle_navi_curve_speed_kph = min(raw_curve_speed, VEHICLE_NAVI_CURVE_SPEED_MAX_KPH)
         vehicle_navi_curve_is_ramp = bool(vehicle_navi_curve_speed_kph is not None and safe_get(carrot_man, "vehicleNaviCurveIsRamp", False))
         vehicle_navi_junction_badge = ""
+        stock_fresh = onroad and not external_nav_active and self._fresh_sensor_time("carState", now) is not None
         if not external_nav_active:
             vehicle_navi_junction_badge = format_vehicle_navi_junction(
                 int(safe_get(carrot_man, "vehicleNaviJunctionType", 0) or 0),
@@ -480,10 +507,13 @@ class OpenpilotLiveSource:
         return replace(
             state,
             onroad=onroad,
+            assist_activity=state.assist_activity if onroad and self._fresh_sensor_time("carControl", now) is not None else None,
             alert=self._live_cluster_alert(state.alert, onroad),
             egpu_active=getattr(self, "_egpu_active", False),
             external_compute_label=getattr(self, '_external_compute_label', ''),
             external_nav_active=external_nav_active,
+            stock_lanes=state.stock_lanes if stock_fresh else None,
+            stock_turn=state.stock_turn if stock_fresh else None,
             vehicle_navi_available=vehicle_navi_available,
             speed_limit_kph=speed_limit_kph,
             speed_limit_source=speed_limit_source,
@@ -502,7 +532,54 @@ class OpenpilotLiveSource:
             vehicle_navi_curve_speed_kph=vehicle_navi_curve_speed_kph,
             vehicle_navi_curve_is_ramp=vehicle_navi_curve_is_ramp,
             vehicle_navi_junction_badge=vehicle_navi_junction_badge,
+            lead_start_sample=self._lead_start_sample(car_state, now) if onroad else None,
+            blindspot_data_valid=bool(
+                car_state is not None
+                and safe_get(car_state, "canValid", True)
+                and self._fresh_sensor_time("carState", now) is not None
+            ),
         )
+
+    def _lead_start_sample(self, car_state: Any | None, now: float) -> LeadStartSample | None:
+        if str(safe_get(car_state, "gearShifter", "")) != "drive" or not safe_get(car_state, "standstill", False):
+            return None
+        speed = safe_optional_float(car_state, "vEgoRaw")
+        if speed is None or abs(speed) * 3.6 > LEAD_START_MAX_EGO_SPEED_KPH:
+            return None
+        if self._fresh_sensor_time("carState", now) is None or self._fresh_sensor_time("radarState", now) is None:
+            return None
+
+        lead = safe_get(self._service_data("radarState"), "leadOne")
+        track_id = safe_get(lead, "radarTrackId")
+        if not (
+            safe_get(lead, "status", False)
+            and safe_get(lead, "radar", False)
+            and isinstance(track_id, int)
+            and track_id >= 0
+        ):
+            return None
+
+        measured_t = self._fresh_sensor_time("liveTracks", now)
+        if measured_t is None:
+            return None
+        for point in safe_get(self._service_data("liveTracks"), "points", ()) or ():
+            if safe_get(point, "trackId") != track_id or not safe_get(point, "measured", False):
+                continue
+            distance = safe_optional_float(point, "dRel")
+            relative_speed = safe_optional_float(point, "vRel")
+            if distance is not None and distance > 0.0 and relative_speed is not None:
+                return LeadStartSample(track_id, measured_t, distance, relative_speed)
+        return None
+
+    def _fresh_sensor_time(self, service: str, now: float) -> float | None:
+        sm = getattr(self, "sm", None)
+        if not getattr(sm, "valid", {}).get(service, False):
+            return None
+        stamp_ns = finite_float(getattr(sm, "logMonoTime", {}).get(service))
+        if stamp_ns is None or stamp_ns <= 0.0:
+            return None
+        stamp_s = stamp_ns / 1_000_000_000.0
+        return stamp_s if 0.0 <= now - stamp_s <= LIVE_HUD_SENSOR_MAX_AGE_SECONDS else None
 
     def _live_cluster_alert(self, current_alert: ClusterAlert | None, onroad: bool) -> ClusterAlert | None:
         now = time.monotonic()
@@ -630,7 +707,7 @@ class OpenpilotLiveSource:
         if service == "drivingModelData":
             self.parser._update_driving_model(data)
         elif service == "modelV2":
-            self.parser._update_model_v2(data, event_t)
+            self.parser._update_model_v2(data, event_t, valid=self._service_valid(service))
         elif service == "lateralPlan":
             self.parser._update_lateral_plan(data)
         elif service in ("navInstruction", "navInstructionCarrot"):
@@ -646,7 +723,7 @@ class OpenpilotLiveSource:
         elif service == "selfdriveState":
             self.parser._update_selfdrive_state(data, event_t)
         elif service == "carControl":
-            self.parser._update_car_control(data)
+            self.parser._update_car_control(data, event_t, valid=self._service_valid(service))
         elif service == "deviceState":
             self.parser._update_device_state(data)
         elif service == "roadCameraState":
@@ -658,7 +735,7 @@ class OpenpilotLiveSource:
         elif service == "livePose":
             self.parser._update_live_pose(data, event_t)
         elif service == "carParams":
-            self.parser._update_car_params(data)
+            self._apply_current_car_params(data)
         elif service == "radarState":
             self.parser._update_radar_state(data, event_t)
         elif service == "liveTracks":

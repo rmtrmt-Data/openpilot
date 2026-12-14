@@ -1,0 +1,5 @@
+newmtl rgb_ffffff
+Ka 1 1 1
+Kd 1 1 1
+illum 1
+map_Kd k8_park_surface.jpg

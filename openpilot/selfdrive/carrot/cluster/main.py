@@ -34,11 +34,13 @@ from cluster_config import (
     CLUSTER_SCREEN_MODE_DEBUG_GRAPH_RIGHT,
     CLUSTER_SCREEN_MODE_NAVI,
     CLUSTER_SCREEN_MODE_PARAM,
+    CLUSTER_SURROUND_FPS_PARAM,
     CLUSTER_THEME_PARAM,
     DESIGN_HEIGHT,
     DESIGN_WIDTH,
     normalize_cluster_brightness_percent,
     cluster_camera_view_is_road_camera,
+    cluster_live_usb_fps,
     normalize_cluster_camera_view_mode,
     normalize_cluster_encoder_mode,
     normalize_cluster_panel_layout,
@@ -287,7 +289,11 @@ class ClusterClockVisibilityParamReader:
 
 
 class ClusterUsbFpsReader:
-    def __init__(self, normal_fps: float = 10.0, *, egpu_max_fps: float = 5.0) -> None:
+    def __init__(self, normal_fps: float = 10.0, *, egpu_max_fps: float = 5.0,
+                 live_usb: bool = False, screen_mode=None, camera_view_mode=None) -> None:
+        self.live_usb = live_usb
+        self.screen_mode = screen_mode
+        self.camera_view_mode = camera_view_mode
         self.normal_fps = normal_fps
         self.egpu_max_fps = egpu_max_fps
         self._params = None
@@ -299,6 +305,14 @@ class ClusterUsbFpsReader:
             pass
 
     def read(self) -> float:
+        if self.live_usb and self._params is not None:
+            try:
+                screen = self.screen_mode if self.screen_mode is not None else self._params.get_int(CLUSTER_SCREEN_MODE_PARAM)
+                view = self.camera_view_mode if self.camera_view_mode is not None else self._params.get_int(CLUSTER_CAMERA_VIEW_MODE_PARAM)
+                return cluster_live_usb_fps(screen, view, self._params.get_bool("UsbGpuActive"),
+                                            self._params.get_int(CLUSTER_SURROUND_FPS_PARAM))
+            except (AttributeError, TypeError, ValueError, RuntimeError):
+                pass
         if self._params is None:
             return self.normal_fps
         try:
@@ -1959,7 +1973,7 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help=(
             "Target refresh rate. Use 0 for uncapped/as-fast-as-possible. "
-            "Live USB output on devices is fixed at 10 FPS, or 5 FPS with eGPU."
+            "Live USB 3D Surround targets 5-30 FPS (default 15); other layouts use 10 FPS, or 5 FPS with eGPU."
         ),
     )
     parser.add_argument(
@@ -2336,7 +2350,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--screen-mode",
         default=None,
-        help=f"HUD screen override: 3d-fullscreen, default, debug-system, trip-report, or navi; default reads {CLUSTER_SCREEN_MODE_PARAM}.",
+        help=f"HUD screen override: 3d-fullscreen, default, debug-system, trip-report, navi, or surround; default reads {CLUSTER_SCREEN_MODE_PARAM}.",
     )
     parser.add_argument(
         "--cluster-hud-mode",
@@ -2511,9 +2525,9 @@ def resolve_usb_output_rate(args: argparse.Namespace):
     usb_fps_reader = None
     usb_output_enabled = args.output in ("usb", "both")
     if TICI and args.input == "live" and usb_output_enabled:
-        usb_fps_reader = ClusterUsbFpsReader()
+        usb_fps_reader = ClusterUsbFpsReader(live_usb=True, screen_mode=args.screen_mode, camera_view_mode=args.camera_view_mode)
         target_fps = usb_fps_reader.read()
-        fps_source = "fixed USB policy"
+        fps_source = "live USB layout policy"
     elif usb_output_enabled and args.usb_codec == "h264" and not args.fps_from_cli:
         target_fps = float(args.usb_h264_fps)
         fps_source = "--usb-h264-fps"
