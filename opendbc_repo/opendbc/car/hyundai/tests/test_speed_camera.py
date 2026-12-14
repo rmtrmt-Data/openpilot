@@ -3,6 +3,7 @@ from collections import deque
 from pathlib import Path
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 from opendbc.can import CANParser
@@ -1573,6 +1574,22 @@ def _decel(pressed):
 
 def _decel_types(events):
   return [(str(event.type), event.pressed) for event in events if event.type == ButtonType.decelCruise]
+
+
+def test_section_cruise_step_crosses_allowance_with_capnp_message():
+  state = _section_state()
+  state.speedcamSafetyFactor = 1.07
+  state._apply_section_average(_section_ret(clu_ratio=1.0), False, False, False)
+  state.speedcam_time += 1.9  # Bank just enough for an allowance between 89 and 90 km/h.
+  # A cruise button changes which operand of min() wins. np.clip returns a NumPy scalar.
+  for setting in (90.0, 89.0, 90.0):
+    state.speedcam_v_cruise = np.clip(setting, 20.0, 150.0)
+    ret = structs.CarState.new_message(vEgo=18.4, vCluRatio=1.0, vehicleNaviSectionActive=True,
+                                       vehicleNaviSpeed=80.0, speedLimit=80.0)
+    state._apply_section_average(ret, False, False, False)
+    allowance = state.section_average.allowance_kph(state.speedcam_time, state.totalDistance)
+    assert 89.0 < allowance < 90.0
+    assert ret.vehicleNaviSpeed == pytest.approx(min(allowance, setting) / 1.07)
 
 
 def test_section_minus_buttons_always_pass_through_to_cruise():

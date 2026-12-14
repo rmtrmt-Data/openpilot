@@ -1,0 +1,44 @@
+--- a/EN-Conditional-Exit-Ramp-Curve-Pre-Deceleration.md
++++ b/EN-Conditional-Exit-Ramp-Curve-Pre-Deceleration.md
+@@ -28,3 +28,18 @@
+ <!-- CARROT:MANUAL:BEGIN VehicleNaviRampCurveControl -->
+-<!-- CARROT:REVIEW reviewed-for="" -->
++<!-- CARROT:REVIEW reviewed-for="d3b9564c96b766e2a654c2247fb396ad30aea7871d851e7ff72d56ca0c108c1b" reviewed-at="2026-12-14T06:00:43+00:00" -->
++<!-- CARROT:SECTION:BEGIN BEHAVIOR -->
++### Behavior
++
++On the K8 Hybrid PE, this setting can also soften acceleration when a followed vehicle leaves at a fork and the car enters a lower-speed connector. Switching it off disables that limit.
++<!-- CARROT:SECTION:END BEHAVIOR -->
++<!-- CARROT:SECTION:BEGIN USAGE -->
++### Usage
++
++Use stock route driving and CAN deceleration mode 2 or 3 with longitudinal control active. The acceleration limit can apply with main-road curve control off.
++<!-- CARROT:SECTION:END USAGE -->
++<!-- CARROT:SECTION:BEGIN REFERENCE -->
++### Reference
++
++The FORK label alone cannot trigger it. Pedal input, a new lead or loss of the route cancels it.
++<!-- CARROT:SECTION:END REFERENCE -->
+ <!-- CARROT:MANUAL:END VehicleNaviRampCurveControl -->
+--- a/KO-진출-램프-사전-커브-감속(조건부).md
++++ b/KO-진출-램프-사전-커브-감속(조건부).md
+@@ -28,3 +28,18 @@
+ <!-- CARROT:MANUAL:BEGIN VehicleNaviRampCurveControl -->
+-<!-- CARROT:REVIEW reviewed-for="" -->
++<!-- CARROT:REVIEW reviewed-for="d3b9564c96b766e2a654c2247fb396ad30aea7871d851e7ff72d56ca0c108c1b" reviewed-at="2026-12-14T06:00:43+00:00" -->
++<!-- CARROT:SECTION:BEGIN BEHAVIOR -->
++### 동작
++
++K8 하이브리드 PE에서 분기 직전 앞차 추종이 끝나고 제한속도가 낮은 연결로에 들어가면 재가속을 잠시 줄입니다. 이 설정을 끄면 재가속 완화도 꺼집니다.
++<!-- CARROT:SECTION:END BEHAVIOR -->
++<!-- CARROT:SECTION:BEGIN USAGE -->
++### 사용
++
++순정 경로 주행과 내비 CAN 감속 모드 2 또는 3에서 롱컨을 사용할 때 적용합니다. 일반 커브 감속을 꺼도 재가속 완화는 작동할 수 있습니다.
++<!-- CARROT:SECTION:END USAGE -->
++<!-- CARROT:SECTION:BEGIN REFERENCE -->
++### 참고
++
++FORK 표시만으로 작동하지 않습니다. 페달 입력, 앞차 재인식 또는 경로 무효 시 해제합니다.
++<!-- CARROT:SECTION:END REFERENCE -->
+ <!-- CARROT:MANUAL:END VehicleNaviRampCurveControl -->

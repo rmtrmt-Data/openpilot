@@ -33,6 +33,7 @@ class StockCanProfile:
   display_icons: DisplayIconProfile | None = None
   rear_lamp_bus: int | None = None
   lane_geometry: LaneGeometryProfile | None = None
+  ramp_entry_guard: bool = False
 
 
 CCNC_DISPLAY_ICONS = DisplayIconProfile(bus=2, message="CCNC_0x162", slots=(
@@ -46,6 +47,7 @@ CCNC_DISPLAY_ICONS = DisplayIconProfile(bus=2, message="CCNC_0x162", slots=(
 
 STOCK_CAN_PROFILES: dict[str, StockCanProfile] = {
   "KIA_K8_HEV_PE": StockCanProfile(
+    ramp_entry_guard=True,
     display_icons=CCNC_DISPLAY_ICONS, rear_lamp_bus=0,
     lane_geometry=LaneGeometryProfile(bus=0, message="CCNC_0x1B5", counter_signal="COUNTER", quality_signals=("LEFT_QUAL", "RIGHT_QUAL"),
                                       position_signals=("LEFT_POSITION", "RIGHT_POSITION"), valid_qualities=(2, 3),

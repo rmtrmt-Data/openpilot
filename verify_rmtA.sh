@@ -2,11 +2,11 @@
 set -euo pipefail
 
 echo "=========================================="
-echo "  navi-rmtA 1u 6-Layer Verification Suite"
+echo "  navi-rmtA 1w 6-Layer Verification Suite"
 echo "=========================================="
 
 
-REQUIRED_UPSTREAM_SHA="9c5bdfea80316dbdc9cc0ed8816195665de7eb27"
+REQUIRED_UPSTREAM_SHA="0b4500fc6b134943f1f5ab606ef46a12ead41560"
 
 # Layer 0: Repo-root, CRLF/BOM, conflict markers & upstream ancestor guard
 echo "[Layer 0] Repo-root, CRLF/BOM, conflict markers & upstream sync check..."
@@ -35,11 +35,14 @@ python3 - << 'PYEOF'
 import pathlib, re
 
 patch_files = [
+  "opendbc_repo/opendbc/car/hyundai/carstate.py",
+  "opendbc_repo/opendbc/car/stock_can/profiles.py",
   "openpilot/common/params_keys.h",
   "openpilot/selfdrive/carrot/carrot_serv.py",
   "openpilot/selfdrive/carrot_settings.json",
   "openpilot/selfdrive/controls/lib/desire_helper.py",
   "openpilot/selfdrive/controls/lib/longitudinal_planner.py",
+  "openpilot/selfdrive/controls/lib/ramp_entry.py",
   "openpilot/selfdrive/controls/lib/rmta_adapter.py",
   "openpilot/selfdrive/controls/lib/rmta_config.py",
   "openpilot/selfdrive/controls/lib/rmta_overtake.py",
@@ -52,19 +55,22 @@ for fn in patch_files:
   assert b"\r\n" not in raw_b, f"CRLF line endings detected in {fn}"
   txt = raw_b.decode("utf-8")
   assert not marker_re.search(txt), f"Git conflict marker detected in {fn}"
-print("  PASS: 9/9 patch files clean (LF-only, no BOM, 0 conflict markers).")
+print("  PASS: 12/12 patch files clean (LF-only, no BOM, 0 conflict markers).")
 PYEOF
 
 # Layer 1: Python bytecode syntax check (6/6)
 echo "[Layer 1] py_compile check..."
 python3 -m py_compile \
+  opendbc_repo/opendbc/car/hyundai/carstate.py \
+  opendbc_repo/opendbc/car/stock_can/profiles.py \
+  openpilot/selfdrive/controls/lib/ramp_entry.py \
   openpilot/selfdrive/controls/lib/rmta_config.py \
   openpilot/selfdrive/controls/lib/rmta_adapter.py \
   openpilot/selfdrive/controls/lib/rmta_overtake.py \
   openpilot/selfdrive/controls/lib/desire_helper.py \
   openpilot/selfdrive/carrot/carrot_serv.py \
   openpilot/selfdrive/controls/lib/longitudinal_planner.py
-echo "  PASS: 6/6 Python files compiled cleanly."
+echo "  PASS: 9/9 Python files compiled cleanly."
 
 # Layer 2: Schema parity (params_keys.h <-> carrot_settings.json params <-> menu)
 echo "[Layer 2] Schema & Menu parity check..."
@@ -101,7 +107,7 @@ p_names = [p["name"] for p in csj["params"]]
 p_dups = [k for k, c in Counter(p_names).items() if c > 1]
 assert not p_dups, f"Duplicate params in carrot_settings.json: {p_dups}"
 params_map = {p["name"]: p for p in csj["params"]}
-for up_lat in ("LatAccelMaxLow", "LatAccelMaxHigh", "LatJerkMax"):
+for up_lat in ("LatAccelMaxLow", "LatAccelMaxHigh", "LatJerkMax", "VehicleNaviRampCurveControl"):
   assert up_lat in params_map, f"Upstream 9c5bdfea key missing in carrot_settings.json: {up_lat}"
 for k in bool_keys:
   assert k in params_map and params_map[k]["default"] == 0 and params_map[k].get("control") == "toggle"
@@ -170,6 +176,13 @@ assert "_overtake_elapsed_s >= 60.0" not in rmta
 assert "is_curve_road_ok" not in rmta
 assert "if driver_intervened and (self.lc_requested or self.overtake_active):" in rmta, "Driver cancel cooldown fix missing!"
 assert "self.cfg.overtake_boost_max_s" in rmta, "Way-B boost max duration cap missing!"
+assert "_r_static_mem_s" in rmta and "_l_slow_mem_s" in rmta and "_ramp_open_hold_ot_s" in rmta, "1v overtake guards missing!"
+assert "_rmta_cancel_keep_dir" in dh and "_rmta_cancel_keep_s" in dh, "1v desire_helper reverse keep pulse missing!"
+assert "RampEntryGuard" in lp and "apply_ramp_entry_guard" in lp, "Upstream 0b4500fc RampEntryGuard missing in longitudinal_planner.py!"
+prof_src = pathlib.Path("opendbc_repo/opendbc/car/stock_can/profiles.py").read_text(encoding="utf-8")
+assert "ramp_entry_guard=True" in prof_src, "Upstream 0b4500fc ramp_entry_guard missing in profiles.py!"
+cs_h_src = pathlib.Path("opendbc_repo/opendbc/car/hyundai/carstate.py").read_text(encoding="utf-8")
+assert "float(navi_speed)" in cs_h_src, "Upstream 164a7799 float(navi_speed) fix missing in carstate.py!"
 print("  PASS: 3-module separation, whitelist defense, and zero-I/O off-state verified.")
 PYEOF
 
@@ -335,7 +348,23 @@ assert load_rmta_config(FakeParams({"K8OvertakeBoostKph": 14})).overtake_boost_m
 assert RmtAConfig(overtake_boost_max_s=9999.0).sanitized().overtake_boost_max_s == 600.0
 assert RmtAConfig(overtake_boost_max_s=5.0).sanitized().overtake_boost_max_s == 30.0
 
-print("  PASS: All 1u behavioral, whitelist, UI, K8ArterialRoadMode(0/1/2), 12s red-grace & upstream sync tests PASSED.")
+
+# Test 7 (1v): Congestion 0.72, static right hold 15s, _l_slow_mem_s 9s, _ramp_open_hold_ot_s isolation, RampEntryGuard
+cfg_1v = RmtAConfig()
+assert cfg_1v.congestion_ratio == 0.60
+assert cfg_1v.return_congestion_ratio == 0.72
+assert cfg_1v.right_static_hold_s == 15.0
+assert cfg_1v.left_slow_mem_s == 9.0
+assert cfg_1v.manual_lc_cooldown_s == 25.0
+assert cfg_1v.driver_cancel_keep_s == 2.2
+assert cfg_1v.open_fast_max_d0_m == 55.0
+
+from ramp_entry import RampEntryGuard
+reg = RampEntryGuard()
+assert reg is not None
+
+print("  PASS: All 1w behavioral, whitelist, UI, K8ArterialRoadMode(0/1/2), 12s red-grace & upstream 0b4500fc sync tests PASSED.")
+
 PYEOF
 
 

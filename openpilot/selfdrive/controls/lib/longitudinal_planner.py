@@ -7,6 +7,7 @@ import numpy as np
 from openpilot.cereal import log
 import openpilot.cereal.messaging as messaging
 from opendbc.car.interfaces import ACCEL_MIN, ACCEL_MAX
+from opendbc.car.stock_can.profiles import get_stock_can_profile
 from openpilot.common.constants import CV
 from openpilot.common.filter_simple import FirstOrderFilter
 from openpilot.common.realtime import DT_MDL
@@ -31,6 +32,7 @@ from openpilot.selfdrive.controls.lib.longitudinal_preview import (
   rate_limit_preview,
 )
 from openpilot.selfdrive.controls.lib.turn_accel import get_future_curvature, limit_accel_in_turns
+from openpilot.selfdrive.controls.lib.ramp_entry import RampEntryGuard
 from openpilot.selfdrive.car.cruise import V_CRUISE_MAX, V_CRUISE_UNSET
 from openpilot.common.swaglog import cloudlog
 from openpilot.common.params import Params
@@ -97,6 +99,9 @@ class LongitudinalPlanner:
     self.v_cruise_kph = 0.0
 
     self.params = Params()
+    profile = get_stock_can_profile(CP.carFingerprint)
+    self.ramp_entry = RampEntryGuard() if CP.openpilotLongitudinalControl and profile and profile.ramp_entry_guard else None
+    self.ramp_entry_enabled = False
     self.coasting = CruiseCoastingPlan()
     self.coasting_percent = 0
     self.coasting_param_time = 1.0
@@ -190,6 +195,10 @@ class LongitudinalPlanner:
       self.coasting_param_time = 0.0
       self.coasting_percent = coasting_percent(self.params.get_int('CruiseCoastingPercent'))
       self.lead2_predecel_enabled = self.params.get_bool('Lead2PreDecelEnable')
+      if self.ramp_entry is not None:
+        self.ramp_entry_enabled = (self.params.get_bool('VehicleNaviRampCurveControl') and
+                                   self.params.get_bool('VehicleNaviRouteDrive') and
+                                   self.params.get_int('VehicleNaviCanControl') in (2, 3))
       self._rmta_cfg = load_rmta_config(self.params)
       try:
         self.rmta_overtake_accel_margin = (
@@ -570,10 +579,30 @@ class LongitudinalPlanner:
 
     self.update_coasting(sm, carrot, v_cruise_kph, v_cruise, reset_state,
                          force_slow_decel, coasting_turn_blocked, cutin_predecel_limit)
+    if self.ramp_entry is not None:
+      self.apply_ramp_entry_guard(sm, reset_state or force_slow_decel)
     self.apply_signal_stop_prepare(sm, carrot, reset_state)
     self.apply_signal_start_guard(carrot, v_ego)
     if getattr(self, 'tesla_traffic_decision', None) is not None:
       self.apply_tesla_traffic_stop()
+
+  def apply_ramp_entry_guard(self, sm, reset, now=None):
+    cs = sm['carState']
+    nav = get_carrot_man(sm)
+    enabled = (self.ramp_entry_enabled and not reset and self.mpc.mode == 'acc' and self.mpc.solution_status == 0 and
+               not self.output_should_stop and sm['carControl'].longActive and nav is not None and not nav.externalRouteActive and
+               sm.all_checks(service_list=['carState', 'carControl', 'radarState', 'modelV2']))
+    # plannerd can be triggered by liveTracks as well as modelV2.
+    now = time.monotonic() if now is None else now
+    previous = self.ramp_entry.last_target
+    elapsed = now - self.ramp_entry.last_time if self.ramp_entry.last_time is not None else self.dt
+    target = self.ramp_entry.update(now, cs, sm['radarState'].leadOne,
+                                    self.mpc.source, self.output_a_target, enabled=enabled)
+    if target < self.output_a_target:
+      self.output_a_target = target
+      self.output_v_target_now = min(self.output_v_target_now, cs.vEgo + target * self.dt)
+      self.output_j_target_now = min(self.output_j_target_now, (target - previous) / elapsed)
+      self.a_desired = min(self.a_desired, target)
 
   def apply_signal_stop_prepare(self, sm, carrot, reset_state, now=None):
     from openpilot.selfdrive.carrot.signal_stop_prepare import prepare_lead_blocked

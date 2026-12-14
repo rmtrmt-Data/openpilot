@@ -31,7 +31,8 @@ class RmtAConfig:
   min_cruise_kph: float = 70.0            # 추월 진입 & 정체 판정 최소 설정속도 (km/h, 55~120)
   road_ok_min_kph: float = 60.0           # 고속도로/전용도로 확인 최소 주행속도 (km/h, 50~min_cruise)
   hard_clear_min_kph: float = 55.0        # 강제 해제 / 진입 직전 최소 주행속도 (km/h, 45~road_ok_min)
-  congestion_ratio: float = 0.60          # 정체 판정 비율 (실주행 < 설정속도 * 비율, 0.40~0.85)
+  congestion_ratio: float = 0.60          # 전역 정체 판정 비율 (실주행 < 설정속도 * 비율, 0.40~0.75; 트럭 추월 보존)
+  return_congestion_ratio: float = 0.72   # 추월 복귀(overtake_return) 전용 서행/공사 정체 차단 비율 (congestion_ratio~0.85)
   low_limit_zone_kph: float = 60.0        # 본선 톨게이트·공사구간 제한속도 차단 상한 (km/h, 30~80)
   low_limit_debounce_s: float = 1.5       # 제한속도 차단 디바운스 (초, 0.3~5.0)
   tunnel_exit_hold_s: float = 3.0         # 터널 출구 화이트아웃 안정화 대기 (초, 0.0~10.0)
@@ -49,6 +50,9 @@ class RmtAConfig:
   mid_speed_lead_s: float = 3.0           # 중간 속도차 지속 확인시간 (초, 1.0~low_speed_lead_s)
   preempt_lead_s: float = 1.2             # 선제 추월 지속 확인시간 (초, 0.5~mid_speed_lead_s)
   left_clear_confirm_s: float = 1.2       # 좌측 차선 안전 확인 유지시간 (초, 0.5~4.0)
+  left_slow_mem_s: float = 9.0            # 좌측 차로 저속/정체 차량 기억시간 (초, 2.0~25.0; 1v 레이더 순단 추월 방지)
+  right_static_hold_s: float = 15.0       # 우측 정지/초저속 물체 1틱 포착 시 복귀 차단 시간 (초, 5.0~30.0; 1v)
+  right_static_max_kph: float = 15.0      # 우측 정지/초저속 물체 속도 상한 (km/h, 5.0~30.0; 1v)
 
   # ── 4. 추월 완료 & 대형차 복귀 여유 (1m 2-트랙 조기복귀 & 분기로/유령상태 방어) ──
   pass_confirm_clear_s: float = 1.3       # 후측방 15m 해제 후 추가 여유 (초, 0.6~4.0)
@@ -58,6 +62,7 @@ class RmtAConfig:
   open_fast_margin_m: float = 30.0        # 우측 개방 조기복귀 보수적 상대전진 여유거리 (m, 15~60)
   open_fast_unseen_accel_ms: float = 2.0  # 미감지 대상차 가속 여유 (m/s, ~7.2 km/h, 0.5~6.0)
   open_fast_lead_r_min_m: float = 120.0   # 우측 개방 조기복귀 우측 선행차 최소 거리 (m, 90~180)
+  open_fast_max_d0_m: float = 55.0        # 원거리 추월 시 Track-2 상대전진 기준 d0 상한 (m, 35~100; 1v overtake_return 전용)
   right_return_clear_s: float = 0.9       # 우측 복귀 조건 연속 확인시간 (초, 0.3~3.0; 1n 플리커 방어)
   escape_elapsed_s: float = 20.0          # Pass-Confirm 미감지 시 탈출 복귀 대기시간 (초, 10~60)
   escape_clear_s: float = 5.0             # 탈출 복귀 우측 클리어 유지시간 (초, 2~15)
@@ -87,6 +92,8 @@ class RmtAConfig:
   # ── 6. 쿨다운 & 안전 가드 ──
   overtake_cooldown_s: float = 10.0       # 추월 완료/중단 후 재진입 쿨다운 (초, 3~60)
   driver_cancel_cooldown_s: float = 30.0  # 운전자 수동 개입 취소 후 쿨다운 (초, 10~120)
+  manual_lc_cooldown_s: float = 25.0      # 운전자 수동 차선변경 완료 후 자동추월 쿨다운 (초, 5~60; 1v)
+  driver_cancel_keep_s: float = 2.2       # 반토크 취소 후 modeld 차선변경 관성 차단 역방향 keep 펄스 시간 (초, 0.5~4.0; 1v)
   return_retry_cooldown_s: float = 2.0    # 복귀 중단 후 재시도 쿨다운 (초, 0.5~10.0)
   gas_grace_s: float = 3.0                # 가속 페달 개입 후 자동판단 유예 (초, 0.5~10.0)
   lc_starting_abort_max_s: float = 1.2    # 차선변경 초기 긴급복귀 허용시간 (초, 0.5~1.8)
@@ -108,7 +115,8 @@ class RmtAConfig:
     road_ok_min = _clamp(self.road_ok_min_kph, 50.0, min_cruise, fallback=60.0)
     hard_clear_min = _clamp(self.hard_clear_min_kph, 45.0, road_ok_min, fallback=55.0)
 
-    congestion = _clamp(self.congestion_ratio, 0.40, 0.85, fallback=0.60)
+    congestion = _clamp(self.congestion_ratio, 0.40, 0.75, fallback=0.60)
+    return_congestion = _clamp(self.return_congestion_ratio, congestion, 0.85, fallback=0.72)
     low_lim_kph = _clamp(self.low_limit_zone_kph, 30.0, 80.0, fallback=60.0)
     low_lim_deb = _clamp(self.low_limit_debounce_s, 0.3, 5.0, fallback=1.5)
     tunnel_hold = _clamp(self.tunnel_exit_hold_s, 0.0, 10.0, fallback=3.0)
@@ -126,6 +134,9 @@ class RmtAConfig:
     mid_s = _clamp(self.mid_speed_lead_s, 1.0, low_s, fallback=3.0)
     preempt_s = _clamp(self.preempt_lead_s, 0.5, mid_s, fallback=1.2)
     left_clr_s = _clamp(self.left_clear_confirm_s, 0.5, 4.0, fallback=1.2)
+    left_slow_m = _clamp(self.left_slow_mem_s, 2.0, 25.0, fallback=9.0)
+    r_stat_h = _clamp(self.right_static_hold_s, 5.0, 30.0, fallback=15.0)
+    r_stat_kph = _clamp(self.right_static_max_kph, 5.0, 30.0, fallback=15.0)
 
     pass_clr = _clamp(self.pass_confirm_clear_s, 0.6, 4.0, fallback=1.3)
     pass_min_stay = _clamp(self.pass_confirm_min_stay_s, 2.0, 6.0, fallback=3.0)
@@ -134,6 +145,7 @@ class RmtAConfig:
     of_margin = _clamp(self.open_fast_margin_m, 15.0, 60.0, fallback=30.0)
     of_unseen = _clamp(self.open_fast_unseen_accel_ms, 0.5, 6.0, fallback=2.0)
     of_lr_min = _clamp(self.open_fast_lead_r_min_m, 90.0, 180.0, fallback=120.0)
+    of_max_d0 = _clamp(self.open_fast_max_d0_m, 35.0, 100.0, fallback=55.0)
     r_ret_clr = _clamp(self.right_return_clear_s, 0.3, 3.0, fallback=0.9)
     rmp_narrow_m = _clamp(self.ramp_narrow_edge_m, 1.5, 2.8, fallback=2.2)
     rmp_narrow_s = _clamp(self.ramp_narrow_hold_s, 2.0, 12.0, fallback=5.0)
@@ -161,6 +173,8 @@ class RmtAConfig:
 
     ot_cd = _clamp(self.overtake_cooldown_s, 3.0, 60.0, fallback=10.0)
     drv_cd = _clamp(self.driver_cancel_cooldown_s, max(ot_cd, 10.0), 120.0, fallback=30.0)
+    man_lc_cd = _clamp(self.manual_lc_cooldown_s, 5.0, 60.0, fallback=25.0)
+    drv_keep_s = _clamp(self.driver_cancel_keep_s, 0.5, 4.0, fallback=2.2)
     ret_cd = _clamp(self.return_retry_cooldown_s, 0.5, 10.0, fallback=2.0)
     gas_g = _clamp(self.gas_grace_s, 0.5, 10.0, fallback=3.0)
     lc_abort = _clamp(self.lc_starting_abort_max_s, 0.5, 1.8, fallback=1.2)
@@ -182,6 +196,7 @@ class RmtAConfig:
       road_ok_min_kph=road_ok_min,
       hard_clear_min_kph=hard_clear_min,
       congestion_ratio=congestion,
+      return_congestion_ratio=return_congestion,
       low_limit_zone_kph=low_lim_kph,
       low_limit_debounce_s=low_lim_deb,
       tunnel_exit_hold_s=tunnel_hold,
@@ -197,6 +212,9 @@ class RmtAConfig:
       mid_speed_lead_s=mid_s,
       preempt_lead_s=preempt_s,
       left_clear_confirm_s=left_clr_s,
+      left_slow_mem_s=left_slow_m,
+      right_static_hold_s=r_stat_h,
+      right_static_max_kph=r_stat_kph,
       pass_confirm_clear_s=pass_clr,
       pass_confirm_min_stay_s=pass_min_stay,
       open_fast_min_stay_s=of_min_stay,
@@ -204,6 +222,7 @@ class RmtAConfig:
       open_fast_margin_m=of_margin,
       open_fast_unseen_accel_ms=of_unseen,
       open_fast_lead_r_min_m=of_lr_min,
+      open_fast_max_d0_m=of_max_d0,
       right_return_clear_s=r_ret_clr,
       ramp_narrow_edge_m=rmp_narrow_m,
       ramp_narrow_hold_s=rmp_narrow_s,
@@ -229,6 +248,8 @@ class RmtAConfig:
       lane1_manual_grace_s=l1_grace,
       overtake_cooldown_s=ot_cd,
       driver_cancel_cooldown_s=drv_cd,
+      manual_lc_cooldown_s=man_lc_cd,
+      driver_cancel_keep_s=drv_keep_s,
       return_retry_cooldown_s=ret_cd,
       gas_grace_s=gas_g,
       lc_starting_abort_max_s=lc_abort,

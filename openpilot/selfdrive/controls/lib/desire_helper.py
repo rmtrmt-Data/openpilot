@@ -161,6 +161,8 @@ class DesireHelper(AtcLanePolicy):
 
     # rmtA hardened auto-overtake & lane-1 return assist
     self.rmta = RmtAOvertakeAssist(self)
+    self._rmta_cancel_keep_dir = LaneChangeDirection.none
+    self._rmta_cancel_keep_s = 0.0
 
   # ─────────────────────────────────────────────
   # params/model
@@ -1002,11 +1004,23 @@ class DesireHelper(AtcLanePolicy):
       (carstate.steeringTorque < 0 and cancel_left) or
       (carstate.steeringTorque > 0 and cancel_right)
     )
+    if self._rmta_cancel_keep_s > 0.0:
+      self._rmta_cancel_keep_s = max(0.0, self._rmta_cancel_keep_s - DT_MDL)
+      if self._rmta_cancel_keep_s <= 0.0:
+        self._rmta_cancel_keep_dir = LaneChangeDirection.none
     if steering_pressed_cancel and self.lane_change_state != LaneChangeState.off:
+      _canceled_dir = self.lane_change_direction
+      _was_rmta_lc = bool(self.rmta.lc_requested and not driver_enabled)
       self.lane_change_direction = LaneChangeDirection.none
       self.lane_change_state = LaneChangeState.off
       self.blinker_ignore = True
-      if self.rmta.lc_requested or self.rmta.overtake_active:
+      if _was_rmta_lc:
+        if _canceled_dir == LaneChangeDirection.left:
+          self._rmta_cancel_keep_dir = LaneChangeDirection.right
+          self._rmta_cancel_keep_s = self.rmta.cfg.driver_cancel_keep_s
+        elif _canceled_dir == LaneChangeDirection.right:
+          self._rmta_cancel_keep_dir = LaneChangeDirection.left
+          self._rmta_cancel_keep_s = self.rmta.cfg.driver_cancel_keep_s
         self.rmta.on_driver_cancel()
 
     if self.lane_change_state in (LaneChangeState.off, LaneChangeState.preLaneChange):
@@ -1032,8 +1046,19 @@ class DesireHelper(AtcLanePolicy):
     if self.turn_direction != TurnDirection.none:
       self.desire = TURN_DESIRES[self.turn_direction]
       self.lane_change_direction = self.turn_direction
+      self._rmta_cancel_keep_s = 0.0
+      self._rmta_cancel_keep_dir = LaneChangeDirection.none
     else:
       self.desire = DESIRES[self.lane_change_direction][self.lane_change_state]
+      if (self.lane_change_state != LaneChangeState.off
+          or not lateral_active or one_blinker):
+        self._rmta_cancel_keep_s = 0.0
+        self._rmta_cancel_keep_dir = LaneChangeDirection.none
+      elif not carstate.steeringPressed and self._rmta_cancel_keep_s > 0.0 and self.desire == log.Desire.none:
+        if self._rmta_cancel_keep_dir == LaneChangeDirection.left:
+          self.desire = log.Desire.keepLeft
+        elif self._rmta_cancel_keep_dir == LaneChangeDirection.right:
+          self.desire = log.Desire.keepRight
     self.lever_turn = lever_decided_turn and self.turn_direction != TurnDirection.none
     if self.tesla_auto_signals:
       self._update_auto_signal(carstate, carrotMan, lateral_active, atc_enabled, atc_st, driver_st, prev_lane_change_state,

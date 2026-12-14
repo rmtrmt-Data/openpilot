@@ -299,14 +299,18 @@ Shared by vehicles receiving the supported Hyundai/Kia/Genesis CAN-FD stock-navi
 
 | Setting | Behavior |
 |---|---|
-| `VehicleNaviCurveControl` | Main switch for main-road and ramp curve deceleration; off by default |
+| `VehicleNaviCurveControl` | Main-road curve deceleration. Off by default |
 | `VehicleNaviCurveMppControl` | Also permits a predicted path without a destination; default on, requires the main switch |
-| `VehicleNaviRampCurveControl` | Permits ramp curves with a confirmed nearby exit and one matching turn signal; default on, requires the main switch |
+| `VehicleNaviRampCurveControl` | Permits ramp curves with a confirmed nearby exit and one matching turn signal. Also controls reduced acceleration at ramp entry on K8 Hybrid PE. On by default |
 | `VehicleNaviCurveSpeedFactor` | Target-speed scale 50–200%, default 100%; lower values lower the target |
 | `VehicleNaviCurveCtrlEnd` | Completion lead time 0–10 seconds before the curve point, default 3; higher finishes earlier |
 | `VehicleNaviJunctionAssist` | Separate switch, default off. Within 300 m of a junction and above 36 km/h, caps acceleration at 0.8 m/s²; the accelerator releases it |
 
 Unknown exit direction and hazard lights exclude ramp curves. The curve minimum speed and navigation deceleration rate also apply. Other lower speed candidates remain effective even when the curve factor is increased. Junction assistance does not add lane changing or automatic overtaking.
+
+On K8 Hybrid PE, active longitudinal control with stock route driving, CAN deceleration mode 2 or 3 and ramp curve control can reduce reacceleration even with main-road curve control off. If a followed lead disappears near a fork and the car confirms connector entry and a lower limit within 2.5 seconds, it briefly limits positive acceleration when a nearby curve continues in the same direction.
+
+The FORK label alone cannot trigger this behavior. It clears on lead reacquisition, pedal input or route loss. Existing deceleration requests remain in effect. The feature does not guarantee a particular ramp entry speed.
 
 A valid stock-navigation curve calculation may still be displayed with control off. The displayed value is not a guaranteed safe road speed.
 

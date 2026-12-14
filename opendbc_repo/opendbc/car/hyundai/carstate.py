@@ -1221,7 +1221,8 @@ class CarState(NaviHorizon, NaviTbt, CarStateBase):
         desired_cluster_kph = min(desired_cluster_kph, self.speedcam_v_cruise)
       navi_speed = desired_cluster_kph / safety_factor
       if navi_speed > section_speed:
-        ret.vehicleNaviSpeed = navi_speed
+        # The cruise cap can be a NumPy scalar after a button press. Cap'n Proto needs a native float.
+        ret.vehicleNaviSpeed = float(navi_speed)
 
     # Preserve spot deceleration for start, intermediate, and end cameras so cameras are passed
     # at limit * safety_factor while allowing flexible speed inside the section.
