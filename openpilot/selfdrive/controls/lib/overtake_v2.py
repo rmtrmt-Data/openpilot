@@ -92,6 +92,7 @@ STOCK_LINE_FORK_ENTRANCE = 15
 STOCK_LINE_YELLOW_CODES = (20, 21)
 STOCK_LINE_BLUE_CODES = (30, 31)
 STOCK_LINE_MAX_AGE_S = 0.35
+STOCK_LINE_MAX_AGE_NS = 350_000_000
 STOCK_GEOM_MAX_AGE_NS = 350_000_000
 STOCK_POS_MISMATCH_MAX_M = 0.55
 
@@ -239,6 +240,11 @@ def _state_name(enum_or_str: Any) -> str:
   if isinstance(name, str):
     return name
   return str(enum_or_str)
+
+
+def _opt_int(obj: Any, attr: str, default: int) -> int:
+  raw = getattr(obj, attr, default)
+  return default if raw is None else int(raw)
 
 
 @dataclass
@@ -410,6 +416,7 @@ class RoadMem:
 class OvertakeState:
   phase: str = PHASE_IDLE
   crossed_boundary: bool = False
+  saw_finishing: bool = False
   change_start_mono: float = 0.0
   change_prev_center_y: float | None = None
   return_pending: bool = False
@@ -537,7 +544,7 @@ class OvertakeV2:
 
     # Immediate cleanup on live toggle changes
     if prev_mode != 0 and self.mode == 0:
-      self.clear_all(now, discard_return=True, reason="mode_off")
+      self.clear_all(now, discard_return=True, keep_blinker_if_crossed=False, reason="mode_off")
     elif prev_rr and not self.right_return:
       self.state.return_pending = False
       if self.state.phase == PHASE_PREBLINK_RIGHT:
@@ -567,6 +574,7 @@ class OvertakeV2:
       self.preblink.reset()
       self.state.phase = PHASE_IDLE
       self.state.crossed_boundary = False
+      self.state.saw_finishing = False
       self.state.change_start_mono = 0.0
       self.state.change_prev_center_y = None
       self.state.lane1_blocked_s = 0.0
@@ -1055,10 +1063,13 @@ class OvertakeV2:
     left_prob_avg = sum(self.road.left_prob_hist) / max(1, len(self.road.left_prob_hist))
     right_prob_avg = sum(self.road.right_prob_hist) / max(1, len(self.road.right_prob_hist))
 
-    left_line_code = int(getattr(carstate, "leftLaneLine", -1))
-    right_line_code = int(getattr(carstate, "rightLaneLine", -1))
-    line_mono_ns = int(getattr(carstate, "laneLineInfoMonoTime", 0) or 0)
-    line_fresh = (line_mono_ns > 0 and 0.0 <= (now - line_mono_ns * 1e-9) < STOCK_LINE_MAX_AGE_S) if hasattr(carstate, "laneLineInfoMonoTime") else True
+    left_line_code = _opt_int(carstate, "leftLaneLine", -1)
+    right_line_code = _opt_int(carstate, "rightLaneLine", -1)
+    line_mono_ns = _opt_int(carstate, "laneLineInfoMonoTime", 0)
+    boot_now_ns = self._boottime_ns()
+    line_fresh = (
+      line_mono_ns > 0 and 0 <= (boot_now_ns - line_mono_ns) < STOCK_LINE_MAX_AGE_NS
+    ) if hasattr(carstate, "laneLineInfoMonoTime") else True
 
     if left_line_code in STOCK_LINE_YELLOW_CODES or left_line_code in STOCK_LINE_BLUE_CODES:
       self.road.left_color_hold_until = max(self.road.left_color_hold_until, now + COLOR_HOLD_S)
@@ -1139,7 +1150,7 @@ class OvertakeV2:
       self.road.national_ok_s = 0.0
 
     # TBT dropout 5.0 s hold (0000054f)
-    x_turn_info = int(getattr(carrot_man, "xTurnInfo", -1)) if carrot_man is not None else -1
+    x_turn_info = _opt_int(carrot_man, "xTurnInfo", -1) if carrot_man is not None else -1
     x_dist_turn = finite_float(getattr(carrot_man, "xDistToTurn", 0.0), 0.0) if carrot_man is not None else 0.0
     if x_turn_info > 0 and x_dist_turn > 0.0:
       self.road.last_valid_turn_info = x_turn_info
@@ -1150,7 +1161,7 @@ class OvertakeV2:
       self.road.last_valid_turn_dist = 0.0
 
     # Tollgate 500 m pre + 150 m post distance integration
-    x_spd_type = int(getattr(carrot_man, "xSpdType", -1)) if carrot_man is not None else -1
+    x_spd_type = _opt_int(carrot_man, "xSpdType", -1) if carrot_man is not None else -1
     x_spd_dist = finite_float(getattr(carrot_man, "xSpdDist", 0.0), 0.0) if carrot_man is not None else 0.0
     toll_ahead = (
       (x_turn_info == 6 and 0.0 < x_dist_turn <= TOLL_PRE_BLOCK_DIST_M)
@@ -1287,6 +1298,7 @@ class OvertakeV2:
         if lane_change_state == "laneChangeStarting":
           self.state.phase = PHASE_CHANGING_LEFT if is_left else PHASE_CHANGING_RIGHT
           self.state.crossed_boundary = False
+          self.state.saw_finishing = False
           self.state.change_start_mono = now
           self.state.change_prev_center_y = mem["center_y"] if mem["center_reliable"] else None
           if not mem["center_reliable"]:
@@ -1322,6 +1334,11 @@ class OvertakeV2:
           boost_state=self.state.boost_state,
           reason="waiting_lc_start",
         )
+
+      # Live toggle-off of AutoBlinkerControl / CanfdBlinkerKick during preblink -> cancel immediately
+      if not self._blinker_output_enabled(kick_supported):
+        self._cancel_preblink(now, cooldown_s=COOLDOWN_ABORT_S, discard_return=False)
+        return OvertakeOutput(reason="preblink_auto_blinker_disabled")
 
       # Left-only lead recovery / disappearance cancel (0.5 s debounce; NEVER applied to right return)
       if is_left and self.radar.lead_recovered_s >= PREBLINK_LEAD_RECOVER_S:
@@ -1415,12 +1432,23 @@ class OvertakeV2:
       side_name = "left" if is_left else "right"
       direction = DIR_LEFT if is_left else DIR_RIGHT
 
-      # Lane change finished -> transition out
+      # Lane change finished OR externally aborted -> transition out
       if lane_change_state == "off":
+        # Direct laneChangeStarting -> off without crossing boundary or finishing is an ABORT, NOT completion!
+        if not (self.state.saw_finishing or self.state.crossed_boundary):
+          self.clear_all(now, discard_return=True, keep_blinker_if_crossed=False, reason="lc_external_abort")
+          self._set_cooldown(now, COOLDOWN_ABORT_S)
+          return OvertakeOutput(
+            active=False,
+            phase=PHASE_IDLE,
+            boost_state=SIGNAL_STATE_OFF,
+            reason="lc_external_abort",
+          )
         if is_left:
           self.state.phase = PHASE_OVERTAKING
           self.state.overtake_complete_mono = now
           self.state.crossed_boundary = False
+          self.state.saw_finishing = False
           self.state.lane1_blocked_s = 0.0
           self.state.right_clear_after_overtake_s = 0.0
           self.state.seen_target_right = False
@@ -1444,6 +1472,7 @@ class OvertakeV2:
         # Right return finished -> IDLE + cooldown + coast boost off
         self.state.phase = PHASE_IDLE
         self.state.crossed_boundary = False
+        self.state.saw_finishing = False
         self.state.return_pending = False
         self.state.seen_target_right = False
         self.state.passed_confirmed = False
@@ -1457,6 +1486,9 @@ class OvertakeV2:
           boost_state=self.state.boost_state,
           reason="return_lc_complete",
         )
+
+      if lane_change_state == "laneChangeFinishing":
+        self.state.saw_finishing = True
 
       # Update crossed_boundary one-way latch (signed toward-target + K8 half-width line distance)
       was_crossed = self.state.crossed_boundary
@@ -1643,6 +1675,9 @@ class OvertakeV2:
     if self.radar.right_front_clear_s < RIGHT_FRONT_CLEAR_REQ_S:
       return OvertakeOutput(active=True, phase=PHASE_OVERTAKING, boost_state=self.state.boost_state, reason="waiting_right_front_clear")
 
+    if not self._blinker_output_enabled(kick_supported):
+      return OvertakeOutput(active=True, phase=PHASE_OVERTAKING, boost_state=self.state.boost_state, reason="auto_blinker_disabled")
+
     if not bool(getattr(right_side, "lane_change_available", False)):
       return OvertakeOutput(active=True, phase=PHASE_OVERTAKING, boost_state=self.state.boost_state, reason="dh_right_unavailable")
 
@@ -1700,6 +1735,8 @@ class OvertakeV2:
       return OvertakeOutput(reason="cooldown")
     if lane_change_need_torque > 0:
       return OvertakeOutput(reason="need_torque_enabled")
+    if not self._blinker_output_enabled(kick_supported):
+      return OvertakeOutput(reason="auto_blinker_disabled")
     if not mem["road_env_ok"]:
       return OvertakeOutput(reason=f"road_env:{mem['road_env_reason']}")
     if mem["route_fork_2km"]:
@@ -1995,12 +2032,20 @@ class OvertakeV2:
   # ─────────────────────────────────────────────────────────────
   # Helper checks (all pure Python, finite-guarded)
   # ─────────────────────────────────────────────────────────────
+  def _blinker_output_enabled(self, kick_supported: bool) -> bool:
+    if self._auto_blinker_control != 2:
+      return False
+    if kick_supported and not self._canfd_blinker_kick:
+      return False
+    return True
+
   def _begin_preblink(self, now: float, direction: int, kick_supported: bool) -> None:
     self.state.phase = PHASE_PREBLINK_LEFT if direction == DIR_LEFT else PHASE_PREBLINK_RIGHT
     self.preblink.reset()
     self.preblink.direction = direction
     self.preblink.started_mono = now
-    self.preblink.require_physical_lamp = bool(kick_supported and self._canfd_blinker_kick)
+    # Always verify actual exterior blinkerLamp illumination before counting 1.8 s preblink
+    self.preblink.require_physical_lamp = True
 
   def _active_direction(self) -> int:
     if self.state.phase in (PHASE_PREBLINK_LEFT, PHASE_CHANGING_LEFT):
@@ -2193,12 +2238,12 @@ class OvertakeV2:
 
   def _is_route_fork_within_2km(self, carstate: Any, carrot_man: Any) -> bool:
     if carrot_man is not None:
-      ti = int(getattr(carrot_man, "xTurnInfo", -1) or -1)
+      ti = _opt_int(carrot_man, "xTurnInfo", -1)
       td = finite_float(getattr(carrot_man, "xDistToTurn", 0.0), 0.0)
       if ti in ROUTE_FORK_TURN_INFOS and 0.0 < td <= ROUTE_FORK_LOCK_DIST_M:
         return True
-    src = int(getattr(carstate, "vehicleNaviTurnSource", 0) or 0)
-    vti = int(getattr(carstate, "vehicleNaviTurnInfo", -1) or -1)
+    src = _opt_int(carstate, "vehicleNaviTurnSource", 0)
+    vti = _opt_int(carstate, "vehicleNaviTurnInfo", -1)
     vtd = finite_float(getattr(carstate, "vehicleNaviTurnDistance", 0.0), 0.0)
     if src in (1, 3) and vti in STOCK_FORK_TURN_INFOS and 0.0 < vtd <= ROUTE_FORK_LOCK_DIST_M:
       return True
@@ -2265,7 +2310,7 @@ class OvertakeV2:
       return False, "junction_diverge_near"
 
     if carrot_man is not None:
-      x_spd_type = int(getattr(carrot_man, "xSpdType", -1) or -1)
+      x_spd_type = _opt_int(carrot_man, "xSpdType", -1)
       x_spd_dist = finite_float(getattr(carrot_man, "xSpdDist", 0.0), 0.0)
       if x_spd_type in TUNNEL_SDI_TYPES and x_spd_dist > 0.0:
         return False, "sdi_tunnel"

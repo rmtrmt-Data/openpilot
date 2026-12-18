@@ -1059,7 +1059,7 @@ class DesireHelper(AtcLanePolicy):
         self.auto_turn_signal = self.lane_change_direction
         self.auto_turn_signal_lane_change = True
     if ov_signal != LaneChangeDirection.none:
-      self.auto_turn_signal = ov_signal
+      self.auto_turn_signal, self.auto_turn_signal_lane_change = ov_signal, True
     return self.desire
 
   def _update_auto_signal(self, carstate, carrot_man, lateral_active, atc_enabled, atc_st, driver_st, previous,

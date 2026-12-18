@@ -65,6 +65,7 @@ NATIONAL_LIMIT_MIN_KPH = 70.0
 CB_MAX_CONSECUTIVE_ERRORS = 3
 CB_MAX_WINDOW_ERRORS = 5
 CB_WINDOW_S = 60.0
+CARROT_MAN_TIMEOUT_S = 1.0
 
 REAL_DECEL_SOURCES = frozenset((
   "cam", "section", "hda", "hda_section", "bump", "hda_bump",
@@ -84,11 +85,39 @@ def _enum_name(val: Any) -> str:
   return name if isinstance(name, str) else str(val)
 
 
+def _opt_int(obj: Any, attr: str, default: int) -> int:
+  raw = getattr(obj, attr, default)
+  return default if raw is None else int(raw)
+
+
 def _sm_get(sm: Any, key: str) -> Any:
   if sm is None:
     return None
   try:
     return sm[key]
+  except Exception:
+    return None
+
+
+def _sm_get_carrot_man(sm: Any, now: float) -> Any:
+  if sm is None:
+    return None
+  try:
+    seen = getattr(sm, "seen", None)
+    alive = getattr(sm, "alive", None)
+    valid = getattr(sm, "valid", None)
+    recv_time = getattr(sm, "recv_time", None)
+    if seen is not None and not seen.get("carrotMan", False):
+      return None
+    if alive is not None and not alive.get("carrotMan", False):
+      return None
+    if valid is not None and not valid.get("carrotMan", False):
+      return None
+    if recv_time is not None:
+      age = now - float(recv_time.get("carrotMan", -1e9))
+      if not (0.0 <= age <= CARROT_MAN_TIMEOUT_S):
+        return None
+    return sm["carrotMan"]
   except Exception:
     return None
 
@@ -248,7 +277,7 @@ class OvertakeBoost:
     ss = _sm_get(sm, "selfdriveState")
     rs = _sm_get(sm, "radarState")
     md = _sm_get(sm, "modelV2")
-    cm = _sm_get(sm, "carrotMan")
+    cm = _sm_get_carrot_man(sm, now)
 
     # 1) Publish planner context to modeld at 5Hz (navi_motorway, e2e_stop, traffic_red, enabled, fcw)
     nm = self._resolve_navi_motorway(sm, now)
@@ -308,11 +337,12 @@ class OvertakeBoost:
     elif sig.session_start_mono <= self._last_local_cancel_mono:
       sig_state = SIGNAL_STATE_OFF
 
-    # 5) Check 20-40Hz local danger / regulation / emergency / abort / driver-speed-change cancel
+    # 5) Check 20-40Hz local danger / regulation / emergency / stop-decel priority / abort / driver-speed-change cancel
     cancel_reason = self._local_cancel_reason(
       cs=cs,
       rs=rs,
       cm=cm,
+      carrot=carrot,
       enabled=enabled,
       long_active=long_active,
       force_slow_decel=force_slow_decel,
@@ -322,6 +352,7 @@ class OvertakeBoost:
       navi_motorway=nm,
       base_kph=base_kph,
       base_valid=base_valid,
+      carrot_v_cruise_kph=carrot_v_cruise_kph,
       driver_speed_changed=driver_speed_changed,
       direct_abort=direct_abort,
     )
@@ -419,6 +450,7 @@ class OvertakeBoost:
     cs: Any,
     rs: Any,
     cm: Any,
+    carrot: Any,
     enabled: bool,
     long_active: bool,
     force_slow_decel: bool,
@@ -428,6 +460,7 @@ class OvertakeBoost:
     navi_motorway: bool | None,
     base_kph: float,
     base_valid: bool,
+    carrot_v_cruise_kph: float,
     driver_speed_changed: bool,
     direct_abort: bool,
   ) -> str | None:
@@ -439,6 +472,24 @@ class OvertakeBoost:
       return "lc_direct_abort"
     if planner_fcw:
       return "planner_fcw"
+    # Braking / stop commands ALWAYS win over boost in ALL modes and road classes (F25/F26)
+    if e2e_stop or traffic_red:
+      return "traffic_or_e2e_stop"
+    carrot_kph = finite_float(carrot_v_cruise_kph, 0.0)
+    if carrot_kph <= 1.0:
+      return "carrot_stop_zero"
+    if carrot is not None:
+      if bool(getattr(carrot, "soft_hold_active", False)):
+        return "carrot_soft_hold"
+      if bool(getattr(carrot, "prepare_control_active", False)):
+        return "carrot_prepare_control"
+      user_stop_d = finite_float(getattr(carrot, "user_stop_distance", -1.0), -1.0)
+      if 0.0 <= user_stop_d < 200.0:
+        return "carrot_user_stop_distance"
+      if hasattr(carrot, "v_cruise") and finite_float(getattr(carrot, "v_cruise", 1.0), 1.0) <= 0.1:
+        return "carrot_vcruise_zero"
+    if carrot_kph < (base_kph - 0.5):
+      return "carrot_decel_below_base"
 
     if cs is not None:
       if bool(getattr(cs, "brakePressed", False)):
@@ -503,7 +554,7 @@ class OvertakeBoost:
 
     # CarrotMan camera / section / bump / school / tunnel / curve / real decel
     if cm is not None:
-      x_spd_type = int(getattr(cm, "xSpdType", -1) or -1)
+      x_spd_type = _opt_int(cm, "xSpdType", -1)
       x_spd_dist = finite_float(getattr(cm, "xSpdDist", 0.0), 0.0)
       if x_spd_type in TUNNEL_SDI_TYPES and x_spd_dist > 0.0:
         return "sdi_tunnel"
