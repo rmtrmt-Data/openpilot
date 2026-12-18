@@ -91,7 +91,6 @@ STOCK_LINE_WHITE_DASHED = 10
 STOCK_LINE_FORK_ENTRANCE = 15
 STOCK_LINE_YELLOW_CODES = (20, 21)
 STOCK_LINE_BLUE_CODES = (30, 31)
-STOCK_LINE_MAX_AGE_S = 0.35
 STOCK_LINE_MAX_AGE_NS = 350_000_000
 STOCK_GEOM_MAX_AGE_NS = 350_000_000
 STOCK_POS_MISMATCH_MAX_M = 0.55
@@ -1434,8 +1433,9 @@ class OvertakeV2:
 
       # Lane change finished OR externally aborted -> transition out
       if lane_change_state == "off":
-        # Direct laneChangeStarting -> off without crossing boundary or finishing is an ABORT, NOT completion!
-        if not (self.state.saw_finishing or self.state.crossed_boundary):
+        # Normal DesireHelper completion ALWAYS passes through laneChangeFinishing (~1.0 s).
+        # Direct laneChangeStarting -> off without saw_finishing is 100% an external abort/timeout!
+        if not self.state.saw_finishing:
           self.clear_all(now, discard_return=True, keep_blinker_if_crossed=False, reason="lc_external_abort")
           self._set_cooldown(now, COOLDOWN_ABORT_S)
           return OvertakeOutput(
@@ -2033,11 +2033,9 @@ class OvertakeV2:
   # Helper checks (all pure Python, finite-guarded)
   # ─────────────────────────────────────────────────────────────
   def _blinker_output_enabled(self, kick_supported: bool) -> bool:
-    if self._auto_blinker_control != 2:
-      return False
-    if kick_supported and not self._canfd_blinker_kick:
-      return False
-    return True
+    # Strictly fail-closed: requires AutoBlinkerControl == 2 AND hardware kick_supported AND CanfdBlinkerKick == ON.
+    # Prevents preblink entry and boundary_indicator.own() masking manual turn signals when kick is off/unsupported.
+    return bool(self._auto_blinker_control == 2 and kick_supported and self._canfd_blinker_kick)
 
   def _begin_preblink(self, now: float, direction: int, kick_supported: bool) -> None:
     self.state.phase = PHASE_PREBLINK_LEFT if direction == DIR_LEFT else PHASE_PREBLINK_RIGHT

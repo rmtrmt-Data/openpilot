@@ -99,27 +99,33 @@ def _sm_get(sm: Any, key: str) -> Any:
     return None
 
 
-def _sm_get_carrot_man(sm: Any, now: float) -> Any:
+def _sm_get_carrot_man(sm: Any, now: float) -> tuple[Any, bool]:
+  """Return (carrotMan, stale_after_seen).
+
+  If carrotMan was previously seen and subsequently drops out or exceeds 1.0 s age,
+  stale_after_seen is True so boost cancels fail-closed instead of ignoring cameras/curves.
+  """
   if sm is None:
-    return None
+    return None, False
   try:
     seen = getattr(sm, "seen", None)
     alive = getattr(sm, "alive", None)
     valid = getattr(sm, "valid", None)
     recv_time = getattr(sm, "recv_time", None)
-    if seen is not None and not seen.get("carrotMan", False):
-      return None
+    was_seen = bool(seen.get("carrotMan", False)) if seen is not None else True
+    if not was_seen:
+      return None, False
     if alive is not None and not alive.get("carrotMan", False):
-      return None
+      return None, True
     if valid is not None and not valid.get("carrotMan", False):
-      return None
+      return None, True
     if recv_time is not None:
       age = now - float(recv_time.get("carrotMan", -1e9))
       if not (0.0 <= age <= CARROT_MAN_TIMEOUT_S):
-        return None
-    return sm["carrotMan"]
+        return None, True
+    return sm["carrotMan"], False
   except Exception:
-    return None
+    return None, False
 
 
 class OvertakeBoost:
@@ -277,7 +283,7 @@ class OvertakeBoost:
     ss = _sm_get(sm, "selfdriveState")
     rs = _sm_get(sm, "radarState")
     md = _sm_get(sm, "modelV2")
-    cm = _sm_get_carrot_man(sm, now)
+    cm, cm_stale = _sm_get_carrot_man(sm, now)
 
     # 1) Publish planner context to modeld at 5Hz (navi_motorway, e2e_stop, traffic_red, enabled, fcw)
     nm = self._resolve_navi_motorway(sm, now)
@@ -353,6 +359,7 @@ class OvertakeBoost:
       base_kph=base_kph,
       base_valid=base_valid,
       carrot_v_cruise_kph=carrot_v_cruise_kph,
+      carrot_man_stale=cm_stale,
       driver_speed_changed=driver_speed_changed,
       direct_abort=direct_abort,
     )
@@ -461,11 +468,14 @@ class OvertakeBoost:
     base_kph: float,
     base_valid: bool,
     carrot_v_cruise_kph: float,
+    carrot_man_stale: bool,
     driver_speed_changed: bool,
     direct_abort: bool,
   ) -> str | None:
     if not enabled or not long_active or not base_valid or force_slow_decel:
       return "control_inactive"
+    if carrot_man_stale:
+      return "carrot_man_stale"
     if driver_speed_changed:
       return "driver_set_speed_changed"
     if direct_abort:
