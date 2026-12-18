@@ -534,12 +534,13 @@ class OvertakeBoost:
       if jtype == 1 and 0.0 <= jdist <= JUNCTION_CANCEL_DIST_M:
         return "junction_near"
 
-      # Mode 1 highway-only & Mode 2 national-road checks
-      is_highway = bool(
-        (navi_motorway is True)
-        or getattr(cs, "vehicleNaviControlledAccessRoad", False)
-        or getattr(cs, "naviMotorway", False)
-        or getattr(cs, "vehicleNaviCurveRoadAllowed", False)
+      # Mode 1 highway-only & Mode 2 national-road checks (trust explicit navi_motorway True/False over stock fallback)
+      is_highway = (
+        bool(navi_motorway) if navi_motorway is not None else bool(
+          getattr(cs, "vehicleNaviControlledAccessRoad", False)
+          or getattr(cs, "naviMotorway", False)
+          or getattr(cs, "vehicleNaviCurveRoadAllowed", False)
+        )
       )
       if self.mode == 1 and not is_highway:
         return "mode1_not_highway"
@@ -549,8 +550,6 @@ class OvertakeBoost:
         eff_lim = cm_lim if cm_lim >= 40.0 else (cs_lim if cs_lim > 0.0 else cm_lim)
         if eff_lim < NATIONAL_LIMIT_MIN_KPH:
           return "national_limit_drop"
-        if e2e_stop or traffic_red:
-          return "national_traffic_stop"
 
     # Lead hard decel or low TTC (< 4.0 s)
     if rs is not None:

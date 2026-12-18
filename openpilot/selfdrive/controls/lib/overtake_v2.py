@@ -533,12 +533,12 @@ class OvertakeV2:
     self._last_error_log_mono: float = -1e9
     self._last_ctx: PlannerContext = PlannerContext()
 
-  def _refresh_params(self, now: float) -> None:
+  def _refresh_params(self, now: float) -> bool:
     if (now - self._last_param_mono) < PARAM_REFRESH_S and self._last_param_mono > -1e8:
-      return
+      return False
     self._last_param_mono = now
     if self._params is None:
-      return
+      return False
     prev_mode = self.mode
     prev_rr = self.right_return
     try:
@@ -567,13 +567,14 @@ class OvertakeV2:
     except Exception:
       self._canfd_blinker_kick = False
 
-    # Immediate cleanup on live toggle changes
+    # Immediate cleanup on live toggle changes (mode -> 0 handled in update() so abort/blinker carry-over is preserved)
     if prev_mode != 0 and self.mode == 0:
-      self.clear_all(now, discard_return=True, keep_blinker_if_crossed=False, reason="mode_off")
-    elif prev_rr and not self.right_return:
+      return True
+    if prev_rr and not self.right_return:
       self.state.return_pending = False
       if self.state.phase == PHASE_PREBLINK_RIGHT:
         self._cancel_preblink(now, cooldown_s=0.0, discard_return=True)
+    return False
 
   def clear_all(
     self,
@@ -581,6 +582,7 @@ class OvertakeV2:
     *,
     discard_return: bool = True,
     keep_blinker_if_crossed: bool = True,
+    keep_blinker_if_active: bool = False,
     reason: str = "clear_all",
   ) -> None:
     """Reset internal overtake state, preblink, boost, and optionally return_pending.
@@ -592,8 +594,17 @@ class OvertakeV2:
       t_now = self._clock() if now is None else float(now)
       if not math.isfinite(t_now):
         t_now = 0.0
-      if keep_blinker_if_crossed and self.state.crossed_boundary and self.state.phase in (PHASE_CHANGING_LEFT, PHASE_CHANGING_RIGHT):
-        self.state.keep_ext_blinker_dir = DIR_LEFT if self.state.phase == PHASE_CHANGING_LEFT else DIR_RIGHT
+      in_changing = self.state.phase in (PHASE_CHANGING_LEFT, PHASE_CHANGING_RIGHT)
+      in_just_started = (
+        self.state.phase in (PHASE_PREBLINK_LEFT, PHASE_PREBLINK_RIGHT)
+        and self.preblink.start_requested_mono > 0.0
+      )
+      active_dir_now = (
+        DIR_LEFT if self.state.phase in (PHASE_PREBLINK_LEFT, PHASE_CHANGING_LEFT)
+        else (DIR_RIGHT if self.state.phase in (PHASE_PREBLINK_RIGHT, PHASE_CHANGING_RIGHT) else DIR_NONE)
+      )
+      if (keep_blinker_if_crossed and self.state.crossed_boundary and in_changing) or (keep_blinker_if_active and (in_changing or in_just_started)):
+        self.state.keep_ext_blinker_dir = active_dir_now
       else:
         self.state.keep_ext_blinker_dir = DIR_NONE
       self.preblink.reset()
@@ -677,13 +688,19 @@ class OvertakeV2:
       self.state.boost_state = SIGNAL_STATE_COAST
       self.state.boost_coast_start_mono = now
 
-  def _can_abort_active_lc(self, now: float) -> bool:
-    return (
-      self.state.phase in (PHASE_CHANGING_LEFT, PHASE_CHANGING_RIGHT)
-      and not self.state.crossed_boundary
-      and self.state.change_start_mono > 0.0
-      and (now - self.state.change_start_mono) <= ABORT_MAX_TIME_S
-    )
+  def _can_abort_active_lc(self, now: float, lane_change_state: str = "", *, enforce_time_limit: bool = False) -> bool:
+    # Include the 1-tick (50 ms) PREBLINK -> CHANGING handoff window after DesireHelper started laneChangeStarting
+    if (
+      self.state.phase in (PHASE_PREBLINK_LEFT, PHASE_PREBLINK_RIGHT)
+      and self.preblink.start_requested_mono > 0.0
+      and lane_change_state == "laneChangeStarting"
+    ):
+      return True
+    if self.state.phase not in (PHASE_CHANGING_LEFT, PHASE_CHANGING_RIGHT) or self.state.crossed_boundary:
+      return False
+    if enforce_time_limit:
+      return self.state.change_start_mono > 0.0 and (now - self.state.change_start_mono) <= ABORT_MAX_TIME_S
+    return True
 
   def _current_blinker_dir(self) -> int:
     if self.state.phase in (PHASE_PREBLINK_LEFT, PHASE_CHANGING_LEFT):
@@ -735,11 +752,35 @@ class OvertakeV2:
     if self._circuit_open:
       return OvertakeOutput(reason="circuit_open")
 
+    lc_state_str = _state_name(lane_change_state)
     try:
-      self._refresh_params(t_now)
+      mode_turned_off = self._refresh_params(t_now)
+
+      # Live OvertakeV2Mode 1/2 -> 0: abort uncrossed LC or keep blinker alive until already-crossed LC finishes
+      if mode_turned_off:
+        can_abort = self._can_abort_active_lc(t_now, lc_state_str, enforce_time_limit=False)
+        keep_live = (not can_abort) and (lc_state_str != "off")
+        self.clear_all(
+          t_now,
+          discard_return=True,
+          keep_blinker_if_crossed=not can_abort,
+          keep_blinker_if_active=keep_live,
+          reason="mode_off",
+        )
+        return OvertakeOutput(
+          auto_turn_signal_dir=DIR_NONE if can_abort else self.state.keep_ext_blinker_dir,
+          abort_lane_change=can_abort,
+          reason="mode_off",
+        )
 
       # F16 ALL-OFF: zero IPC writes, zero mutations, 100% stock identity
       if self.mode == 0:
+        if self.state.keep_ext_blinker_dir != DIR_NONE:
+          if lc_state_str == "off":
+            self.state.keep_ext_blinker_dir = DIR_NONE
+            self._publish_signal(t_now, force=True)
+          else:
+            return OvertakeOutput(auto_turn_signal_dir=self.state.keep_ext_blinker_dir, reason="mode_off_finish_blinker")
         return OvertakeOutput(reason="mode_off")
 
       out = self._update_inner(
@@ -750,7 +791,7 @@ class OvertakeV2:
         carrot_man=carrot_man,
         lateral_active=bool(lateral_active),
         long_active=bool(long_active),
-        lane_change_state=_state_name(lane_change_state),
+        lane_change_state=lc_state_str,
         left_side=left_side,
         right_side=right_side,
         driver_blinker_state=int(driver_blinker_state),
@@ -765,9 +806,18 @@ class OvertakeV2:
       return out
     except Exception as exc:
       self._record_error(t_now, exc)
-      self.clear_all(t_now, discard_return=True, keep_blinker_if_crossed=True, reason="exception")
+      can_abort = self._can_abort_active_lc(t_now, lc_state_str, enforce_time_limit=False)
+      keep_live = (not can_abort) and (lc_state_str != "off")
+      self.clear_all(
+        t_now,
+        discard_return=True,
+        keep_blinker_if_crossed=not can_abort,
+        keep_blinker_if_active=keep_live,
+        reason="exception",
+      )
       return OvertakeOutput(
-        auto_turn_signal_dir=self.state.keep_ext_blinker_dir,
+        auto_turn_signal_dir=DIR_NONE if can_abort else self.state.keep_ext_blinker_dir,
+        abort_lane_change=can_abort,
         reason="exception_cleared",
       )
 
@@ -858,12 +908,19 @@ class OvertakeV2:
     )
 
     if not sys_ok or emergency or esp_active:
-      can_abort = self._can_abort_active_lc(now)
+      can_abort = self._can_abort_active_lc(now, lane_change_state, enforce_time_limit=False)
+      keep_live = (not can_abort) and (lane_change_state != "off")
       if emergency:
         self._set_cooldown(now, COOLDOWN_MANUAL_OP_S)
       elif esp_active:
         self._set_cooldown(now, COOLDOWN_ESP_ACTIVE_S)
-      self.clear_all(now, discard_return=True, keep_blinker_if_crossed=not can_abort, reason="sys_or_emergency")
+      self.clear_all(
+        now,
+        discard_return=True,
+        keep_blinker_if_crossed=not can_abort,
+        keep_blinker_if_active=keep_live,
+        reason="sys_or_emergency",
+      )
       return OvertakeOutput(
         auto_turn_signal_dir=DIR_NONE if can_abort else self.state.keep_ext_blinker_dir,
         abort_lane_change=can_abort,
@@ -873,8 +930,15 @@ class OvertakeV2:
     # Hazard / ATC / external lane change yield
     hazard = bool(getattr(carstate, "leftBlinker", False) and getattr(carstate, "rightBlinker", False))
     if hazard or atc_busy or external_lc_busy:
-      can_abort = hazard and self._can_abort_active_lc(now)
-      self.clear_all(now, discard_return=(hazard or atc_busy), keep_blinker_if_crossed=not can_abort, reason="yield")
+      can_abort = (hazard or atc_busy) and self._can_abort_active_lc(now, lane_change_state, enforce_time_limit=False)
+      keep_live = (not can_abort) and (not external_lc_busy) and (lane_change_state != "off")
+      self.clear_all(
+        now,
+        discard_return=(hazard or atc_busy),
+        keep_blinker_if_crossed=not can_abort,
+        keep_blinker_if_active=keep_live,
+        reason="yield",
+      )
       return OvertakeOutput(
         auto_turn_signal_dir=DIR_NONE if can_abort else self.state.keep_ext_blinker_dir,
         abort_lane_change=can_abort,
@@ -887,9 +951,16 @@ class OvertakeV2:
       active_dir = self._active_direction()
       if active_dir != DIR_NONE and lever_dir != active_dir:
         # Opposite lever -> explicit driver cancel (25 s lock)
-        can_abort = self._can_abort_active_lc(now)
+        can_abort = self._can_abort_active_lc(now, lane_change_state, enforce_time_limit=False)
+        keep_live = (not can_abort) and (lane_change_state != "off")
         self._set_cooldown(now, COOLDOWN_DRIVER_CANCEL_S)
-        self.clear_all(now, discard_return=True, keep_blinker_if_crossed=not can_abort, reason="driver_opposite_lever")
+        self.clear_all(
+          now,
+          discard_return=True,
+          keep_blinker_if_crossed=not can_abort,
+          keep_blinker_if_active=keep_live,
+          reason="driver_opposite_lever",
+        )
         return OvertakeOutput(
           auto_turn_signal_dir=DIR_NONE if can_abort else self.state.keep_ext_blinker_dir,
           abort_lane_change=can_abort,
@@ -1378,8 +1449,8 @@ class OvertakeV2:
             if d_toward >= BOUNDARY_TOWARD_MAX_M or dist_to_target <= BOUNDARY_LINE_DIST_MIN_M:
               self.state.crossed_boundary = True
           self.preblink.reset()
-          # Boost starts on LEFT only if already crossed boundary, or COAST on RIGHT
-          if is_left and self.state.crossed_boundary and self.boost_kph > 0.0:
+          # Boost starts on LEFT only if already crossed boundary & road env valid, or COAST on RIGHT
+          if is_left and self.state.crossed_boundary and self.boost_kph > 0.0 and mem["road_env_ok"] and not mem["route_fork_2km"]:
             self._start_boost_session(now)
           elif not is_left and self.state.boost_state == SIGNAL_STATE_ACTIVE:
             self._enter_boost_coast(now)
@@ -1593,11 +1664,18 @@ class OvertakeV2:
         elif mem["route_fork_2km"]:
           self._enter_boost_coast(now)
 
-      # Driver opposite steering torque -> immediate cancel (respecting crossed_boundary for safe abort)
+      # Driver opposite steering torque -> immediate cancel (abort whenever not yet crossed boundary)
       if self._opposite_steering_torque(carstate, direction):
-        can_abort = (not self.state.crossed_boundary) and ((now - self.state.change_start_mono) <= ABORT_MAX_TIME_S)
+        can_abort = self._can_abort_active_lc(now, lane_change_state, enforce_time_limit=False)
+        keep_live = (not can_abort) and (lane_change_state != "off")
         self._set_cooldown(now, COOLDOWN_DRIVER_CANCEL_S)
-        self.clear_all(now, discard_return=True, keep_blinker_if_crossed=not can_abort, reason="lc_driver_opposite_torque")
+        self.clear_all(
+          now,
+          discard_return=True,
+          keep_blinker_if_crossed=not can_abort,
+          keep_blinker_if_active=keep_live,
+          reason="lc_driver_opposite_torque",
+        )
         return OvertakeOutput(
           auto_turn_signal_dir=DIR_NONE if can_abort else self.state.keep_ext_blinker_dir,
           abort_lane_change=can_abort,
@@ -2350,8 +2428,7 @@ class OvertakeV2:
 
   def _is_highway(self, carstate: Any) -> bool:
     if not self._last_ctx.expired and self._last_ctx.navi_motorway is not None:
-      if self._last_ctx.navi_motorway:
-        return True
+      return bool(self._last_ctx.navi_motorway)
     return bool(
       getattr(carstate, "vehicleNaviControlledAccessRoad", False)
       or getattr(carstate, "naviMotorway", False)

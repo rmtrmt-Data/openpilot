@@ -2083,10 +2083,10 @@ def test_audit_minor6_mode_toggle_off_clears_keep_ext_blinker_and_minor7_stale_c
     kick_supported=True,
   )
   assert ov.state.crossed_boundary is True
-  # Live toggle mode -> 0 while still in laneChangeStarting
+  # Live toggle mode -> 0 while already crossed in laneChangeStarting: keeps blinker until LC finishes, then clears!
   params.store["OvertakeV2Mode"] = 0
   clock.step(1.1)
-  ov.update(
+  out_mid = ov.update(
     carstate=make_carstate(clock),
     modeldata=make_model(),
     radarstate=make_radar(),
@@ -2094,6 +2094,20 @@ def test_audit_minor6_mode_toggle_off_clears_keep_ext_blinker_and_minor7_stale_c
     lateral_active=True,
     long_active=True,
     lane_change_state="laneChangeStarting",
+    left_side=make_side(),
+    right_side=make_side(),
+    kick_supported=True,
+  )
+  assert out_mid.auto_turn_signal_dir == DIR_LEFT
+  clock.step(0.05)
+  ov.update(
+    carstate=make_carstate(clock),
+    modeldata=make_model(),
+    radarstate=make_radar(),
+    carrot_man=make_carrot_man(),
+    lateral_active=True,
+    long_active=True,
+    lane_change_state="off",
     left_side=make_side(),
     right_side=make_side(),
     kick_supported=True,
@@ -2695,3 +2709,280 @@ def test_boost_decel_cap_syncs_current_boost_preventing_1tick_jump_on_release():
     v_cruise_ms=100.0 * KPH_TO_MS,
   )
   assert kph_rel <= 103.35
+
+
+def test_uncrossed_forced_abort_beyond_1s_and_50ms_handoff_window_and_live_mode_off():
+  # 1) t = 1.4 s (> 1.0 s) while STILL uncrossed (crossed_boundary=False): forced cancels MUST abort!
+  cases = (
+    ("brake_gt1s", {"brakePressed": True}, {}),
+    ("emergency_gt1s", {"stockFcw": True}, {}),
+    ("esp_gt1s", {"espActive": True}, {}),
+    ("hazard_gt1s", {"leftBlinker": True, "rightBlinker": True}, {}),
+    ("opp_lever_gt1s", {}, {"driver_blinker_state": DIR_RIGHT}),
+    ("opp_torque_gt1s", {"steeringPressed": True, "steeringTorque": -2.0}, {}),
+    ("atc_busy_gt1s", {}, {"atc_busy": True}),
+  )
+  for name, cs_kw, upd_kw in cases:
+    clock, _, _, ov, _ = build_system(mode=1, boost_kph=10, kick=True)
+    _enter_changing_left(clock, ov, crossed=False)
+    # Advance 1.4 s (> ABORT_MAX_TIME_S=1.0 s) while still centered in original lane (crossed_boundary=False)
+    for _ in range(28):
+      clock.step(0.05)
+      ov.update(
+        carstate=make_carstate(clock, blinkerLamp=DIR_LEFT),
+        modeldata=make_model(y_left=-1.75, y_right=1.75),
+        radarstate=make_radar(),
+        carrot_man=make_carrot_man(),
+        lateral_active=True, long_active=True, lane_change_state="laneChangeStarting",
+        left_side=make_side(), right_side=make_side(), kick_supported=True,
+      )
+    assert ov.state.phase == PHASE_CHANGING_LEFT, name
+    assert ov.state.crossed_boundary is False, name
+    clock.step(0.05)
+    out = ov.update(
+      carstate=make_carstate(clock, blinkerLamp=DIR_LEFT, **cs_kw),
+      modeldata=make_model(y_left=-1.75, y_right=1.75),
+      radarstate=make_radar(),
+      carrot_man=make_carrot_man(),
+      lateral_active=True, long_active=True, lane_change_state="laneChangeStarting",
+      left_side=make_side(), right_side=make_side(), kick_supported=True,
+      **upd_kw,
+    )
+    assert out.abort_lane_change is True, name
+    assert out.phase == PHASE_IDLE, name
+    assert out.auto_turn_signal_dir == DIR_NONE, name
+
+  # 2) Live OvertakeV2Mode 1 -> 0: uncrossed -> aborts; already crossed -> keeps blinker until LC off!
+  clock_off1, params_off1, _, ov_off1, _ = build_system(mode=1, boost_kph=10, kick=True)
+  _enter_changing_left(clock_off1, ov_off1, crossed=False)
+  params_off1.put("OvertakeV2Mode", "0")
+  clock_off1.step(1.1)  # trigger 1 Hz param refresh
+  out_off1 = ov_off1.update(
+    carstate=make_carstate(clock_off1, blinkerLamp=DIR_LEFT),
+    modeldata=make_model(y_left=-1.75, y_right=1.75),
+    radarstate=make_radar(),
+    carrot_man=make_carrot_man(),
+    lateral_active=True, long_active=True, lane_change_state="laneChangeStarting",
+    left_side=make_side(), right_side=make_side(), kick_supported=True,
+  )
+  assert out_off1.abort_lane_change is True
+  assert out_off1.auto_turn_signal_dir == DIR_NONE
+
+  clock_off2, params_off2, _, ov_off2, _ = build_system(mode=1, boost_kph=10, kick=True)
+  _enter_changing_left(clock_off2, ov_off2, crossed=True)
+  params_off2.put("OvertakeV2Mode", "0")
+  clock_off2.step(1.1)
+  out_off2 = ov_off2.update(
+    carstate=make_carstate(clock_off2, blinkerLamp=DIR_LEFT),
+    modeldata=make_model(),
+    radarstate=make_radar(),
+    carrot_man=make_carrot_man(),
+    lateral_active=True, long_active=True, lane_change_state="laneChangeFinishing",
+    left_side=make_side(), right_side=make_side(), kick_supported=True,
+  )
+  assert out_off2.abort_lane_change is False
+  assert out_off2.auto_turn_signal_dir == DIR_LEFT
+  # Next tick still finishing -> blinker stays lit; once off -> clears cleanly
+  clock_off2.step(0.05)
+  out_off2_fin = ov_off2.update(
+    carstate=make_carstate(clock_off2, blinkerLamp=DIR_LEFT),
+    modeldata=make_model(),
+    radarstate=make_radar(),
+    carrot_man=make_carrot_man(),
+    lateral_active=True, long_active=True, lane_change_state="laneChangeFinishing",
+    left_side=make_side(), right_side=make_side(), kick_supported=True,
+  )
+  assert out_off2_fin.auto_turn_signal_dir == DIR_LEFT
+  clock_off2.step(0.05)
+  out_off2_done = ov_off2.update(
+    carstate=make_carstate(clock_off2),
+    modeldata=make_model(),
+    radarstate=make_radar(),
+    carrot_man=make_carrot_man(),
+    lateral_active=True, long_active=True, lane_change_state="off",
+    left_side=make_side(), right_side=make_side(), kick_supported=True,
+  )
+  assert out_off2_done.auto_turn_signal_dir == DIR_NONE
+
+  # 3) 50 ms 1-tick PREBLINK -> CHANGING handoff window: brake/emergency MUST abort!
+  clock_w, _, _, ov_w, _ = build_system(mode=1, boost_kph=10, kick=True)
+  out_pb = warm_up_ready(clock_w, ov_w, duration_s=3.0, kick_supported=True)
+  assert out_pb.phase == PHASE_PREBLINK_LEFT
+  for i in range(45):
+    clock_w.step(0.05)
+    lamp = DIR_LEFT if (i // 4) % 2 == 0 else 0
+    out_g = ov_w.update(
+      carstate=make_carstate(clock_w, blinkerLamp=lamp),
+      modeldata=make_model(),
+      radarstate=make_radar(lead_one=make_lead(status=True, dRel=40.0, vLead=80.0 * KPH_TO_MS)),
+      carrot_man=make_carrot_man(),
+      lateral_active=True, long_active=True, lane_change_state="off",
+      left_side=make_side(), right_side=make_side(), kick_supported=True,
+    )
+    if out_g.request_start_dir == DIR_LEFT:
+      break
+  assert out_g.request_start_dir == DIR_LEFT
+  assert ov_w.state.phase == PHASE_PREBLINK_LEFT  # Still PREBLINK before next tick!
+  assert ov_w.preblink.start_requested_mono > 0.0
+  # Next tick: DesireHelper already entered laneChangeStarting, AND driver presses brake!
+  clock_w.step(0.05)
+  out_win = ov_w.update(
+    carstate=make_carstate(clock_w, blinkerLamp=DIR_LEFT, brakePressed=True),
+    modeldata=make_model(),
+    radarstate=make_radar(),
+    carrot_man=make_carrot_man(),
+    lateral_active=True, long_active=False, lane_change_state="laneChangeStarting",
+    left_side=make_side(), right_side=make_side(), kick_supported=True,
+  )
+  assert out_win.abort_lane_change is True
+  assert out_win.phase == PHASE_IDLE
+  assert out_win.auto_turn_signal_dir == DIR_NONE
+
+
+def test_navi_motorway_explicit_false_overrides_curve_road_allowed_both_modules():
+  from openpilot.selfdrive.controls.lib.overtake_signal import PlannerContextWriter
+
+  # 1) OvertakeV2: carrotNavi explicitly reports navi_motorway=False while vehicleNaviCurveRoadAllowed=True (ramp)
+  clock, _, pm, ov, boost = build_system(mode=1, boost_kph=10, kick=True)
+  ctx_w = PlannerContextWriter(params_memory=pm, clock=clock.now)
+  cs_ramp = {"vehicleNaviControlledAccessRoad": False, "naviMotorway": False, "vehicleNaviCurveRoadAllowed": True}
+  for _ in range(60):  # 3.0 s with fresh 5 Hz planner context (navi_motorway=False)
+    clock.step(0.05)
+    ctx_w.publish(mode=1, navi_motorway=False, e2e_stop=False, traffic_red=False, selfdrive_enabled=True, planner_fcw=False, now=clock.now())
+    out = ov.update(
+      carstate=make_carstate(clock, **cs_ramp),
+      modeldata=make_model(),
+      radarstate=make_radar(lead_one=make_lead(status=True, dRel=40.0, vLead=80.0 * KPH_TO_MS)),
+      carrot_man=make_carrot_man(),
+      lateral_active=True, long_active=True, lane_change_state="off",
+      left_side=make_side(), right_side=make_side(), kick_supported=True,
+    )
+  assert out.phase == PHASE_IDLE
+  assert ov._is_highway(make_carstate(clock, **cs_ramp)) is False
+
+  # 2) OvertakeBoost: explicit navi_motorway=False cancels Mode 1 boost even if vehicleNaviCurveRoadAllowed=True
+  writer = OvertakeSignalWriter(params_memory=pm, clock=clock.now)
+  carrot = SimpleNamespace(v_cruise=100.0 * KPH_TO_MS, xState="cruise", trafficState="off")
+  # Ramp boost on real motorway first
+  for _ in range(15):
+    clock.step(0.05)
+    writer.publish(state=SIGNAL_STATE_ACTIVE, boost_kph=10.0, mode=1, session_id=88, session_start_mono=100.0, force=True)
+    sm_hw = make_sm(clock, cs=make_carstate(clock), cm=make_carrot_man(), rs=make_radar(), navi_connected=True, road_category=1, road_category_valid=True)
+    kph_up, _ = boost.apply(
+      sm=sm_hw, carrot=carrot, raw_base_v_cruise_kph=100.0, carrot_v_cruise_kph=100.0, v_cruise_ms=100.0 * KPH_TO_MS,
+    )
+  assert kph_up > 101.0
+  # Now carrotNavi explicitly says road_category=4 (general road -> navi_motorway=False) while curveRoadAllowed=True
+  clock.step(0.05)
+  writer.publish(state=SIGNAL_STATE_ACTIVE, boost_kph=10.0, mode=1, session_id=88, session_start_mono=100.0, force=True)
+  sm_ramp = make_sm(
+    clock,
+    cs=make_carstate(clock, vehicleNaviControlledAccessRoad=False, naviMotorway=False, vehicleNaviCurveRoadAllowed=True),
+    cm=make_carrot_man(),
+    rs=make_radar(),
+    navi_connected=True,
+    road_category=4,
+    road_category_valid=True,
+  )
+  kph_after, _ = boost.apply(
+    sm=sm_ramp, carrot=carrot, raw_base_v_cruise_kph=100.0, carrot_v_cruise_kph=100.0, v_cruise_ms=100.0 * KPH_TO_MS,
+  )
+  assert kph_after == pytest.approx(100.0)
+  assert "mode1_not_highway" in boost.last_reason
+
+
+def test_real_boundary_indicator_and_desire_helper_adapter_mads_brake_abort():
+  """Real downstream integration test wiring BoundaryIndicator + OvertakeV2.apply_to_desire_helper()."""
+  from openpilot.selfdrive.controls.lib.desire_lib.boundary_indicator import BoundaryIndicator
+
+  class _LCState:
+    off = "off"
+    preLaneChange = "preLaneChange"
+    laneChangeStarting = "laneChangeStarting"
+    laneChangeFinishing = "laneChangeFinishing"
+
+  class _LCDir:
+    none = "none"
+    left = "left"
+    right = "right"
+
+  clock, _, _, ov, _ = build_system(mode=1, boost_kph=10, kick=True)
+  bi = BoundaryIndicator()
+  dh = SimpleNamespace(
+    lane_change_state=_LCState.off,
+    lane_change_direction=_LCDir.none,
+    lane_change_ll_prob=1.0,
+    maneuver_type="none",
+    left=make_side(),
+    right=make_side(),
+    carrot_lane_change_count=0,
+    turn_direction="none",
+    city_lane_signal=SimpleNamespace(request_ns=0),
+    assistant_lane=SimpleNamespace(signal_id=0),
+    laneChangeNeedTorque=0,
+    kick_supported=True,
+    boundary_indicator=bi,
+    auto_turn_signal=_LCDir.none,
+    auto_turn_signal_lane_change=False,
+  )
+
+  # 1) Warm up via real apply_to_desire_helper() -> enters PREBLINK_LEFT & owns real BoundaryIndicator!
+  for _ in range(60):
+    clock.step(0.05)
+    sig = ov.apply_to_desire_helper(
+      dh, make_carstate(clock), make_model(),
+      make_radar(lead_one=make_lead(status=True, dRel=40.0, vLead=80.0 * KPH_TO_MS)),
+      make_carrot_man(),
+      lateral_active=True, long_active=True, driver_st=0, physical_stalk_press=0,
+      atc_enabled=False, driver_enabled=False, below_lane_change_speed=False,
+      lane_change_state_cls=_LCState, lane_change_dir_cls=_LCDir,
+    )
+    if sig != _LCDir.none:
+      dh.auto_turn_signal, dh.auto_turn_signal_lane_change = sig, True
+  assert ov.state.phase == PHASE_PREBLINK_LEFT
+  assert dh.auto_turn_signal == _LCDir.left
+  assert dh.auto_turn_signal_lane_change is True
+  # Real BoundaryIndicator masks our own injected left lamp (0), while letting opposite right lever pass (2)!
+  assert bi.filter_lamp(1) == 0
+  assert bi.filter_lamp(2) == 2
+
+  # 2) Flash physical blinkerLamp -> apply_to_desire_helper starts real laneChangeStarting on dh!
+  for i in range(45):
+    clock.step(0.05)
+    lamp = DIR_LEFT if (i // 4) % 2 == 0 else 0
+    ov.apply_to_desire_helper(
+      dh, make_carstate(clock, blinkerLamp=lamp), make_model(),
+      make_radar(lead_one=make_lead(status=True, dRel=40.0, vLead=80.0 * KPH_TO_MS)),
+      make_carrot_man(),
+      lateral_active=True, long_active=True, driver_st=0, physical_stalk_press=0,
+      atc_enabled=False, driver_enabled=False, below_lane_change_speed=False,
+      lane_change_state_cls=_LCState, lane_change_dir_cls=_LCDir,
+    )
+    if dh.lane_change_state == _LCState.laneChangeStarting:
+      break
+  assert dh.lane_change_state == _LCState.laneChangeStarting
+  assert dh.lane_change_direction == _LCDir.left
+
+  # 3) Advance 1.3 s (> 1.0 s) still uncrossed, then press brake under MADS (lateral_active=True, long_active=False)!
+  for _ in range(26):
+    clock.step(0.05)
+    ov.apply_to_desire_helper(
+      dh, make_carstate(clock, blinkerLamp=DIR_LEFT), make_model(y_left=-1.75, y_right=1.75),
+      make_radar(), make_carrot_man(),
+      lateral_active=True, long_active=True, driver_st=0, physical_stalk_press=0,
+      atc_enabled=False, driver_enabled=False, below_lane_change_speed=False,
+      lane_change_state_cls=_LCState, lane_change_dir_cls=_LCDir,
+    )
+  assert dh.lane_change_state == _LCState.laneChangeStarting
+  clock.step(0.05)
+  sig_ab = ov.apply_to_desire_helper(
+    dh, make_carstate(clock, blinkerLamp=DIR_LEFT, brakePressed=True), make_model(y_left=-1.75, y_right=1.75),
+    make_radar(), make_carrot_man(),
+    lateral_active=True, long_active=False, driver_st=0, physical_stalk_press=0,
+    atc_enabled=False, driver_enabled=False, below_lane_change_speed=False,
+    lane_change_state_cls=_LCState, lane_change_dir_cls=_LCDir,
+  )
+  # Real downstream abort: laneChangeStarting -> off, direction -> none, auto_turn_signal -> none!
+  assert dh.lane_change_state == _LCState.off
+  assert dh.lane_change_direction == _LCDir.none
+  assert sig_ab == _LCDir.none

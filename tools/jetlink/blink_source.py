@@ -326,7 +326,7 @@ def main(fd, ble=False, kick=False):
       automatic.journey.active = None
       automatic.journey.cancelled_until = now+3.
     if policy.relight(now, activated_id, acknowledged and not receiver_override, cs.leftBlinker, cs.rightBlinker,
-                                  retry_unlit=((auto_valid and automatic.direction is not None) or (auto_valid_base and ov_lane_active)) and feedback.get('state') == 'ready'):
+                                  retry_unlit=auto_valid and automatic.direction is not None and feedback.get('state') == 'ready'):
       hold, activated_id = policy.hold, None
     model_fresh = ('modelV2' in sm.services and sm.valid['modelV2'] and sm.alive['modelV2'] and fresh(sm.recv_time['modelV2'], now, .35))
     meta = sm['modelV2'].meta if model_fresh else None
