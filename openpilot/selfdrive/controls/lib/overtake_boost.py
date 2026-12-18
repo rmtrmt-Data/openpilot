@@ -60,6 +60,8 @@ LEAD_TTC_CANCEL_S = 4.0
 SPEED_CAM_CANCEL_DIST_M = 450.0
 SPEED_BUMP_CANCEL_DIST_M = 250.0
 JUNCTION_CANCEL_DIST_M = 300.0
+TOLL_PRE_BLOCK_DIST_M = 500.0
+TOLL_SDI_TYPE = 26
 NATIONAL_LIMIT_MIN_KPH = 70.0
 
 CB_MAX_CONSECUTIVE_ERRORS = 3
@@ -516,6 +518,8 @@ class OvertakeBoost:
         return "vehicle_emergency"
       if bool(getattr(cs, "naviTunnel", False)):
         return "navi_tunnel"
+      if bool(getattr(cs, "naviRoundabout", False)):
+        return "navi_roundabout"
       if bool(getattr(cs, "schoolZoneActive", False)):
         return "school_zone"
       if bool(getattr(cs, "vehicleNaviSectionActive", False)):
@@ -528,13 +532,15 @@ class OvertakeBoost:
       if jtype == 1 and 0.0 <= jdist <= JUNCTION_CANCEL_DIST_M:
         return "junction_near"
 
-      # Mode 2 national-road checks
+      # Mode 1 highway-only & Mode 2 national-road checks
       is_highway = bool(
         (navi_motorway is True)
         or getattr(cs, "vehicleNaviControlledAccessRoad", False)
         or getattr(cs, "naviMotorway", False)
         or getattr(cs, "vehicleNaviCurveRoadAllowed", False)
       )
+      if self.mode == 1 and not is_highway:
+        return "mode1_not_highway"
       if self.mode == 2 and not is_highway:
         cm_lim = finite_float(getattr(cm, "nRoadLimitSpeed", 0.0), 0.0) if cm is not None else 0.0
         cs_lim = finite_float(getattr(cs, "speedLimit", 0.0), 0.0)
@@ -576,6 +582,12 @@ class OvertakeBoost:
         return "sdi_section_control"
       if x_spd_type in SPEED_CAM_SDI_TYPES and 0.0 < x_spd_dist <= SPEED_CAM_CANCEL_DIST_M:
         return "speed_camera_450m"
+      x_turn_info = _opt_int(cm, "xTurnInfo", -1)
+      x_dist_turn = finite_float(getattr(cm, "xDistToTurn", 0.0), 0.0)
+      if x_turn_info == 6 and 0.0 < x_dist_turn <= TOLL_PRE_BLOCK_DIST_M:
+        return "tollgate_turn"
+      if x_spd_type == TOLL_SDI_TYPE and 0.0 < x_spd_dist <= TOLL_PRE_BLOCK_DIST_M:
+        return "tollgate_sdi"
       desired_src = str(getattr(cm, "desiredSource", "") or "")
       desired_spd = finite_float(getattr(cm, "desiredSpeed", 250.0), 250.0)
       if desired_src in REAL_DECEL_SOURCES and desired_spd < (base_kph - 0.5):

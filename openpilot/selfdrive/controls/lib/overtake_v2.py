@@ -200,11 +200,32 @@ LANE_WIDTH_RELIABLE_MAX_M = 5.0
 RETURN_MIN_HOLD_S = 7.0
 RETURN_POST_PASS_S = 3.0
 RETURN_SESSION_TTL_S = 75.0
+OVERTAKING_MAX_S = 75.0
 LANE1_BLOCKED_TIMEOUT_S = 18.0
 NO_RETURN_CLEAR_HOLD_S = 4.0
-BOOST_SINGLE_CAP_S = 35.0
+BOOST_SINGLE_CAP_S = 75.0  # Aligned with RETURN_SESSION_TTL_S / OVERTAKING_MAX_S (75.0 s)
 BOOST_CONTINUOUS_CAP_S = 120.0
 BOOST_COAST_MAX_S = 10.0  # 20 kph / 2.5 kph/s = 8.0 s max coast + 2.0 s margin
+HARD_ROAD_ENV_CANCEL_REASONS = frozenset((
+  "not_highway",
+  "national_limit_below_70",
+  "traffic_signal_hold",
+  "tollgate",
+  "navi_roundabout",
+  "school_zone",
+  "navi_tunnel",
+  "speed_bump",
+  "section_control",
+  "mode_invalid",
+))
+HARD_OVERTAKE_EXIT_REASONS = frozenset((
+  "not_highway",
+  "national_limit_below_70",
+  "traffic_signal_hold",
+  "tollgate",
+  "navi_roundabout",
+  "mode_invalid",
+))
 COOLDOWN_DRIVER_CANCEL_S = 25.0
 COOLDOWN_MANUAL_OP_S = 12.0
 COOLDOWN_GAS_RELEASE_S = 6.0
@@ -299,6 +320,7 @@ class CornerChannelState:
 
     # Only differentiate on real distance change with dt >= 0.04s to avoid 0.0 dilution & 0x1EA/0x162 phase spikes.
     dt = now - self.prev_update_mono
+    did_update = False
     if abs(delta) > 1e-4 and dt >= CORNER_MIN_DT_S:
       raw_rate = clip_float(delta / dt, -50.0, 50.0)
       if self.valid_updates <= 1:
@@ -309,17 +331,20 @@ class CornerChannelState:
       self.prev_update_mono = now
       self.valid_updates += 1
       self.d_rate_valid = self.valid_updates >= CORNER_VALID_UPDATES_MIN
+      did_update = True
     elif dt > 0.6:
       # Stationary / saturated (e.g. stuck at 24.9 m): rate decays toward 0.0 and stays valid.
       self.d_rate = 0.0
       self.prev_update_mono = now
       self.valid_updates = max(self.valid_updates, CORNER_VALID_UPDATES_MIN)
       self.d_rate_valid = True
-
-    if self.d_rate_valid and self.d_rate < APPROACH_RATE_THRESH_MS:
-      self.approach_frames += 1
-    else:
       self.approach_frames = 0
+
+    if did_update:
+      if self.d_rate_valid and self.d_rate < APPROACH_RATE_THRESH_MS:
+        self.approach_frames += 1
+      else:
+        self.approach_frames = 0
 
 
 @dataclass
@@ -1479,8 +1504,8 @@ class OvertakeV2:
             self.state.return_pending_mono = now
           else:
             self.state.return_pending = False
-          # If boost hasn't started yet (fast LC), start now if boost enabled
-          if self.boost_kph > 0.0 and self.state.boost_state == SIGNAL_STATE_OFF:
+          # If boost hasn't started yet (fast LC), start now if boost enabled & road env still valid
+          if self.boost_kph > 0.0 and self.state.boost_state == SIGNAL_STATE_OFF and mem["road_env_ok"] and not mem["route_fork_2km"]:
             self._start_boost_session(now)
           return OvertakeOutput(
             active=True,
@@ -1529,8 +1554,18 @@ class OvertakeV2:
           self.state.change_prev_center_y = mem["center_y"]
 
       # Start boost on LEFT overtake once car actually commits across boundary
-      if is_left and self.state.crossed_boundary and not was_crossed and self.boost_kph > 0.0:
+      if is_left and self.state.crossed_boundary and not was_crossed and self.boost_kph > 0.0 and mem["road_env_ok"] and not mem["route_fork_2km"]:
         self._start_boost_session(now)
+      if self.state.boost_state == SIGNAL_STATE_ACTIVE:
+        if not mem["road_env_ok"]:
+          if str(mem["road_env_reason"]) in HARD_ROAD_ENV_CANCEL_REASONS:
+            self.state.boost_state = SIGNAL_STATE_OFF
+            self.state.boost_coast_start_mono = 0.0
+            self.state.boost_continuous_start_mono = 0.0
+          else:
+            self._enter_boost_coast(now)
+        elif mem["route_fork_2km"]:
+          self._enter_boost_coast(now)
 
       # Driver opposite steering torque -> immediate cancel (respecting crossed_boundary for safe abort)
       if self._opposite_steering_torque(carstate, direction):
@@ -1648,7 +1683,54 @@ class OvertakeV2:
       self._set_cooldown(now, COOLDOWN_COMPLETE_S)
       return OvertakeOutput(boost_state=self.state.boost_state, reason="lane1_blocked_timeout")
 
-    # 3) Boost cap enforcement (35 s single / 120 s continuous)
+    # 2b) Independent max overtaking session duration (75 s from overtake_complete_mono)
+    # Prevents permanent PHASE_OVERTAKING lock when BoostKph==0, after gasPressed, or after COAST->OFF expiry.
+    if self.state.overtake_complete_mono > 0.0 and (now - self.state.overtake_complete_mono) >= OVERTAKING_MAX_S:
+      self.state.phase = PHASE_IDLE
+      self.state.return_pending = False
+      if self.state.boost_state == SIGNAL_STATE_ACTIVE:
+        self._enter_boost_coast(now)
+      self.state.boost_continuous_start_mono = 0.0
+      self._set_cooldown(now, COOLDOWN_COMPLETE_S)
+      return OvertakeOutput(boost_state=self.state.boost_state, reason="overtake_session_timeout")
+
+    # 2c) Road environment loss / 2 km fork / lane drop cancels active boost (both RightReturn ON and OFF)
+    env_ok = bool(mem["road_env_ok"])
+    env_reason = str(mem["road_env_reason"])
+    if not env_ok:
+      if env_reason in HARD_ROAD_ENV_CANCEL_REASONS:
+        if self.state.boost_state != SIGNAL_STATE_OFF:
+          self.state.boost_state = SIGNAL_STATE_OFF
+          self.state.boost_coast_start_mono = 0.0
+          self.state.boost_continuous_start_mono = 0.0
+      elif self.state.boost_state == SIGNAL_STATE_ACTIVE:
+        self._enter_boost_coast(now)
+      if env_reason in HARD_OVERTAKE_EXIT_REASONS:
+        self.state.phase = PHASE_IDLE
+        self.state.return_pending = False
+        self.state.boost_continuous_start_mono = 0.0
+        self._set_cooldown(now, COOLDOWN_COMPLETE_S)
+        return OvertakeOutput(boost_state=self.state.boost_state, reason=f"overtake_road_exit:{env_reason}")
+
+    lane_cnt = mem["lane_count"]
+    cur_lane = int(getattr(carstate, "vehicleNaviCurrentLane", 0) or 0)
+    lane_dropped = (
+      (self.state.overtake_start_lane_count > 0 and lane_cnt > 0 and lane_cnt < self.state.overtake_start_lane_count)
+      or (1 <= cur_lane <= lane_cnt < 15 and cur_lane >= lane_cnt)
+    )
+    if mem["route_fork_2km"] or lane_dropped:
+      if self.state.boost_state == SIGNAL_STATE_ACTIVE:
+        self._enter_boost_coast(now)
+      self.state.phase = PHASE_IDLE
+      self.state.return_pending = False
+      self.state.boost_continuous_start_mono = 0.0
+      self._set_cooldown(now, COOLDOWN_COMPLETE_S)
+      return OvertakeOutput(
+        boost_state=self.state.boost_state,
+        reason="overtake_route_fork_2km" if mem["route_fork_2km"] else "overtake_lane_drop",
+      )
+
+    # 3) Boost cap enforcement (75 s single aligned with return/session TTL / 120 s continuous)
     if self.state.boost_state == SIGNAL_STATE_ACTIVE:
       single_elapsed = now - self.state.boost_active_start_mono
       cont_elapsed = now - self.state.boost_continuous_start_mono if self.state.boost_continuous_start_mono > 0.0 else 0.0

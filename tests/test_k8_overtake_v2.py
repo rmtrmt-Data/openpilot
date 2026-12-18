@@ -33,6 +33,7 @@ from openpilot.selfdrive.controls.lib.overtake_signal import (
   SIGNAL_STATE_OFF,
 )
 from openpilot.selfdrive.controls.lib.overtake_v2 import (
+  CornerChannelState,
   DIR_LEFT,
   DIR_NONE,
   DIR_RIGHT,
@@ -1421,7 +1422,7 @@ def test_driver_override_cooldowns_esp_opposite_lever_same_lever_and_gas():
   assert (ov3.state.cooldown_until_mono - clock3.now()) == pytest.approx(12.0, abs=0.2)
 
 
-def test_right_return_off_4s_clear_and_35s_boost_cap():
+def test_right_return_off_4s_clear_and_75s_boost_cap():
   clock, _, _, ov, _ = build_system(mode=1, right_return=False, boost_kph=10, kick=True)
   enter_overtaking_phase(clock, ov, kick_supported=True)
   assert ov.state.phase == PHASE_OVERTAKING
@@ -1460,6 +1461,38 @@ def test_right_return_off_4s_clear_and_35s_boost_cap():
     )
   assert out.phase == PHASE_IDLE
   assert ov.state.boost_state == SIGNAL_STATE_COAST
+
+  # Option B: both RightReturn=ON and RightReturn=OFF hold boost through 45 s convoy and cleanly exit at 75 s
+  for rr_flag in (True, False):
+    clock2, _, _, ov2, _ = build_system(mode=1, right_return=rr_flag, boost_kph=10, kick=True)
+    enter_overtaking_phase(clock2, ov2, kick_supported=True)
+    for _ in range(900):  # 45 s passing convoy on right
+      clock2.step(0.05)
+      out45 = ov2.update(
+        carstate=make_carstate(clock2, rightBlindspotOem=True),
+        modeldata=make_model(),
+        radarstate=make_radar(),
+        carrot_man=make_carrot_man(),
+        lateral_active=True, long_active=True, lane_change_state="off",
+        left_side=make_side(), right_side=make_side(), kick_supported=True,
+      )
+    assert out45.phase == PHASE_OVERTAKING
+    assert ov2.state.boost_state == SIGNAL_STATE_ACTIVE
+    for _ in range(620):  # +31 s -> total 76 s (>= 75 s aligned TTL & boost cap)
+      clock2.step(0.05)
+      out75 = ov2.update(
+        carstate=make_carstate(clock2, rightBlindspotOem=True),
+        modeldata=make_model(),
+        radarstate=make_radar(),
+        carrot_man=make_carrot_man(),
+        lateral_active=True, long_active=True, lane_change_state="off",
+        left_side=make_side(), right_side=make_side(), kick_supported=True,
+      )
+      if out75.phase == PHASE_IDLE:
+        break
+    assert out75.phase == PHASE_IDLE
+    assert ov2.state.return_pending is False
+    assert ov2.state.boost_state == SIGNAL_STATE_COAST
 
 
 def test_boost_lead_decel_ttc_4s_speed_cam_450m_and_f25_sentinel_clamp():
@@ -2157,3 +2190,198 @@ def test_boost_coast_auto_expires_to_off_after_10s_stopping_ipc_heartbeats():
       left_side=make_side(), right_side=make_side(), kick_supported=True,
     )
   assert len(pm.writes) == writes_after_off  # Zero idle heartbeats!
+
+
+def test_overtaking_phase_independent_75s_timeout_prevents_infinite_hold():
+  # Case A: BoostKph=0 + RightReturn=OFF + continuous cars on right -> MUST exit at 75 s (no infinite PHASE_OVERTAKING)
+  clock, _, _, ov, _ = build_system(mode=1, right_return=False, boost_kph=0, kick=True)
+  enter_overtaking_phase(clock, ov, kick_supported=True)
+  assert ov.state.phase == PHASE_OVERTAKING
+  assert ov.state.boost_state == SIGNAL_STATE_OFF
+  for _ in range(1520):  # 76 s
+    clock.step(0.05)
+    out = ov.update(
+      carstate=make_carstate(clock, rightBlindspotOem=True),
+      modeldata=make_model(),
+      radarstate=make_radar(),
+      carrot_man=make_carrot_man(),
+      lateral_active=True, long_active=True, lane_change_state="off",
+      left_side=make_side(), right_side=make_side(), kick_supported=True,
+    )
+    if out.phase == PHASE_IDLE:
+      break
+  assert out.phase == PHASE_IDLE
+  assert out.reason == "overtake_session_timeout"
+
+  # Case B: BoostKph=10 + RightReturn=ON + brief gasPressed (turns boost OFF) + continuous cars -> MUST exit at 75 s
+  clock2, _, _, ov2, _ = build_system(mode=1, right_return=True, boost_kph=10, kick=True)
+  enter_overtaking_phase(clock2, ov2, kick_supported=True)
+  clock2.step(0.05)
+  ov2.update(
+    carstate=make_carstate(clock2, gasPressed=True, rightBlindspotOem=True),
+    modeldata=make_model(),
+    radarstate=make_radar(),
+    carrot_man=make_carrot_man(),
+    lateral_active=True, long_active=True, lane_change_state="off",
+    left_side=make_side(), right_side=make_side(), kick_supported=True,
+  )
+  assert ov2.state.boost_state == SIGNAL_STATE_OFF
+  for _ in range(1520):  # 76 s
+    clock2.step(0.05)
+    out2 = ov2.update(
+      carstate=make_carstate(clock2, rightBlindspotOem=True),
+      modeldata=make_model(),
+      radarstate=make_radar(),
+      carrot_man=make_carrot_man(),
+      lateral_active=True, long_active=True, lane_change_state="off",
+      left_side=make_side(), right_side=make_side(), kick_supported=True,
+    )
+    if out2.phase == PHASE_IDLE:
+      break
+  assert out2.phase == PHASE_IDLE
+  assert ov2.state.return_pending is False
+  assert out2.reason == "overtake_session_timeout"
+
+
+def test_road_exit_fork_tollgate_roundabout_cancel_active_boost_both_modules():
+  # 1) OvertakeV2: Mode 1 highway exit -> immediate boost OFF + PHASE_IDLE
+  clock, _, _, ov, _ = build_system(mode=1, right_return=True, boost_kph=10, kick=True)
+  enter_overtaking_phase(clock, ov, kick_supported=True)
+  assert ov.state.boost_state == SIGNAL_STATE_ACTIVE
+  clock.step(0.05)
+  out_hw = ov.update(
+    carstate=make_carstate(
+      clock,
+      vehicleNaviControlledAccessRoad=False,
+      naviMotorway=False,
+      vehicleNaviCurveRoadAllowed=False,
+    ),
+    modeldata=make_model(),
+    radarstate=make_radar(),
+    carrot_man=make_carrot_man(),
+    lateral_active=True, long_active=True, lane_change_state="off",
+    left_side=make_side(), right_side=make_side(), kick_supported=True,
+  )
+  assert out_hw.phase == PHASE_IDLE
+  assert ov.state.boost_state == SIGNAL_STATE_OFF
+  assert ov.state.return_pending is False
+
+  # 2) OvertakeV2: 2 km route fork -> COAST + PHASE_IDLE + return_pending False (works for RightReturn=OFF too)
+  for rr_flag in (True, False):
+    clock2, _, _, ov2, _ = build_system(mode=1, right_return=rr_flag, boost_kph=10, kick=True)
+    enter_overtaking_phase(clock2, ov2, kick_supported=True)
+    clock2.step(0.05)
+    out_fork = ov2.update(
+      carstate=make_carstate(clock2),
+      modeldata=make_model(),
+      radarstate=make_radar(),
+      carrot_man=make_carrot_man(xTurnInfo=3, xDistToTurn=1500.0),
+      lateral_active=True, long_active=True, lane_change_state="off",
+      left_side=make_side(), right_side=make_side(), kick_supported=True,
+    )
+    assert out_fork.phase == PHASE_IDLE
+    assert ov2.state.boost_state == SIGNAL_STATE_COAST
+    assert ov2.state.return_pending is False
+
+  # 3) OvertakeV2: Tollgate 500 m & Roundabout -> immediate boost OFF + PHASE_IDLE
+  for case_name, cs_kw, cm_kw in (
+    ("toll", {}, {"xTurnInfo": 6, "xDistToTurn": 300.0}),
+    ("roundabout", {"naviRoundabout": True}, {}),
+  ):
+    clock3, _, _, ov3, _ = build_system(mode=1, right_return=True, boost_kph=10, kick=True)
+    enter_overtaking_phase(clock3, ov3, kick_supported=True)
+    clock3.step(0.05)
+    out3 = ov3.update(
+      carstate=make_carstate(clock3, **cs_kw),
+      modeldata=make_model(),
+      radarstate=make_radar(),
+      carrot_man=make_carrot_man(**cm_kw),
+      lateral_active=True, long_active=True, lane_change_state="off",
+      left_side=make_side(), right_side=make_side(), kick_supported=True,
+    )
+    assert out3.phase == PHASE_IDLE, case_name
+    assert ov3.state.boost_state == SIGNAL_STATE_OFF, case_name
+
+  # 3b) OvertakeV2: Lane drop during active boost -> COAST + PHASE_IDLE + return_pending False
+  clock_ld, _, _, ov_ld, _ = build_system(mode=1, right_return=True, boost_kph=10, kick=True)
+  enter_overtaking_phase(clock_ld, ov_ld, kick_supported=True)
+  clock_ld.step(0.05)
+  out_ld = ov_ld.update(
+    carstate=make_carstate(clock_ld, vehicleNaviLaneCount=2, stockMapLaneCount=2, vehicleNaviCurrentLane=2),
+    modeldata=make_model(),
+    radarstate=make_radar(),
+    carrot_man=make_carrot_man(),
+    lateral_active=True, long_active=True, lane_change_state="off",
+    left_side=make_side(), right_side=make_side(), kick_supported=True,
+  )
+  assert out_ld.phase == PHASE_IDLE
+  assert ov_ld.state.boost_state == SIGNAL_STATE_COAST
+  assert ov_ld.state.return_pending is False
+
+  # 4) OvertakeBoost independent local cancel: Mode 1 highway exit, tollgate (turn & SDI 26), roundabout
+  for case_name, cs_kw, cm_kw, expected_reason in (
+    (
+      "mode1_exit",
+      {"vehicleNaviControlledAccessRoad": False, "naviMotorway": False, "vehicleNaviCurveRoadAllowed": False},
+      {},
+      "mode1_not_highway",
+    ),
+    ("toll_turn", {}, {"xTurnInfo": 6, "xDistToTurn": 300.0}, "tollgate_turn"),
+    ("toll_sdi", {}, {"xSpdType": 26, "xSpdDist": 300.0}, "tollgate_sdi"),
+    ("roundabout", {"naviRoundabout": True}, {}, "navi_roundabout"),
+  ):
+    clock4, _, pm4, _, boost4 = build_system(mode=1, boost_kph=10)
+    writer4 = OvertakeSignalWriter(params_memory=pm4, clock=clock4.now)
+    carrot4 = SimpleNamespace(v_cruise=100.0 * KPH_TO_MS, xState="cruise", trafficState="off")
+    # Ramp up boost first
+    for _ in range(15):
+      clock4.step(0.05)
+      writer4.publish(state=SIGNAL_STATE_ACTIVE, boost_kph=10.0, mode=1, session_id=77, session_start_mono=100.0, force=True)
+      sm4 = make_sm(clock4, cs=make_carstate(clock4), cm=make_carrot_man(), rs=make_radar())
+      kph_up, _ = boost4.apply(
+        sm=sm4, carrot=carrot4, raw_base_v_cruise_kph=100.0, carrot_v_cruise_kph=100.0,
+        v_cruise_ms=100.0 * KPH_TO_MS, force_slow_decel=False, planner_fcw=False,
+      )
+    assert kph_up > 101.0, case_name
+    # Inject hazard while IPC still says ACTIVE -> OvertakeBoost MUST independently cancel!
+    clock4.step(0.05)
+    writer4.publish(state=SIGNAL_STATE_ACTIVE, boost_kph=10.0, mode=1, session_id=77, session_start_mono=100.0, force=True)
+    sm_haz = make_sm(clock4, cs=make_carstate(clock4, **cs_kw), cm=make_carrot_man(**cm_kw), rs=make_radar())
+    kph_after, _ = boost4.apply(
+      sm=sm_haz, carrot=carrot4, raw_base_v_cruise_kph=100.0, carrot_v_cruise_kph=100.0,
+      v_cruise_ms=100.0 * KPH_TO_MS, force_slow_decel=False, planner_fcw=False,
+    )
+    assert kph_after == pytest.approx(100.0), case_name
+    assert expected_reason in boost4.last_reason, f"{case_name}: {boost4.last_reason}"
+
+
+def test_corner_radar_01m_single_tick_jitter_does_not_false_approach():
+  ch = CornerChannelState()
+  t = 100.0
+  # First sample 18.0 m, then 1-tick 0.1 m jitter to 17.9 m (-2.0 m/s raw, valid_updates=2 -> d_rate_valid=True)
+  ch.update(18.0, t)
+  t += 0.05
+  ch.update(17.9, t)
+  assert ch.d_rate_valid is True
+  assert ch.approach_frames == 1
+
+  # Constant 17.9 m on subsequent ticks MUST NOT increment approach_frames to >= 2!
+  for _ in range(5):
+    t += 0.05
+    ch.update(17.9, t)
+    assert ch.approach_frames == 1
+  # After > 0.6 s stationary, decays back to 0
+  t += 0.50
+  ch.update(17.9, t)
+  assert ch.approach_frames == 0
+
+  # Real approaching car (-2.0 m/s across consecutive distance updates) -> MUST reach approach_frames >= 2
+  ch2 = CornerChannelState()
+  t2 = 200.0
+  ch2.update(18.0, t2)
+  t2 += 0.05
+  ch2.update(17.9, t2)  # update 1: -2.0 m/s
+  assert ch2.approach_frames == 1
+  t2 += 0.05
+  ch2.update(17.8, t2)  # update 2: -2.0 m/s
+  assert ch2.approach_frames >= 2
