@@ -101,11 +101,11 @@ def _sm_get(sm: Any, key: str) -> Any:
     return None
 
 
-def _sm_get_carrot_man(sm: Any, now: float) -> tuple[Any, bool]:
-  """Return (carrotMan, stale_after_seen).
+def _sm_get_fresh(sm: Any, key: str, now: float, timeout_s: float = CARROT_MAN_TIMEOUT_S) -> tuple[Any, bool]:
+  """Return (msg, stale_after_seen).
 
-  If carrotMan was previously seen and subsequently drops out or exceeds 1.0 s age,
-  stale_after_seen is True so boost cancels fail-closed instead of ignoring cameras/curves.
+  If the service was previously seen and subsequently drops out or exceeds timeout_s age,
+  stale_after_seen is True so boost cancels fail-closed instead of acting on stale snapshots.
   """
   if sm is None:
     return None, False
@@ -114,18 +114,18 @@ def _sm_get_carrot_man(sm: Any, now: float) -> tuple[Any, bool]:
     alive = getattr(sm, "alive", None)
     valid = getattr(sm, "valid", None)
     recv_time = getattr(sm, "recv_time", None)
-    was_seen = bool(seen.get("carrotMan", False)) if seen is not None else True
+    was_seen = bool(seen.get(key, False)) if seen is not None else True
     if not was_seen:
       return None, False
-    if alive is not None and not alive.get("carrotMan", False):
+    if alive is not None and not alive.get(key, False):
       return None, True
-    if valid is not None and not valid.get("carrotMan", False):
+    if valid is not None and not valid.get(key, False):
       return None, True
     if recv_time is not None:
-      age = now - float(recv_time.get("carrotMan", -1e9))
-      if not (0.0 <= age <= CARROT_MAN_TIMEOUT_S):
+      age = now - float(recv_time.get(key, -1e9))
+      if not (0.0 <= age <= timeout_s):
         return None, True
-    return sm["carrotMan"], False
+    return sm[key], False
   except Exception:
     return None, False
 
@@ -283,9 +283,9 @@ class OvertakeBoost:
     cs = _sm_get(sm, "carState")
     cc = _sm_get(sm, "carControl")
     ss = _sm_get(sm, "selfdriveState")
-    rs = _sm_get(sm, "radarState")
+    rs, rs_stale = _sm_get_fresh(sm, "radarState", now)
     md = _sm_get(sm, "modelV2")
-    cm, cm_stale = _sm_get_carrot_man(sm, now)
+    cm, cm_stale = _sm_get_fresh(sm, "carrotMan", now)
 
     # 1) Publish planner context to modeld at 5Hz (navi_motorway, e2e_stop, traffic_red, enabled, fcw)
     nm = self._resolve_navi_motorway(sm, now)
@@ -362,6 +362,7 @@ class OvertakeBoost:
       base_valid=base_valid,
       carrot_v_cruise_kph=carrot_v_cruise_kph,
       carrot_man_stale=cm_stale,
+      radar_state_stale=rs_stale,
       driver_speed_changed=driver_speed_changed,
       direct_abort=direct_abort,
     )
@@ -400,11 +401,13 @@ class OvertakeBoost:
     v_ego_kph = max(0.0, finite_float(getattr(cs, "vEgo", 0.0), 0.0)) * MS_TO_KPH if cs is not None else 0.0
     desired_boosted_kph = clip_float(base_kph + self.current_boost_kph, 0.0, V_CRUISE_MAX_KPH)
 
-    # F25: guard sentinel (250/255) / None / NaN / <= 0 previous target -> clamp start near physical v_ego
+    # F25: guard sentinel (250/255) / None / NaN / <= 0 previous target -> clamp initial step to <= +3.0 kph & sync boost
     prev_kph = self._prev_target_kph
     if prev_kph is None or not math.isfinite(prev_kph) or prev_kph <= 0.0 or prev_kph >= V_CRUISE_UNSET_THRESH_KPH:
       pv_base = max(base_kph, v_ego_kph)
-      final_kph = min(desired_boosted_kph, pv_base + max(self.current_boost_kph, 3.0))
+      final_kph = min(desired_boosted_kph, pv_base + 3.0)
+      if final_kph < desired_boosted_kph:
+        self.current_boost_kph = clip_float(final_kph - base_kph, 0.0, BOOST_MAX_KPH)
     else:
       final_kph = desired_boosted_kph
 
@@ -473,6 +476,7 @@ class OvertakeBoost:
     base_valid: bool,
     carrot_v_cruise_kph: float,
     carrot_man_stale: bool,
+    radar_state_stale: bool,
     driver_speed_changed: bool,
     direct_abort: bool,
   ) -> str | None:
@@ -480,6 +484,8 @@ class OvertakeBoost:
       return "control_inactive"
     if carrot_man_stale:
       return "carrot_man_stale"
+    if radar_state_stale:
+      return "radar_state_stale"
     if driver_speed_changed:
       return "driver_set_speed_changed"
     if direct_abort:
@@ -534,12 +540,11 @@ class OvertakeBoost:
       if jtype == 1 and 0.0 <= jdist <= JUNCTION_CANCEL_DIST_M:
         return "junction_near"
 
-      # Mode 1 highway-only & Mode 2 national-road checks (trust explicit navi_motorway True/False over stock fallback)
+      # Mode 1 highway-only & Mode 2 national-road checks (exclude vehicleNaviCurveRoadAllowed IC/JC ramps)
       is_highway = (
         bool(navi_motorway) if navi_motorway is not None else bool(
           getattr(cs, "vehicleNaviControlledAccessRoad", False)
           or getattr(cs, "naviMotorway", False)
-          or getattr(cs, "vehicleNaviCurveRoadAllowed", False)
         )
       )
       if self.mode == 1 and not is_highway:

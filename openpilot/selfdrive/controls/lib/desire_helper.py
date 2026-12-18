@@ -989,7 +989,7 @@ class DesireHelper(AtcLanePolicy):
       self, carstate, modeldata, radarState, carrotMan,
       lateral_active=lateral_active, long_active=long_active, driver_st=driver_st,
       physical_stalk_press=physical_stalk_press, atc_enabled=atc_enabled,
-      driver_enabled=driver_enabled, below_lane_change_speed=below_lane_change_speed,
+      driver_enabled=driver_enabled, below_lane_change_speed=below_lane_change_speed, sensors_valid=bool(indicator_valid and atc_valid),
       lane_change_state_cls=LaneChangeState, lane_change_dir_cls=LaneChangeDirection)
 
     if self.lane_change_state in (LaneChangeState.off, LaneChangeState.preLaneChange):
