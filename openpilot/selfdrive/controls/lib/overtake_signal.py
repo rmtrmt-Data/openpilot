@@ -111,7 +111,7 @@ def _decode_raw(raw: Any) -> str | None:
 
 @dataclass(frozen=True)
 class BoostSignal:
-  """Decoded boost command sent from overtake_v2 (modeld) to overtake_boost (plannerd)."""
+  """Decoded boost & blinker command sent from overtake_v2 (modeld) to plannerd / blink_source."""
   state: str = SIGNAL_STATE_OFF
   session_id: int = 0
   session_start_mono: float = 0.0
@@ -119,6 +119,7 @@ class BoostSignal:
   boost_kph: float = 0.0
   mode: int = 0
   expired: bool = True
+  blinker_dir: int = 0
 
 
 @dataclass(frozen=True)
@@ -152,10 +153,11 @@ class OvertakeSignalWriter:
     session_id: int,
     session_start_mono: float,
     boost_kph: float,
+    blinker_dir: int = 0,
     force: bool = False,
     now: float | None = None,
   ) -> bool:
-    """Publish boost signal to /dev/shm/params. Returns True if a write occurred."""
+    """Publish boost/blinker signal to /dev/shm/params. Returns True if a write occurred."""
     if self._pm is None:
       return False
 
@@ -165,6 +167,7 @@ class OvertakeSignalWriter:
 
     safe_state = state if state in VALID_SIGNAL_STATES else SIGNAL_STATE_OFF
     safe_mode = int(mode) if isinstance(mode, int) else 0
+    safe_bdir = int(blinker_dir) if blinker_dir in (0, 1, 2) else 0
 
     # F16 ALL-OFF guarantee: never write or heartbeat while mode == 0,
     # except a single final OFF flush if a session had previously been active.
@@ -172,17 +175,18 @@ class OvertakeSignalWriter:
       if not self._ever_active:
         return False
       safe_state = SIGNAL_STATE_OFF
+      safe_bdir = 0
       self._ever_active = False
       force = True
-    elif safe_state != SIGNAL_STATE_OFF:
+    elif safe_state != SIGNAL_STATE_OFF or safe_bdir != 0:
       self._ever_active = True
 
     safe_boost = clip_float(finite_float(boost_kph, 0.0), 0.0, 20.0)
-    sig = (safe_mode, safe_state, int(session_id), round(safe_boost, 2))
+    sig = (safe_mode, safe_state, int(session_id), round(safe_boost, 2), safe_bdir)
     changed = (sig != self._last_signature)
     heartbeat_due = (
       safe_mode != 0
-      and safe_state != SIGNAL_STATE_OFF
+      and (safe_state != SIGNAL_STATE_OFF or safe_bdir != 0)
       and (t_now - self._last_write_mono) >= IPC_HEARTBEAT_S
     )
 
@@ -196,6 +200,7 @@ class OvertakeSignalWriter:
       "updated_mono": t_now,
       "boost_kph": safe_boost,
       "mode": safe_mode,
+      "bdir": safe_bdir,
     }
     try:
       self._pm.put(OVERTAKE_SIGNAL_KEY, json.dumps(payload, separators=(",", ":")))
@@ -260,6 +265,8 @@ class OvertakeSignalReader:
       updated = finite_float(data.get("updated_mono", 0.0), 0.0)
       boost_kph = clip_float(finite_float(data.get("boost_kph", 0.0), 0.0), 0.0, 20.0)
       mode = int(data.get("mode", 0))
+      bdir_raw = int(data.get("bdir", 0))
+      bdir = bdir_raw if bdir_raw in (0, 1, 2) else 0
       age = t_now - updated
       expired = (updated <= 0.0) or (age < -0.5) or (age > IPC_TTL_S)
       if expired or mode == 0:
@@ -271,6 +278,7 @@ class OvertakeSignalReader:
           boost_kph=0.0,
           mode=mode,
           expired=True,
+          blinker_dir=0,
         )
       return BoostSignal(
         state=state,
@@ -280,9 +288,29 @@ class OvertakeSignalReader:
         boost_kph=boost_kph,
         mode=mode,
         expired=False,
+        blinker_dir=bdir,
       )
     except Exception:
       return BoostSignal()
+
+
+def overtake_v2_lane_active(
+  params: Any,
+  reader: OvertakeSignalReader | None,
+  lane: str | None,
+  now: float,
+  prev_lane: str | None = None,
+) -> bool:
+  """Return True ONLY when OvertakeV2Mode > 0 and fresh OvertakeV2Signal matches lane ('left'/'right')."""
+  if reader is None or lane not in ("left", "right"):
+    return False
+  try:
+    if params.get_int("OvertakeV2Mode") <= 0:
+      return False
+    sig = reader.read(now, force=(lane != prev_lane))
+    return (not sig.expired and sig.mode > 0 and sig.blinker_dir == (1 if lane == "left" else 2))
+  except Exception:
+    return False
 
 
 class PlannerContextWriter:

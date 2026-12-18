@@ -27,6 +27,16 @@ from openpilot.selfdrive.controls.lib.desire_lib.boundary_lane import adjacent_l
 from openpilot.selfdrive.controls.lib.desire_lib.city_lane_signal import city_signal_direction
 from openpilot.selfdrive.controls.lib.desire_lib.constants import LANE_CHANGE_SPEED_MIN
 
+try:
+  from openpilot.selfdrive.controls.lib.overtake_signal import (
+    OvertakeSignalReader as _OvertakeSignalReader,
+    overtake_v2_lane_active,
+  )
+except Exception:
+  _OvertakeSignalReader = None
+  def overtake_v2_lane_active(*_args, **_kwargs):
+    return False
+
 
 def vehicle_ready(sm, now):
   """Manual indicators work while driving/engaged; unknown or stale CAN never does."""
@@ -123,6 +133,8 @@ def main(fd, ble=False, kick=False):
   display = Publisher()
   feedback, activated_id = {}, None
   observation_feedback, tap_echo = ObservationFeedback(), TapEcho()
+  ov_signal_reader = _OvertakeSignalReader() if _OvertakeSignalReader is not None else None
+  prev_ov_lane = None
   release_until = 0.
   def record_ownership(value):
     previous = read_json(RUNTIME/'boundary-indicator.json', {})
@@ -169,18 +181,21 @@ def main(fd, ble=False, kick=False):
                      fresh(sm.recv_time[k], now, 1.0 if k == 'carrotMan' and automatic.direction else .35)
                      for k in ('modelV2', 'carrotMan'))
     travelled = travel.update(now, cs.vEgo, ok, standstill=getattr(cs, 'standstill', False), gear=str(cs.gearShifter))
-    auto_valid = not auto_paused and auto_fresh and ok and automatic_control_allowed(
+    auto_valid_base = not auto_paused and auto_fresh and ok and automatic_control_allowed(
       cs, sm['carControl'], sm['selfdriveState'], params.get_bool('AlwaysLateral'), automatic.direction is not None)
-    auto_valid = auto_valid and not navigation_cancelled(sm, now)
+    auto_valid = auto_valid_base and not navigation_cancelled(sm, now)
     # TBT add-on reads direction/distance even when atcType is suppressed. Check the live
     # control state here too so an outstanding stock request cannot renew an indicator.
     nav_allowed = auto_fresh and navigation_allowed(sm['carrotMan'], cs, ok and sm['carControl'].longActive)
     auto = None
+    ov_lane_active = False
     if auto_fresh:
       meta, ss = sm['modelV2'].meta, sm['selfdriveState']
       position, target = turn_observations(sm, now)
       lane = (str(meta.autoTurnSignal) if meta.autoTurnSignalLaneChange and sm['carControl'].latActive and
               not getattr(meta, 'cityLaneSignalRequestMonoTime', 0) else None)
+      ov_lane_active = overtake_v2_lane_active(params, ov_signal_reader, lane, now, prev_ov_lane)
+      prev_ov_lane = lane if ov_lane_active else None
       auto = automatic.update(now, mode, auto_valid and nav_allowed,
                               ss.atcTurnStartMonoTime / 1e9, str(ss.atcTurnDirection), sm['carrotMan'].atcType,
                               str(meta.desire), lane,
@@ -188,7 +203,10 @@ def main(fd, ble=False, kick=False):
                               distance=sm['carrotMan'].xDistToTurn, position=position, target=target,
                               travel=travelled, use_travel=True,
                               pressed=getattr(cs, 'steeringPressed', False), torque=getattr(cs, 'steeringTorque', 0.))
+      if auto is None and ov_lane_active and auto_valid_base:
+        auto = ('lane', lane)
     else:
+      prev_ov_lane = None
       automatic.update(now, mode, False, 0., 'none', '', 'none', use_travel=True)
     # The ATC add-on lights the real right indicator. Its CAN feedback goes through the
     # unchanged driver-blinker lane-change path; no LANECHANGE command is sent.
@@ -270,7 +288,7 @@ def main(fd, ble=False, kick=False):
       if advance is not None:
         auto = advance
     local_observation = (auto is not None and auto[0] == 'observation') or (auto is None and (policy.hold is None or policy.hold['source'] == 'observation'))
-    policy_valid = (not auto_paused and ok and model_fresh) if local_observation else auto_valid
+    policy_valid = (not auto_paused and ok and model_fresh) if local_observation else (auto_valid_base if ov_lane_active else auto_valid)
     commands, hold = policy.update(now, mode, ok, commands, cs.vEgo, cs.steeringAngleDeg,
                                   str(cs.gearShifter), remote, auto, policy_valid)
     if voice.bind(hold):
@@ -308,7 +326,7 @@ def main(fd, ble=False, kick=False):
       automatic.journey.active = None
       automatic.journey.cancelled_until = now+3.
     if policy.relight(now, activated_id, acknowledged and not receiver_override, cs.leftBlinker, cs.rightBlinker,
-                                  retry_unlit=auto_valid and automatic.direction is not None and feedback.get('state') == 'ready'):
+                                  retry_unlit=((auto_valid and automatic.direction is not None) or (auto_valid_base and ov_lane_active)) and feedback.get('state') == 'ready'):
       hold, activated_id = policy.hold, None
     model_fresh = ('modelV2' in sm.services and sm.valid['modelV2'] and sm.alive['modelV2'] and fresh(sm.recv_time['modelV2'], now, .35))
     meta = sm['modelV2'].meta if model_fresh else None

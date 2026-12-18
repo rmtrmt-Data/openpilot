@@ -414,6 +414,8 @@ class OvertakeBoost:
       final_kph = decel_cap
       if prev_kph is not None and math.isfinite(prev_kph) and 0.0 < prev_kph < V_CRUISE_UNSET_THRESH_KPH:
         final_kph = min(prev_kph, final_kph)
+      # Sync current_boost_kph to the clamped ceiling so cap release ramps smoothly (no 1-tick jump)
+      self.current_boost_kph = clip_float(final_kph - base_kph, 0.0, BOOST_MAX_KPH)
 
     # While coasting down, strictly monotonic non-increasing (F26)
     if self.coasting and prev_kph is not None and math.isfinite(prev_kph) and 0.0 < prev_kph < V_CRUISE_UNSET_THRESH_KPH:
