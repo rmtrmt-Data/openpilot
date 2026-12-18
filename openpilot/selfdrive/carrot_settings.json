@@ -238,18 +238,6 @@
               ]
             },
             {
-              "id": "STEER_OVERTAKE_V2",
-              "ko": "자동 추월 V2",
-              "en": "Auto Overtake V2",
-              "zh": "自动超车 V2",
-              "params": [
-                "OvertakeV2Mode",
-                "OvertakeV2RightReturn",
-                "OvertakeV2BoostKph",
-                "OvertakeV2BlockLane1"
-              ]
-            },
-            {
               "id": "STEER_LANEMODE",
               "ko": "레인모드",
               "en": "Lane Mode",
@@ -848,6 +836,26 @@
             "LatAccelMaxLow",
             "LatAccelMaxHigh",
             "LatJerkMax"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "K8_OVERTAKE_V2",
+      "ko": "자동 추월 V2",
+      "en": "Auto Overtake V2",
+      "zh": "自动超车 V2",
+      "groups": [
+        {
+          "id": "K8_OVERTAKE_V2_MAIN",
+          "ko": "자동 추월 V2",
+          "en": "Auto Overtake V2",
+          "zh": "自动超车 V2",
+          "params": [
+            "OvertakeV2Mode",
+            "OvertakeV2RightReturn",
+            "OvertakeV2BoostKph",
+            "OvertakeV2BlockLane1"
           ]
         }
       ]
@@ -5691,14 +5699,14 @@
       }
     },
     {
-      "group": "조향일반",
+      "group": "자동 추월 V2",
       "name": "OvertakeV2Mode",
       "title": "자동 추월 V2 모드",
       "descr": "0: 끄기(순정과 100% 동일). 1: 고속도로·자동차전용도로 전용 자동 좌측 추월. 2: 고속도로 + 제한속도 70km/h 이상 국도(5초 확인, 신호등 정지 시 12초 차단). 우측 추월은 무조건 금지되며, 물리 깜빡이 실제 점등 확인 후 1.8초 예비점멸을 거쳐 추월합니다.",
-      "egroup": "LAT",
+      "egroup": "Auto Overtake V2",
       "etitle": "Auto Overtake V2 Mode",
       "edescr": "0: Off (100% stock). 1: Highway / motorway only left overtake. 2: Highway + 70 km/h+ national roads (5 s confirm, 12 s traffic-signal hold). Right overtaking is always forbidden; verifies physical turn-signal illumination before the 1.8 s pre-blink.",
-      "cgroup": "转向",
+      "cgroup": "自动超车 V2",
       "ctitle": "自动超车 V2 模式",
       "cdescr": "0：关闭（与原版完全一致）。1：仅高速/快速路左侧自动超车。2：高速 + 限速70km/h以上国道（确认5秒，红灯停车抑制12秒）。严禁右侧超车，并在确认外部转向灯实际点亮后预闪1.8秒。",
       "min": 0,
@@ -5726,14 +5734,14 @@
       }
     },
     {
-      "group": "조향일반",
+      "group": "자동 추월 V2",
       "name": "OvertakeV2RightReturn",
       "title": "추월 후 우측 차로 자동 복귀",
       "descr": "자동 추월 완료 후 순정 BSD/코너 레이더로 추월 대상 차량을 실제로 완전히 추월했는지 확인(F22)하고 우측 전방·측후방이 안전할 때만 원래 차로로 자동 복귀합니다. 기본 꺼짐.",
-      "egroup": "LAT",
+      "egroup": "Auto Overtake V2",
       "etitle": "Auto Right-Lane Return After Overtake",
       "edescr": "After left overtaking completes, automatically returns to the right lane only after physical OEM BSD / corner-radar pass confirmation (F22) and verified right-front / side clearance. Default off.",
-      "cgroup": "转向",
+      "cgroup": "自动超车 V2",
       "ctitle": "超车后自动返回右侧车道",
       "cdescr": "左侧超车完成后，仅在原车BSD/角雷达物理确认已完全超越目标车（F22）且右侧前后安全时自动返回原车道。默认关闭。",
       "min": 0,
@@ -5744,14 +5752,14 @@
       "risk": "high"
     },
     {
-      "group": "조향일반",
+      "group": "자동 추월 V2",
       "name": "OvertakeV2BoostKph",
       "title": "추월 가속 부스트 (km/h, 0=끔)",
       "descr": "차선 경계를 실제로 넘은 뒤에만 +4.0 km/h/s로 부드럽게 설정 속도를 임시 상향하고, 복귀·완료 시 -2.5 km/h/s로 서서히 복원합니다. 카메라 450m·급감속·TTC 4초 미만·운전자 속도 조작 시 즉시 해제됩니다. 기본 0(꺼짐).",
-      "egroup": "LAT",
+      "egroup": "Auto Overtake V2",
       "etitle": "Overtake Speed Boost (km/h, 0=off)",
       "edescr": "Temporarily raises cruise speed smoothly at +4.0 km/h/s only after crossing the lane boundary, and coasts down at -2.5 km/h/s on completion/return. Cancels immediately on speed cameras within 450 m, hard decel, TTC < 4 s, or manual speed change. Default 0 (off).",
-      "cgroup": "转向",
+      "cgroup": "自动超车 V2",
       "ctitle": "超车临时提速 (km/h, 0=关)",
       "cdescr": "仅在实际跨过车道线后以 +4.0 km/h/s 平顺提速，完成或返回时以 -2.5 km/h/s 平顺回落。450米测速、急减速、TTC<4秒或手动调速时立即取消。默认 0（关闭）。",
       "min": 0,
@@ -5763,14 +5771,14 @@
       "risk": "high"
     },
     {
-      "group": "조향일반",
+      "group": "자동 추월 V2",
       "name": "OvertakeV2BlockLane1",
       "title": "1차로 진입 금지 (3차로 이상)",
       "descr": "좌측 도로 경계 거리가 6.2m 미만이면(바로 옆이 1차로 추월차로) 자동 추월을 차단합니다. 5.8m 히스테리시스로 경계 깜빡임을 방지합니다. 기본 꺼짐.",
-      "egroup": "LAT",
+      "egroup": "Auto Overtake V2",
       "etitle": "Block Entering Lane 1",
       "edescr": "Blocks auto-overtake when left road-edge distance is below 6.2 m (with 5.8 m hysteresis) so the vehicle avoids entering the innermost lane 1. Default off.",
-      "cgroup": "转向",
+      "cgroup": "自动超车 V2",
       "ctitle": "禁止进入最左侧1车道",
       "cdescr": "左侧路缘距离小于6.2米（5.8米滞回）时禁止自动超车，避免进入最内侧1车道。默认关闭。",
       "min": 0,

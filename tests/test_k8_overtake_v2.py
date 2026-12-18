@@ -1619,13 +1619,15 @@ def test_phase2_params_keys_and_carrot_settings_parity():
   assert '{"OvertakeV2Signal", {CLEAR_ON_MANAGER_START | DONT_LOG, STRING}}' in params_keys_text
   assert '{"OvertakeV2Context", {CLEAR_ON_MANAGER_START | DONT_LOG, STRING}}' in params_keys_text
 
-  # Dedicated menu section STEER_OVERTAKE_V2 preserves upstream STEER_LANECHANGE untouched
+  # Dedicated bottom top-level menu category K8_OVERTAKE_V2 preserves STEER untouched
   driving = next(c for c in settings["menu"] if c["id"] == "DRIVING")
   steer = next(g for g in driving["groups"] if g["id"] == "STEER")
   lc_sec = next(s for s in steer["groups"] if s["id"] == "STEER_LANECHANGE")
-  ov_sec = next(s for s in steer["groups"] if s["id"] == "STEER_OVERTAKE_V2")
   assert lc_sec["params"] == ["LaneChangeNeedTorque", "LaneChangeDelay", "LaneChangeBsd", "LaneLineCheck"]
-  assert ov_sec["params"] == list(expected_ui)
+  assert all(s["id"] != "STEER_OVERTAKE_V2" for s in steer["groups"])
+  last_cat = settings["menu"][-1]
+  assert last_cat["id"] == "K8_OVERTAKE_V2"
+  assert last_cat["groups"][0]["params"] == list(expected_ui)
 
 
 def test_phase2_desire_helper_adapter_all_off_and_preblink_start_abort():
