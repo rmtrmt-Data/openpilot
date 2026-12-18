@@ -204,6 +204,7 @@ LANE1_BLOCKED_TIMEOUT_S = 18.0
 NO_RETURN_CLEAR_HOLD_S = 4.0
 BOOST_SINGLE_CAP_S = 35.0
 BOOST_CONTINUOUS_CAP_S = 120.0
+BOOST_COAST_MAX_S = 10.0  # 20 kph / 2.5 kph/s = 8.0 s max coast + 2.0 s margin
 COOLDOWN_DRIVER_CANCEL_S = 25.0
 COOLDOWN_MANUAL_OP_S = 12.0
 COOLDOWN_GAS_RELEASE_S = 6.0
@@ -432,6 +433,7 @@ class OvertakeState:
   boost_session_start_mono: float = 0.0
   boost_active_start_mono: float = 0.0
   boost_continuous_start_mono: float = 0.0
+  boost_coast_start_mono: float = 0.0
   boost_state: str = SIGNAL_STATE_OFF
   cooldown_until_mono: float = 0.0
   keep_ext_blinker_dir: int = DIR_NONE
@@ -587,6 +589,7 @@ class OvertakeV2:
         self.state.boost_continuous_start_mono = 0.0
       self.state.boost_state = SIGNAL_STATE_OFF
       self.state.boost_active_start_mono = 0.0
+      self.state.boost_coast_start_mono = 0.0
       self.radar.reset_transient()
       self._signal_writer.publish(
         mode=self.mode,
@@ -634,13 +637,20 @@ class OvertakeV2:
   def _start_boost_session(self, now: float) -> None:
     if self.boost_kph <= 0.0:
       self.state.boost_state = SIGNAL_STATE_OFF
+      self.state.boost_coast_start_mono = 0.0
       return
     self.state.boost_session_id += 1
     self.state.boost_session_start_mono = now
     self.state.boost_active_start_mono = now
+    self.state.boost_coast_start_mono = 0.0
     if self.state.boost_continuous_start_mono <= 0.0:
       self.state.boost_continuous_start_mono = now
     self.state.boost_state = SIGNAL_STATE_ACTIVE
+
+  def _enter_boost_coast(self, now: float) -> None:
+    if self.state.boost_state == SIGNAL_STATE_ACTIVE:
+      self.state.boost_state = SIGNAL_STATE_COAST
+      self.state.boost_coast_start_mono = now
 
   def _publish_signal(self, now: float, *, force: bool = False) -> None:
     self._signal_writer.publish(
@@ -755,6 +765,15 @@ class OvertakeV2:
     # Clear exterior blinker carry-over once lane change completes
     if lane_change_state == "off":
       self.state.keep_ext_blinker_dir = DIR_NONE
+
+    # Auto-expire boost COAST back to OFF after 10 s (max physical coast 8 s) to stop idle IPC heartbeats
+    if (
+      self.state.boost_state == SIGNAL_STATE_COAST
+      and self.state.boost_coast_start_mono > 0.0
+      and (now - self.state.boost_coast_start_mono) >= BOOST_COAST_MAX_S
+    ):
+      self.state.boost_state = SIGNAL_STATE_OFF
+      self.state.boost_coast_start_mono = 0.0
 
     # 1) Update all sensor/road/radar memories first
     mem = self._update_memories(
@@ -1312,7 +1331,7 @@ class OvertakeV2:
           if is_left and self.state.crossed_boundary and self.boost_kph > 0.0:
             self._start_boost_session(now)
           elif not is_left and self.state.boost_state == SIGNAL_STATE_ACTIVE:
-            self.state.boost_state = SIGNAL_STATE_COAST
+            self._enter_boost_coast(now)
           return OvertakeOutput(
             active=True,
             phase=self.state.phase,
@@ -1478,7 +1497,7 @@ class OvertakeV2:
         self.state.passed_confirmed = False
         self.state.boost_continuous_start_mono = 0.0
         if self.state.boost_state == SIGNAL_STATE_ACTIVE:
-          self.state.boost_state = SIGNAL_STATE_COAST
+          self._enter_boost_coast(now)
         self._set_cooldown(now, COOLDOWN_COMPLETE_S)
         return OvertakeOutput(
           active=False,
@@ -1620,7 +1639,11 @@ class OvertakeV2:
     if self.state.lane1_blocked_s >= LANE1_BLOCKED_TIMEOUT_S:
       self.state.phase = PHASE_IDLE
       self.state.return_pending = False
-      self.state.boost_state = SIGNAL_STATE_COAST if self.state.boost_state == SIGNAL_STATE_ACTIVE else SIGNAL_STATE_OFF
+      if self.state.boost_state == SIGNAL_STATE_ACTIVE:
+        self._enter_boost_coast(now)
+      else:
+        self.state.boost_state = SIGNAL_STATE_OFF
+        self.state.boost_coast_start_mono = 0.0
       self.state.boost_continuous_start_mono = 0.0
       self._set_cooldown(now, COOLDOWN_COMPLETE_S)
       return OvertakeOutput(boost_state=self.state.boost_state, reason="lane1_blocked_timeout")
@@ -1630,7 +1653,7 @@ class OvertakeV2:
       single_elapsed = now - self.state.boost_active_start_mono
       cont_elapsed = now - self.state.boost_continuous_start_mono if self.state.boost_continuous_start_mono > 0.0 else 0.0
       if single_elapsed >= BOOST_SINGLE_CAP_S or cont_elapsed >= BOOST_CONTINUOUS_CAP_S:
-        self.state.boost_state = SIGNAL_STATE_COAST
+        self._enter_boost_coast(now)
 
     # 4) RightReturn == OFF completion (hold while slow car within 60 m on right; end after 4 s clear or boost cap)
     if not self.right_return or not self.state.return_pending:
@@ -1648,7 +1671,7 @@ class OvertakeV2:
       if self.state.right_clear_after_overtake_s >= NO_RETURN_CLEAR_HOLD_S or self.state.boost_state == SIGNAL_STATE_COAST:
         self.state.phase = PHASE_IDLE
         if self.state.boost_state == SIGNAL_STATE_ACTIVE:
-          self.state.boost_state = SIGNAL_STATE_COAST
+          self._enter_boost_coast(now)
         self.state.boost_continuous_start_mono = 0.0
         self._set_cooldown(now, COOLDOWN_COMPLETE_S)
         return OvertakeOutput(boost_state=self.state.boost_state, reason="overtake_done_no_return")
@@ -1699,7 +1722,7 @@ class OvertakeV2:
 
     # Start right return preblink & begin coasting boost down smoothly
     if self.state.boost_state == SIGNAL_STATE_ACTIVE:
-      self.state.boost_state = SIGNAL_STATE_COAST
+      self._enter_boost_coast(now)
     self._begin_preblink(now, DIR_RIGHT, kick_supported)
     return OvertakeOutput(
       active=True,
@@ -2039,6 +2062,9 @@ class OvertakeV2:
 
   def _begin_preblink(self, now: float, direction: int, kick_supported: bool) -> None:
     self.state.phase = PHASE_PREBLINK_LEFT if direction == DIR_LEFT else PHASE_PREBLINK_RIGHT
+    if direction == DIR_LEFT:
+      self.state.boost_state = SIGNAL_STATE_OFF
+      self.state.boost_coast_start_mono = 0.0
     self.preblink.reset()
     self.preblink.direction = direction
     self.preblink.started_mono = now

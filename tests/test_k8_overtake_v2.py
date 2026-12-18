@@ -2085,3 +2085,73 @@ def test_audit_minor6_mode_toggle_off_clears_keep_ext_blinker_and_minor7_stale_c
   kph_stale, _ = boost.apply(sm_stale, carrot, 100.0, 100.0, 100.0 * KPH_TO_MS)
   assert kph_stale == 100.0
   assert "carrot_man_stale" in boost.last_reason
+
+
+def test_boost_coast_auto_expires_to_off_after_10s_stopping_ipc_heartbeats():
+  clock, _, pm, ov, _ = build_system(mode=1, right_return=False, boost_kph=10, auto_blinker=2, kick=True)
+  enter_overtaking_phase(clock, ov, kick_supported=True)
+  assert ov.state.boost_state == SIGNAL_STATE_ACTIVE
+
+  # Clear right side for 2.5 s + 4.0 s -> transitions to IDLE with boost_state == COAST
+  for _ in range(10):
+    clock.step(0.05)
+    ov.update(
+      carstate=make_carstate(clock, rightBlindspotOem=True),
+      modeldata=make_model(),
+      radarstate=make_radar(),
+      carrot_man=make_carrot_man(),
+      lateral_active=True, long_active=True, lane_change_state="off",
+      left_side=make_side(), right_side=make_side(), kick_supported=True,
+    )
+  for _ in range(140):
+    clock.step(0.05)
+    ov.update(
+      carstate=make_carstate(clock, rightBlindspotOem=False),
+      modeldata=make_model(),
+      radarstate=make_radar(),
+      carrot_man=make_carrot_man(),
+      lateral_active=True, long_active=True, lane_change_state="off",
+      left_side=make_side(), right_side=make_side(), kick_supported=True,
+    )
+    if ov.state.phase == PHASE_IDLE:
+      break
+  assert ov.state.phase == PHASE_IDLE
+  assert ov.state.boost_state == SIGNAL_STATE_COAST
+
+  # At +8.0 s (< 10.0 s), still COAST (gives OvertakeBoost full 8 s to coast down from max 20 kph)
+  for _ in range(160):
+    clock.step(0.05)
+    ov.update(
+      carstate=make_carstate(clock),
+      modeldata=make_model(),
+      radarstate=make_radar(),
+      carrot_man=make_carrot_man(),
+      lateral_active=True, long_active=True, lane_change_state="off",
+      left_side=make_side(), right_side=make_side(), kick_supported=True,
+    )
+  assert ov.state.boost_state == SIGNAL_STATE_COAST
+
+  # At +10.5 s (>= 10.0 s), auto-expires to OFF and stops all idle IPC heartbeats!
+  for _ in range(50):
+    clock.step(0.05)
+    ov.update(
+      carstate=make_carstate(clock),
+      modeldata=make_model(),
+      radarstate=make_radar(),
+      carrot_man=make_carrot_man(),
+      lateral_active=True, long_active=True, lane_change_state="off",
+      left_side=make_side(), right_side=make_side(), kick_supported=True,
+    )
+  assert ov.state.boost_state == SIGNAL_STATE_OFF
+  writes_after_off = len(pm.writes)
+  for _ in range(40):
+    clock.step(0.05)
+    ov.update(
+      carstate=make_carstate(clock),
+      modeldata=make_model(),
+      radarstate=make_radar(),
+      carrot_man=make_carrot_man(),
+      lateral_active=True, long_active=True, lane_change_state="off",
+      left_side=make_side(), right_side=make_side(), kick_supported=True,
+    )
+  assert len(pm.writes) == writes_after_off  # Zero idle heartbeats!
