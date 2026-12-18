@@ -39,6 +39,7 @@ from openpilot.selfdrive.carrot.carrot_man_input import get_carrot_man
 from openpilot.selfdrive.carrot.signal_stop_prepare import PrepareAccel
 from openpilot.selfdrive.controls.lib.cruise_coasting import CruiseCoastingPlan, coasting_percent, no_coasting_lead
 from openpilot.selfdrive.controls.lib.tesla_traffic_stop import STOP_BUFFER, create_tesla_traffic_stop
+from openpilot.selfdrive.controls.lib.overtake_boost import OvertakeBoost
 
 
 LON_MPC_STEP = 0.2  # first step is 0.2s
@@ -112,6 +113,7 @@ class LongitudinalPlanner:
     self.tesla_traffic_blended = False
     self._tesla_traffic_status = None
     self._tesla_traffic_log_ns = 0
+    self.overtake_boost = OvertakeBoost()
 
   def update_tesla_traffic_stop(self, sm, carrot, reset_state, now=None):
     if self.tesla_traffic_stop is None:
@@ -210,6 +212,10 @@ class LongitudinalPlanner:
 
     long_control_off = sm['controlsState'].longControlState == LongCtrlState.off
     force_slow_decel = sm['controlsState'].forceDecel
+    self.v_cruise_kph, v_cruise = self.overtake_boost.apply(
+      sm, carrot, sm['carState'].vCruise, self.v_cruise_kph, v_cruise,
+      force_slow_decel=force_slow_decel, planner_fcw=self.fcw,
+    )
 
     # Reset current state when not engaged, or user is controlling the speed
     reset_state = long_control_off if self.CP.openpilotLongitudinalControl else not sm['selfdriveState'].enabled

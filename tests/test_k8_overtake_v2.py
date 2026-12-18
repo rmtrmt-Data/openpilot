@@ -1,0 +1,1724 @@
+"""Comprehensive offline unit & scenario tests for overtake_v2, overtake_boost, and overtake_signal.
+
+Covers:
+  - F16 ALL-OFF stock identity (0 IPC writes, 0 carrot.v_cruise mutations) & toggle combinations
+  - System / emergency / espActive / driver physical lever & opposite torque guards + cooldowns
+  - CanfdBlinkerKick physical blinkerLamp flashing waveform verification (1->0->1) & fail-closed
+  - K8 CAN traps: roadCategory=0 default guard, 0x362 white dashed whitelist (==10),
+    0x1B5 CLOCK_BOOTTIME freshness & wide-lane saturation, 0000054f TBT dropout 5s hold,
+    tollgate 500m pre + 150m post, 2km route fork (incl. K8 stockDisplayFork), F03 orientationRate.z
+  - Edge jump 0.25s EMA + 1.3m side-separated lock & freeze/reset during LC (0 Self-Abort)
+  - 4-channel corner radar independent EMA, dt>=0.04s, sensor health gate (tbtRearInputsAvailable,
+    0x162 icon age, radarErrors), sudden close abort, congestion, HEV ripple, ping-pong
+  - Directional crossed_boundary latch (K8 half-width 0.94m -> 1.15m line dist / 0.50m toward target)
+  - Pure physical F22 Pass-Confirm, lane-drop discard, TTL 75s, 18s lane-1 blocked timeout
+  - overtake_boost: post-crossed_boundary +4.0 kph/s ramp, -2.5 kph/s coasting @ 20Hz & 40Hz,
+    carrot.v_cruise sync (long_mpc.py:449), F25/F26, 20Hz local cancel, session_id + mono race guard,
+    TTL expiry, and 3-consecutive / 5-in-60s circuit breakers.
+"""
+
+import math
+from types import SimpleNamespace
+import pytest
+
+from openpilot.selfdrive.controls.lib.overtake_signal import (
+  IPC_TTL_S,
+  KPH_TO_MS,
+  OVERTAKE_CONTEXT_KEY,
+  OVERTAKE_SIGNAL_KEY,
+  OvertakeSignalReader,
+  OvertakeSignalWriter,
+  SIGNAL_STATE_ACTIVE,
+  SIGNAL_STATE_COAST,
+  SIGNAL_STATE_OFF,
+)
+from openpilot.selfdrive.controls.lib.overtake_v2 import (
+  DIR_LEFT,
+  DIR_NONE,
+  DIR_RIGHT,
+  OvertakeV2,
+  PHASE_CHANGING_LEFT,
+  PHASE_CHANGING_RIGHT,
+  PHASE_IDLE,
+  PHASE_OVERTAKING,
+  PHASE_PREBLINK_LEFT,
+  PHASE_PREBLINK_RIGHT,
+)
+from openpilot.selfdrive.controls.lib.overtake_boost import OvertakeBoost
+
+
+# ─────────────────────────────────────────────────────────────
+# Deterministic test fakes
+# ─────────────────────────────────────────────────────────────
+class FakeClock:
+  def __init__(self, start: float = 100.0, boot_offset_s: float = 5000.0):
+    self.t = float(start)
+    self.boot_offset_s = float(boot_offset_s)
+
+  def now(self) -> float:
+    return self.t
+
+  def boottime_ns(self) -> int:
+    # Intentionally offset from monotonic() to test CLOCK_BOOTTIME vs monotonic separation!
+    return int((self.t + self.boot_offset_s) * 1e9)
+
+  def step(self, dt: float = 0.05) -> float:
+    self.t += dt
+    return self.t
+
+
+class FakeParams:
+  def __init__(self, values=None):
+    self.store = dict(values or {})
+    self.writes = []
+
+  def get_int(self, key: str) -> int:
+    return int(self.store.get(key, 0))
+
+  def get_bool(self, key: str) -> bool:
+    return bool(self.store.get(key, False))
+
+  def get(self, key: str):
+    return self.store.get(key, None)
+
+  def put(self, key: str, val):
+    self.writes.append((key, val))
+    self.store[key] = val
+
+
+def make_lead(status=False, dRel=50.0, vLead=22.0, aLeadK=0.0, yRel=0.0, vLat=0.0, fcw=False):
+  return SimpleNamespace(
+    status=status, dRel=dRel, vLead=vLead, aLead=aLeadK, aLeadK=aLeadK, yRel=yRel, vLat=vLat, fcw=fcw,
+  )
+
+
+def make_carstate(clock: FakeClock, **overrides):
+  now_s = clock.now()
+  boot_ns = clock.boottime_ns()
+  geom = SimpleNamespace(
+    receivedMonoTime=boot_ns - 20_000_000,
+    leftValid=True,
+    rightValid=True,
+    leftPositionM=-1.75,
+    rightPositionM=1.75,
+    leftShapeValid=True,
+    rightShapeValid=True,
+    leftCurvatureInvM=0.0,
+    rightCurvatureInvM=0.0,
+  )
+  defaults = dict(
+    vEgo=100.0 * KPH_TO_MS,
+    aEgo=0.0,
+    vCruise=100.0,
+    vCluRatio=1.0,
+    canValid=True,
+    canTimeout=False,
+    vehicleSensorsInvalid=False,
+    trailerConnected=False,
+    cruiseCancelState=False,
+    paddleStopActive=False,
+    standstill=False,
+    brakePressed=False,
+    gasPressed=False,
+    steeringPressed=False,
+    steeringTorque=0.0,
+    gearShifter="drive",
+    carFaultedNonCritical=False,
+    stockFcw=False,
+    stockAeb=False,
+    steerFaultTemporary=False,
+    steerFaultPermanent=False,
+    espDisabled=False,
+    espActive=False,
+    leftBlinker=False,
+    rightBlinker=False,
+    blinkerLamp=0,
+    turnSignalDriverValid=True,
+    turnSignalDriverDirection=0,
+    leftBlindspot=False,
+    rightBlindspot=False,
+    leftBlindspotOem=False,
+    rightBlindspotOem=False,
+    tbtRearInputsAvailable=True,
+    stockDisplayIconMonoTime=boot_ns - 20_000_000,
+    stockDisplayIconAgeMs=20,
+    leftLongDist=0.0,
+    leftRearLongDist=0.0,
+    rightLongDist=0.0,
+    rightRearLongDist=0.0,
+    leftLaneLine=10,
+    rightLaneLine=10,
+    laneLineInfoMonoTime=int((now_s - 0.05) * 1e9),
+    stockLaneGeometry=geom,
+    vehicleNaviControlledAccessRoad=True,
+    naviMotorway=False,
+    vehicleNaviCurveRoadAllowed=True,
+    naviTunnel=False,
+    naviRoundabout=False,
+    schoolZoneActive=False,
+    speedBumpDistance=0.0,
+    vehicleNaviSectionActive=False,
+    vehicleNaviJunctionType=0,
+    vehicleNaviJunctionDistance=0.0,
+    vehicleNaviLaneCount=3,
+    vehicleNaviCurrentLane=2,
+    stockMapLaneCount=3,
+    vehicleNaviTurnSource=0,
+    vehicleNaviTurnInfo=-1,
+    vehicleNaviTurnDistance=0.0,
+    vehicleNaviCurveRouteActive=False,
+    vehicleNaviCurveRouteState=0,
+    stockDisplayFork=SimpleNamespace(distanceM=0.0),
+    speedLimit=100.0,
+    cruiseState=SimpleNamespace(enabled=True),
+  )
+  defaults.update(overrides)
+  return SimpleNamespace(**defaults)
+
+
+def make_model(y_left=-1.75, y_right=1.75, probs=(0.8, 0.85, 0.85, 0.8), edge_stds=(0.6, 0.6), ori_z=None, lc_state="off"):
+  if ori_z is None:
+    ori_z = [0.0] * 33
+  return SimpleNamespace(
+    laneLines=[
+      SimpleNamespace(y=[y_left - 3.5]),
+      SimpleNamespace(y=[y_left]),
+      SimpleNamespace(y=[y_right]),
+      SimpleNamespace(y=[y_right + 3.5]),
+    ],
+    laneLineProbs=list(probs),
+    roadEdgeStds=list(edge_stds),
+    orientationRate=SimpleNamespace(z=list(ori_z)),
+    meta=SimpleNamespace(laneChangeState=lc_state),
+  )
+
+
+def make_radar(lead_one=None, lead_left=None, lead_right=None, cutin=None, errors=None):
+  if errors is None:
+    errors = SimpleNamespace(canError=False, radarFault=False, wrongConfig=False, radarUnavailableTemporary=False)
+  return SimpleNamespace(
+    leadOne=lead_one or make_lead(status=False),
+    leadLeft=lead_left or make_lead(status=False),
+    leadRight=lead_right or make_lead(status=False),
+    leadCutInRisk=cutin or make_lead(status=False),
+    radarErrors=errors,
+  )
+
+
+def make_carrot_man(**overrides):
+  defaults = dict(
+    xTurnInfo=-1,
+    xDistToTurn=0.0,
+    xSpdType=-1,
+    xSpdDist=0.0,
+    nRoadLimitSpeed=100.0,
+    desiredSpeed=250.0,
+    desiredSource="none",
+    vTurnSpeed=250.0,
+    trafficState=0,
+    vehicleNaviSectionActive=False,
+  )
+  defaults.update(overrides)
+  return SimpleNamespace(**defaults)
+
+
+def make_side(lane_width=3.5, dist_to_edge=5.0, available=True):
+  return SimpleNamespace(lane_width=lane_width, dist_to_edge=dist_to_edge, lane_change_available=available)
+
+
+def build_system(mode=1, right_return=True, boost_kph=15, block_lane1=False, auto_blinker=2, kick=True):
+  clock = FakeClock()
+  params = FakeParams({
+    "OvertakeV2Mode": mode,
+    "OvertakeV2RightReturn": right_return,
+    "OvertakeV2BoostKph": boost_kph,
+    "OvertakeV2BlockLane1": block_lane1,
+    "AutoBlinkerControl": auto_blinker,
+    "CanfdBlinkerKick": kick,
+  })
+  pm = FakeParams()
+  ov = OvertakeV2(params=params, params_memory=pm, clock=clock.now, boottime_ns_fn=clock.boottime_ns)
+  boost = OvertakeBoost(params=params, params_memory=pm, clock=clock.now)
+  return clock, params, pm, ov, boost
+
+
+def warm_up_ready(clock, ov, *, duration_s=3.0, cs_kw=None, rs=None, cm=None, md=None,
+                  left_side=None, right_side=None, kick_supported=True, dt=0.05):
+  """Run ticks to fill 2.5s side_clear_s, 1.0s dashed_s, and 2.5s lead_slow_s."""
+  steps = int(round(duration_s / dt))
+  out = None
+  for _ in range(steps):
+    clock.step(dt)
+    cs = make_carstate(clock, **(cs_kw or {}))
+    out = ov.update(
+      carstate=cs,
+      modeldata=md or make_model(),
+      radarstate=rs or make_radar(lead_one=make_lead(status=True, dRel=40.0, vLead=80.0 * KPH_TO_MS)),
+      carrot_man=cm or make_carrot_man(),
+      lateral_active=True,
+      long_active=True,
+      lane_change_state="off",
+      left_side=left_side or make_side(),
+      right_side=right_side or make_side(),
+      kick_supported=kick_supported,
+    )
+  return out
+
+
+def enter_overtaking_phase(clock, ov, *, kick_supported=False):
+  """Drive overtake_v2 cleanly from IDLE -> PREBLINK_LEFT -> CHANGING_LEFT -> OVERTAKING."""
+  out = warm_up_ready(clock, ov, duration_s=3.0, kick_supported=kick_supported)
+  assert out.phase == PHASE_PREBLINK_LEFT
+  for _ in range(45):
+    clock.step(0.05)
+    out = ov.update(
+      carstate=make_carstate(clock, blinkerLamp=DIR_LEFT if kick_supported else 0),
+      modeldata=make_model(),
+      radarstate=make_radar(lead_one=make_lead(status=True, dRel=40.0, vLead=75.0 * KPH_TO_MS)),
+      carrot_man=make_carrot_man(),
+      lateral_active=True,
+      long_active=True,
+      lane_change_state="off",
+      left_side=make_side(),
+      right_side=make_side(),
+      kick_supported=kick_supported,
+    )
+    if out.request_start_dir == DIR_LEFT:
+      break
+  assert out.request_start_dir == DIR_LEFT
+  # Start and complete left lane change
+  for st, y_l, y_r in (("laneChangeStarting", -1.5, 2.0), ("laneChangeStarting", -1.0, 2.5), ("laneChangeFinishing", -1.75, 1.75), ("off", -1.75, 1.75)):
+    clock.step(0.05)
+    out = ov.update(
+      carstate=make_carstate(clock, blinkerLamp=DIR_LEFT if (kick_supported and st != "off") else 0),
+      modeldata=make_model(y_left=y_l, y_right=y_r),
+      radarstate=make_radar(),
+      carrot_man=make_carrot_man(),
+      lateral_active=True,
+      long_active=True,
+      lane_change_state=st,
+      left_side=make_side(),
+      right_side=make_side(),
+      kick_supported=kick_supported,
+    )
+  return out
+
+
+def make_sm(clock, cs=None, rs=None, cm=None, md=None, *, enabled=True, long_active=True,
+            navi_connected=False, road_category=0, road_category_valid=False):
+  cs_obj = cs or make_carstate(clock)
+  rs_obj = rs or make_radar()
+  cm_obj = cm or make_carrot_man()
+  md_obj = md or make_model()
+  cc_obj = SimpleNamespace(longActive=long_active)
+  ss_obj = SimpleNamespace(enabled=enabled)
+  navi_obj = SimpleNamespace(
+    schemaVersion=1,
+    connected=navi_connected,
+    sessionId="sess1" if navi_connected else "",
+    navigationStatus=SimpleNamespace(meta=SimpleNamespace(present=False), offRoute=False),
+    laneCurrent=SimpleNamespace(
+      meta=SimpleNamespace(present=road_category_valid, receivedMonoTimeNanos=int(clock.now() * 1e9)),
+      roadCategory=road_category,
+      roadCategoryValid=road_category_valid,
+    ),
+  )
+
+  class FakeSM:
+    def __init__(self):
+      self.data = {
+        "carState": cs_obj,
+        "carControl": cc_obj,
+        "selfdriveState": ss_obj,
+        "radarState": rs_obj,
+        "modelV2": md_obj,
+        "carrotMan": cm_obj,
+        "carrotNavi": navi_obj,
+      }
+      self.seen = {k: True for k in self.data}
+      self.valid = {k: True for k in self.data}
+      self.alive = {k: True for k in self.data}
+      self.recv_time = {k: clock.now() for k in self.data}
+
+    def __getitem__(self, k):
+      return self.data[k]
+
+  return FakeSM()
+
+
+# ─────────────────────────────────────────────────────────────
+# 1. F16 ALL-OFF & Toggle Combinations
+# ─────────────────────────────────────────────────────────────
+def test_f16_all_off_zero_ipc_writes_and_stock_identity():
+  clock, params, pm, ov, boost = build_system(mode=0, right_return=True, boost_kph=20)
+  carrot = SimpleNamespace(v_cruise=100.0 * KPH_TO_MS, xState="cruise", trafficState="off")
+  sm = make_sm(clock)
+
+  for _ in range(40):
+    clock.step(0.05)
+    out = ov.update(
+      carstate=make_carstate(clock),
+      modeldata=make_model(),
+      radarstate=make_radar(lead_one=make_lead(status=True, dRel=35.0, vLead=75.0 * KPH_TO_MS)),
+      carrot_man=make_carrot_man(),
+      lateral_active=True,
+      long_active=True,
+      lane_change_state="off",
+      left_side=make_side(),
+      right_side=make_side(),
+      kick_supported=True,
+    )
+    assert out.active is False
+    assert out.reason == "mode_off"
+    kph, ms = boost.apply(sm, carrot, 100.0, 100.0, 100.0 * KPH_TO_MS)
+    assert kph == 100.0
+    assert ms == pytest.approx(100.0 * KPH_TO_MS)
+    assert carrot.v_cruise == pytest.approx(100.0 * KPH_TO_MS)
+
+  assert len(pm.writes) == 0
+
+
+def test_live_toggle_off_resets_state_and_boost_immediately():
+  clock, params, pm, ov, boost = build_system(mode=1, boost_kph=15)
+  out = warm_up_ready(clock, ov, duration_s=3.0)
+  assert out.phase == PHASE_PREBLINK_LEFT
+
+  # Flip mode to 0 live after 1s param refresh
+  params.store["OvertakeV2Mode"] = 0
+  clock.step(1.1)
+  out2 = ov.update(
+    carstate=make_carstate(clock),
+    modeldata=make_model(),
+    radarstate=make_radar(lead_one=make_lead(status=True, dRel=35.0, vLead=75.0 * KPH_TO_MS)),
+    carrot_man=make_carrot_man(),
+    lateral_active=True,
+    long_active=True,
+    lane_change_state="off",
+    left_side=make_side(),
+    right_side=make_side(),
+    kick_supported=True,
+  )
+  assert out2.phase == PHASE_IDLE
+  assert out2.reason == "mode_off"
+  writes_after_off = len(pm.writes)
+  clock.step(2.0)
+  ov.update(
+    carstate=make_carstate(clock),
+    modeldata=make_model(),
+    radarstate=make_radar(),
+    carrot_man=make_carrot_man(),
+    lateral_active=True,
+    long_active=True,
+    lane_change_state="off",
+    left_side=make_side(),
+    right_side=make_side(),
+  )
+  assert len(pm.writes) == writes_after_off
+
+
+# ─────────────────────────────────────────────────────────────
+# 2. Physical CanfdBlinkerKick Lamp Waveform & Full Left Overtake
+# ─────────────────────────────────────────────────────────────
+def test_canfd_blinker_lamp_flashing_waveform_and_start_gate():
+  clock, params, pm, ov, _ = build_system(mode=1, boost_kph=15, kick=True)
+  out = warm_up_ready(clock, ov, duration_s=3.0, kick_supported=True)
+  assert out.phase == PHASE_PREBLINK_LEFT
+  assert out.auto_turn_signal_dir == DIR_LEFT
+  assert out.own_indicator_dir == DIR_LEFT
+
+  # Simulate 0.6s APRK probe delay before first lamp flash
+  for _ in range(12):
+    clock.step(0.05)
+    out = ov.update(
+      carstate=make_carstate(clock, blinkerLamp=0),
+      modeldata=make_model(),
+      radarstate=make_radar(lead_one=make_lead(status=True, dRel=40.0, vLead=80.0 * KPH_TO_MS)),
+      carrot_man=make_carrot_man(),
+      lateral_active=True,
+      long_active=True,
+      lane_change_state="off",
+      left_side=make_side(),
+      right_side=make_side(),
+      kick_supported=True,
+    )
+    assert out.phase == PHASE_PREBLINK_LEFT
+    assert out.request_start_dir == DIR_NONE
+
+  # Simulate realistic 1->0->1->0 flashing (0.35s on, 0.35s off) for 1.85s
+  # Note: carState.leftBlinker=True echo must NOT self-cancel when driver_blinker_state=0!
+  started = False
+  for i in range(40):
+    clock.step(0.05)
+    lamp = DIR_LEFT if (i % 14) < 7 else 0
+    out = ov.update(
+      carstate=make_carstate(clock, blinkerLamp=lamp, leftBlinker=True),
+      modeldata=make_model(),
+      radarstate=make_radar(lead_one=make_lead(status=True, dRel=35.0, vLead=80.0 * KPH_TO_MS)),
+      carrot_man=make_carrot_man(),
+      lateral_active=True,
+      long_active=True,
+      lane_change_state="off",
+      left_side=make_side(),
+      right_side=make_side(),
+      driver_blinker_state=DIR_NONE,
+      kick_supported=True,
+    )
+    if out.request_start_dir == DIR_LEFT:
+      started = True
+      assert out.boost_state == SIGNAL_STATE_OFF  # Boost still OFF before crossed_boundary!
+      break
+  assert started is True
+
+
+def test_blinker_lamp_not_lit_cancels_preblink_fail_closed():
+  clock, _, _, ov, _ = build_system(mode=1, kick=True)
+  out = warm_up_ready(clock, ov, duration_s=3.0, kick_supported=True)
+  assert out.phase == PHASE_PREBLINK_LEFT
+
+  # Lamp stays dark for 1.6s -> must cancel, never change lanes without exterior blinker
+  cancelled = False
+  for _ in range(34):
+    clock.step(0.05)
+    out = ov.update(
+      carstate=make_carstate(clock, blinkerLamp=0),
+      modeldata=make_model(),
+      radarstate=make_radar(lead_one=make_lead(status=True, dRel=40.0, vLead=80.0 * KPH_TO_MS)),
+      carrot_man=make_carrot_man(),
+      lateral_active=True,
+      long_active=True,
+      lane_change_state="off",
+      left_side=make_side(),
+      right_side=make_side(),
+      kick_supported=True,
+    )
+    assert out.request_start_dir == DIR_NONE
+    if out.reason == "preblink_lamp_not_lit":
+      cancelled = True
+      break
+  assert cancelled is True
+  assert ov.state.phase == PHASE_IDLE
+
+
+# ─────────────────────────────────────────────────────────────
+# 3. Directional crossed_boundary Latch, Abort, & Post-Boundary Boost
+# ─────────────────────────────────────────────────────────────
+def test_directional_crossed_boundary_and_post_boundary_boost():
+  clock, _, _, ov, _ = build_system(mode=1, boost_kph=15, kick=False)
+  out = warm_up_ready(clock, ov, duration_s=3.0, kick_supported=False)
+  assert out.phase == PHASE_PREBLINK_LEFT
+
+  # Complete 1.8s preblink -> request start -> enter laneChangeStarting
+  for _ in range(38):
+    clock.step(0.05)
+    out = ov.update(
+      carstate=make_carstate(clock),
+      modeldata=make_model(),
+      radarstate=make_radar(lead_one=make_lead(status=True, dRel=35.0, vLead=80.0 * KPH_TO_MS)),
+      carrot_man=make_carrot_man(),
+      lateral_active=True,
+      long_active=True,
+      lane_change_state="off",
+      left_side=make_side(),
+      right_side=make_side(),
+      kick_supported=False,
+    )
+    if out.request_start_dir == DIR_LEFT:
+      break
+  assert out.request_start_dir == DIR_LEFT
+
+  # Confirm transition to CHANGING_LEFT while car is offset +0.55m RIGHT (opposite side!)
+  # Must NOT latch crossed_boundary prematurely and boost must STILL be OFF!
+  clock.step(0.05)
+  out = ov.update(
+    carstate=make_carstate(clock),
+    modeldata=make_model(y_left=-2.30, y_right=1.20),  # center_y = -0.55 (right of center)
+    radarstate=make_radar(lead_one=make_lead(status=True, dRel=35.0, vLead=80.0 * KPH_TO_MS)),
+    carrot_man=make_carrot_man(),
+    lateral_active=True,
+    long_active=True,
+    lane_change_state="laneChangeStarting",
+    left_side=make_side(),
+    right_side=make_side(),
+    kick_supported=False,
+  )
+  assert out.phase == PHASE_CHANGING_LEFT
+  assert ov.state.crossed_boundary is False
+  assert out.boost_state == SIGNAL_STATE_OFF
+
+  # Move left until dist_to_target_line = 1.10 m (<= 1.15 m, K8 half-width 0.94 m!) -> latches & starts boost!
+  clock.step(0.05)
+  out = ov.update(
+    carstate=make_carstate(clock),
+    modeldata=make_model(y_left=-1.10, y_right=2.40),
+    radarstate=make_radar(lead_one=make_lead(status=True, dRel=35.0, vLead=80.0 * KPH_TO_MS)),
+    carrot_man=make_carrot_man(),
+    lateral_active=True,
+    long_active=True,
+    lane_change_state="laneChangeStarting",
+    left_side=make_side(),
+    right_side=make_side(),
+    kick_supported=False,
+  )
+  assert ov.state.crossed_boundary is True
+  assert out.boost_state == SIGNAL_STATE_ACTIVE
+
+  # Sudden BSD danger AFTER crossed_boundary == True -> MUST NOT abort/counter-steer!
+  clock.step(0.05)
+  out = ov.update(
+    carstate=make_carstate(clock, leftBlindspot=True),
+    modeldata=make_model(y_left=-0.90, y_right=2.60),
+    radarstate=make_radar(),
+    carrot_man=make_carrot_man(),
+    lateral_active=True,
+    long_active=True,
+    lane_change_state="laneChangeStarting",
+    left_side=make_side(),
+    right_side=make_side(),
+    kick_supported=False,
+  )
+  assert out.abort_lane_change is False
+
+  # Emergency brake AFTER crossed_boundary == True -> clear_all, NO abort, exterior blinker stays lit until off!
+  clock.step(0.05)
+  out = ov.update(
+    carstate=make_carstate(clock, brakePressed=True),
+    modeldata=make_model(y_left=-0.80, y_right=2.70),
+    radarstate=make_radar(),
+    carrot_man=make_carrot_man(),
+    lateral_active=True,
+    long_active=False,
+    lane_change_state="laneChangeFinishing",
+    left_side=make_side(),
+    right_side=make_side(),
+    kick_supported=False,
+  )
+  assert out.abort_lane_change is False
+  assert out.auto_turn_signal_dir == DIR_LEFT
+  assert out.boost_state == SIGNAL_STATE_OFF
+
+
+def test_safe_abort_before_crossed_boundary_on_sudden_close():
+  clock, _, _, ov, _ = build_system(mode=1, kick=False)
+  warm_up_ready(clock, ov, duration_s=3.0, kick_supported=False)
+  for _ in range(38):
+    clock.step(0.05)
+    out = ov.update(
+      carstate=make_carstate(clock),
+      modeldata=make_model(),
+      radarstate=make_radar(lead_one=make_lead(status=True, dRel=35.0, vLead=80.0 * KPH_TO_MS)),
+      carrot_man=make_carrot_man(),
+      lateral_active=True,
+      long_active=True,
+      lane_change_state="off",
+      left_side=make_side(),
+      right_side=make_side(),
+      kick_supported=False,
+    )
+    if out.request_start_dir == DIR_LEFT:
+      break
+  # Enter CHANGING_LEFT centered (not crossed) with a rear car at 24.5 m
+  clock.step(0.05)
+  ov.update(
+    carstate=make_carstate(clock, leftRearLongDist=24.5),
+    modeldata=make_model(y_left=-1.75, y_right=1.75),
+    radarstate=make_radar(lead_one=make_lead(status=True, dRel=35.0, vLead=80.0 * KPH_TO_MS)),
+    carrot_man=make_carrot_man(),
+    lateral_active=True,
+    long_active=True,
+    lane_change_state="laneChangeStarting",
+    left_side=make_side(),
+    right_side=make_side(),
+    kick_supported=False,
+  )
+  # Next tick: ultra-fast vehicle jumps 24.5 -> 19.0 m (valid->valid > 5m drop within 22m!) -> immediate safe abort!
+  clock.step(0.05)
+  out = ov.update(
+    carstate=make_carstate(clock, leftRearLongDist=19.0),
+    modeldata=make_model(y_left=-1.60, y_right=1.90),
+    radarstate=make_radar(lead_one=make_lead(status=True, dRel=35.0, vLead=80.0 * KPH_TO_MS)),
+    carrot_man=make_carrot_man(),
+    lateral_active=True,
+    long_active=True,
+    lane_change_state="laneChangeStarting",
+    left_side=make_side(),
+    right_side=make_side(),
+    kick_supported=False,
+  )
+  assert out.abort_lane_change is True
+  assert "abort:" in out.reason
+  assert out.boost_state == SIGNAL_STATE_OFF
+
+
+# ─────────────────────────────────────────────────────────────
+# 4. Road Blocks, K8 CAN Traps, Edge Jump, & Sensor Health Gate
+# ─────────────────────────────────────────────────────────────
+def test_road_whitelist_rejects_yellow_20_solid_11_fork_15_and_holds():
+  clock, _, _, ov, _ = build_system(mode=1, kick=False)
+  # Yellow dashed (20) must NEVER allow overtake (stricter than old 10/20 rule) + 12s hold
+  out = warm_up_ready(clock, ov, duration_s=3.0, cs_kw={"leftLaneLine": 20}, kick_supported=False)
+  assert out.phase == PHASE_IDLE
+  assert ov.road.left_color_hold_until > clock.now()
+
+  # Even after switching to white dashed (10), hold remains active for 12s
+  out2 = warm_up_ready(clock, ov, duration_s=2.0, cs_kw={"leftLaneLine": 10}, kick_supported=False)
+  assert out2.phase == PHASE_IDLE
+
+  # Fork entrance (15) on right sets 9s right lock
+  clock.step(0.05)
+  ov.update(
+    carstate=make_carstate(clock, rightLaneLine=15),
+    modeldata=make_model(),
+    radarstate=make_radar(),
+    carrot_man=make_carrot_man(),
+    lateral_active=True,
+    long_active=True,
+    lane_change_state="off",
+    left_side=make_side(),
+    right_side=make_side(),
+  )
+  assert ov.road.right_fork15_hold_until >= clock.now() + 8.5
+
+
+def test_sensor_health_gate_blocks_zero_dist_when_bsd_or_icons_stale():
+  clock, _, _, ov, _ = build_system(mode=1, kick=False)
+  # tbtRearInputsAvailable == False -> dist=0.0 must NOT be treated as clear!
+  out = warm_up_ready(clock, ov, duration_s=3.0, cs_kw={"tbtRearInputsAvailable": False}, kick_supported=False)
+  assert out.phase == PHASE_IDLE
+  assert ov.radar.left_side_clear_s == 0.0
+
+  # Stale 0x162 display icons (age 800 ms) -> blocked
+  out2 = warm_up_ready(clock, ov, duration_s=3.0, cs_kw={"stockDisplayIconAgeMs": 800}, kick_supported=False)
+  assert out2.phase == PHASE_IDLE
+  assert ov.radar.left_side_clear_s == 0.0
+
+  # radarErrors.radarFault == True -> blocked
+  err_rs = make_radar(
+    lead_one=make_lead(status=True, dRel=40.0, vLead=80.0 * KPH_TO_MS),
+    errors=SimpleNamespace(canError=False, radarFault=True, wrongConfig=False, radarUnavailableTemporary=False),
+  )
+  out3 = warm_up_ready(clock, ov, duration_s=3.0, rs=err_rs, kick_supported=False)
+  assert out3.phase == PHASE_IDLE
+
+
+def test_0x1b5_boottime_freshness_and_wide_lane_saturation():
+  clock, _, _, ov, _ = build_system(mode=1, kick=False)
+  # One side saturated (leftValid=False, rightValid=True) with fresh CLOCK_BOOTTIME -> STILL ALLOWED!
+  cs_sat = make_carstate(clock)
+  cs_sat.stockLaneGeometry.leftValid = False
+  cs_sat.stockLaneGeometry.rightValid = True
+  ok, _ = ov._stock_geometry_cross_check(cs_sat, make_model(), is_left=True)
+  assert ok is True
+
+  # Both invalid -> BLOCKED
+  cs_sat.stockLaneGeometry.rightValid = False
+  ok, reason = ov._stock_geometry_cross_check(cs_sat, make_model(), is_left=True)
+  assert ok is False and reason == "stock_geom_both_invalid"
+
+  # Position mismatch > 0.55 m -> BLOCKED
+  cs_mis = make_carstate(clock)
+  cs_mis.stockLaneGeometry.leftPositionM = -1.0  # vision is -1.75 -> diff 0.75 m > 0.55 m
+  ok, reason = ov._stock_geometry_cross_check(cs_mis, make_model(y_left=-1.75), is_left=True)
+  assert ok is False and reason == "stock_vision_pos_mismatch"
+
+  # Stale receivedMonoTime (> 350 ms) -> BLOCKED
+  cs_stale = make_carstate(clock)
+  cs_stale.stockLaneGeometry.receivedMonoTime = clock.boottime_ns() - 600_000_000
+  ok, reason = ov._stock_geometry_cross_check(cs_stale, make_model(), is_left=True)
+  assert ok is False and reason == "stock_geom_stale"
+
+
+def test_k8_route_fork_2km_including_stock_display_fork_and_toll_150m_post():
+  clock, _, _, ov, _ = build_system(mode=1, kick=False)
+  # K8 0x4BF selected highway exit via stockDisplayFork.distanceM = 1500 m -> blocks overtake!
+  out = warm_up_ready(
+    clock, ov, duration_s=3.0,
+    cs_kw={
+      "vehicleNaviCurveRouteActive": True,
+      "vehicleNaviCurveRouteState": 1,
+      "stockDisplayFork": SimpleNamespace(distanceM=1500.0),
+    },
+    kick_supported=False,
+  )
+  assert out.phase == PHASE_IDLE
+  assert out.reason == "route_fork_2km"
+
+  # Tollgate 500 m pre -> then passes (xTurnInfo=-1) -> 150 m post distance lock holds!
+  clock2, _, _, ov2, _ = build_system(mode=1, kick=False)
+  warm_up_ready(clock2, ov2, duration_s=0.5, cm=make_carrot_man(xTurnInfo=6, xDistToTurn=200.0), kick_supported=False)
+  assert ov2.road.toll_near_seen is True
+  # Pass tollgate: xTurnInfo drops to -1 -> toll_post_remain_m = 150 m
+  clock2.step(0.05)
+  out_post = ov2.update(
+    carstate=make_carstate(clock2, vEgo=20.0),
+    modeldata=make_model(),
+    radarstate=make_radar(),
+    carrot_man=make_carrot_man(xTurnInfo=-1, xDistToTurn=0.0),
+    lateral_active=True,
+    long_active=True,
+    lane_change_state="off",
+    left_side=make_side(),
+    right_side=make_side(),
+  )
+  assert ov2.road.toll_post_remain_m > 140.0
+  assert "tollgate" in out_post.reason
+
+
+def test_desired_source_road_does_not_false_block_but_cam_does():
+  clock, _, _, ov, _ = build_system(mode=1, kick=False)
+  # Plain 'road' speed limit clamp (100 < 110) must NOT block normal highway overtake
+  out = warm_up_ready(
+    clock, ov, duration_s=3.0,
+    cs_kw={"vCruise": 110.0, "vEgo": 100.0 * KPH_TO_MS},
+    cm=make_carrot_man(desiredSpeed=100.0, desiredSource="road"),
+    kick_supported=False,
+  )
+  assert out.phase == PHASE_PREBLINK_LEFT
+
+  # Real 'cam' speed camera decel MUST block
+  clock2, _, _, ov2, _ = build_system(mode=1, kick=False)
+  out2 = warm_up_ready(
+    clock2, ov2, duration_s=3.0,
+    cs_kw={"vCruise": 110.0, "vEgo": 100.0 * KPH_TO_MS},
+    cm=make_carrot_man(desiredSpeed=100.0, desiredSource="cam"),
+    kick_supported=False,
+  )
+  assert out2.phase == PHASE_IDLE
+
+
+def test_edge_jump_side_separated_and_frozen_during_lc():
+  clock, _, _, ov, _ = build_system(mode=1, kick=False)
+  # Stabilize baseline edges at 4.5 m
+  for _ in range(15):
+    clock.step(0.05)
+    ov.update(
+      carstate=make_carstate(clock),
+      modeldata=make_model(),
+      radarstate=make_radar(),
+      carrot_man=make_carrot_man(),
+      lateral_active=True,
+      long_active=True,
+      lane_change_state="off",
+      left_side=make_side(dist_to_edge=4.5),
+      right_side=make_side(dist_to_edge=4.5),
+    )
+  # Right rest-area pocket opens +3.0 m -> right_edge_hold triggers, left_edge_hold stays clear!
+  for _ in range(10):
+    clock.step(0.05)
+    ov.update(
+      carstate=make_carstate(clock),
+      modeldata=make_model(),
+      radarstate=make_radar(),
+      carrot_man=make_carrot_man(),
+      lateral_active=True,
+      long_active=True,
+      lane_change_state="off",
+      left_side=make_side(dist_to_edge=4.5),
+      right_side=make_side(dist_to_edge=7.5),
+    )
+  assert ov.road.right_edge_hold_until > clock.now()
+  assert ov.road.left_edge_hold_until <= clock.now()
+
+  # During laneChangeStarting, edge jump MUST be frozen (0 Self-Abort) and reset after off!
+  clock.step(0.05)
+  ov.update(
+    carstate=make_carstate(clock),
+    modeldata=make_model(),
+    radarstate=make_radar(),
+    carrot_man=make_carrot_man(),
+    lateral_active=True,
+    long_active=True,
+    lane_change_state="laneChangeStarting",
+    left_side=make_side(dist_to_edge=1.5),
+    right_side=make_side(dist_to_edge=8.0),
+  )
+  assert ov.road.edge_frozen is True
+  assert ov.road.left_edge_hold_until <= clock.now()
+
+
+def test_hev_1tick_aego_ripple_and_normal_acc_decel_do_not_self_block():
+  clock, _, _, ov, _ = build_system(mode=1, kick=False)
+  # Normal ACC deceleration (-1.3 m/s^2) while approaching slow truck must NOT block overtake!
+  out = warm_up_ready(clock, ov, duration_s=3.0, cs_kw={"aEgo": -1.3}, kick_supported=False)
+  assert out.phase == PHASE_PREBLINK_LEFT
+
+  # Sustained hard decel (-2.0 m/s^2 for 0.3s) MUST block
+  clock2, _, _, ov2, _ = build_system(mode=1, kick=False)
+  out2 = warm_up_ready(clock2, ov2, duration_s=3.0, cs_kw={"aEgo": -2.0}, kick_supported=False)
+  assert out2.phase == PHASE_IDLE
+
+
+def test_preemptive_overtake_and_min_distance_no_false_blinker_loop():
+  clock, _, _, ov, _ = build_system(mode=1, kick=False)
+  # At 100 kph (27.78 m/s), min entry distance is 25.0 m -> 20 m is blocked (no 1.8s false blink loop!)
+  out_close = warm_up_ready(
+    clock, ov, duration_s=3.0,
+    rs=make_radar(lead_one=make_lead(status=True, dRel=20.0, vLead=80.0 * KPH_TO_MS)),
+    kick_supported=False,
+  )
+  assert out_close.phase == PHASE_IDLE
+
+  # Preemptive 75 m with cruise > lead + 10 kph triggers cleanly
+  clock2, _, _, ov2, _ = build_system(mode=1, kick=False)
+  out_pre = warm_up_ready(
+    clock2, ov2, duration_s=3.0,
+    rs=make_radar(lead_one=make_lead(status=True, dRel=75.0, vLead=80.0 * KPH_TO_MS)),
+    kick_supported=False,
+  )
+  assert out_pre.phase == PHASE_PREBLINK_LEFT
+
+
+# ─────────────────────────────────────────────────────────────
+# 5. Pure Physical F22 Pass-Confirm, Ping-Pong, & Lane-Drop Discard
+# ─────────────────────────────────────────────────────────────
+def _enter_overtaking_phase(clock, ov):
+  ov.state.phase = PHASE_OVERTAKING
+  ov.state.overtake_complete_mono = clock.now()
+  ov.state.return_pending = True
+  ov.state.return_pending_mono = clock.now()
+  ov.state.overtake_start_lane_count = 3
+  ov.state.overtake_target_v_ms = 80.0 * KPH_TO_MS
+  ov.state.seen_target_right = False
+  ov.state.passed_confirmed = False
+  ov.state.passed_confirmed_mono = 0.0
+  ov.state.boost_state = SIGNAL_STATE_ACTIVE
+  ov.state.boost_active_start_mono = clock.now()
+  ov.state.boost_continuous_start_mono = clock.now()
+
+
+def test_pure_physical_f22_pass_confirm_and_return_hold():
+  clock, _, _, ov, _ = build_system(mode=1, right_return=True, kick=False)
+  _enter_overtaking_phase(clock, ov)
+
+  # Run 10 seconds with NO physical right OEM BSD / corner radar detection (even if ONNX rightBlindspot flickers!)
+  for i in range(200):
+    clock.step(0.05)
+    out = ov.update(
+      carstate=make_carstate(clock, rightBlindspot=(i == 10), rightBlindspotOem=False, rightLongDist=0.0, rightRearLongDist=0.0),
+      modeldata=make_model(),
+      radarstate=make_radar(),
+      carrot_man=make_carrot_man(),
+      lateral_active=True,
+      long_active=True,
+      lane_change_state="off",
+      left_side=make_side(),
+      right_side=make_side(),
+      kick_supported=False,
+    )
+    assert out.phase == PHASE_OVERTAKING  # NEVER timer-only return!
+  assert ov.state.passed_confirmed is False
+
+  # Now physical OEM BSD detects overtaken truck for 0.5s, then clears for 2.6s -> passed_confirmed == True!
+  for _ in range(10):
+    clock.step(0.05)
+    ov.update(
+      carstate=make_carstate(clock, rightBlindspot=True, rightBlindspotOem=True, rightRearLongDist=10.0),
+      modeldata=make_model(),
+      radarstate=make_radar(),
+      carrot_man=make_carrot_man(),
+      lateral_active=True,
+      long_active=True,
+      lane_change_state="off",
+      left_side=make_side(),
+      right_side=make_side(),
+      kick_supported=False,
+    )
+  assert ov.state.seen_target_right is True
+
+  # Wait 2.6s clear -> passed_confirmed turns True, then must still wait 3.0s post-pass before PREBLINK_RIGHT!
+  for _ in range(54):
+    clock.step(0.05)
+    out = ov.update(
+      carstate=make_carstate(clock),
+      modeldata=make_model(),
+      radarstate=make_radar(),
+      carrot_man=make_carrot_man(),
+      lateral_active=True,
+      long_active=True,
+      lane_change_state="off",
+      left_side=make_side(),
+      right_side=make_side(),
+      kick_supported=False,
+    )
+  assert ov.state.passed_confirmed is True
+  assert out.phase == PHASE_OVERTAKING  # Still waiting 3.0s post-pass margin!
+
+  # After 3.1s post-pass -> enters PREBLINK_RIGHT and switches boost to COAST!
+  for _ in range(64):
+    clock.step(0.05)
+    out = ov.update(
+      carstate=make_carstate(clock),
+      modeldata=make_model(),
+      radarstate=make_radar(),
+      carrot_man=make_carrot_man(),
+      lateral_active=True,
+      long_active=True,
+      lane_change_state="off",
+      left_side=make_side(),
+      right_side=make_side(),
+      kick_supported=False,
+    )
+    if out.phase == PHASE_PREBLINK_RIGHT:
+      break
+  assert out.phase == PHASE_PREBLINK_RIGHT
+  assert out.boost_state == SIGNAL_STATE_COAST
+
+
+def test_lane_drop_and_outermost_lane_permanently_discard_return_pending():
+  clock, _, _, ov, _ = build_system(mode=1, right_return=True, kick=False)
+  _enter_overtaking_phase(clock, ov)
+  assert ov.state.return_pending is True
+
+  # Road drops from 3 lanes -> 2 lanes (climbing-lane end) -> return_pending permanently discarded!
+  clock.step(0.05)
+  ov.update(
+    carstate=make_carstate(clock, vehicleNaviLaneCount=2, stockMapLaneCount=2, vehicleNaviCurrentLane=2),
+    modeldata=make_model(),
+    radarstate=make_radar(),
+    carrot_man=make_carrot_man(),
+    lateral_active=True,
+    long_active=True,
+    lane_change_state="off",
+    left_side=make_side(),
+    right_side=make_side(),
+    kick_supported=False,
+  )
+  assert ov.state.return_pending is False
+
+
+def test_right_return_pingpong_15s_catchup_blocks_return():
+  clock, _, _, ov, _ = build_system(mode=1, right_return=True, kick=False)
+  # 100 kph (27.78 m/s) cruise vs 72 kph (20.0 m/s) leadRight at 90 m -> catchup = 90 / 7.78 = 11.6 s < 15 s!
+  rs = make_radar(lead_right=make_lead(status=True, dRel=90.0, vLead=72.0 * KPH_TO_MS))
+  ok = ov._target_front_ok(
+    side="right",
+    carstate=make_carstate(clock),
+    radarstate=rs,
+    v_ego_ms=100.0 * KPH_TO_MS,
+    base_v_cruise_ms=100.0 * KPH_TO_MS,
+    preemptive=False,
+  )
+  assert ok is False
+
+
+def test_mode2_national_road_and_roadcategory_zero_default_never_highway():
+  clock, params, pm, ov, boost = build_system(mode=1, kick=False)
+  # Disconnected carrotNavi has roadCategory=0 default, roadCategoryValid=False -> MUST NOT be highway!
+  sm = make_sm(clock, cs=make_carstate(clock, vehicleNaviControlledAccessRoad=False, vehicleNaviCurveRoadAllowed=False),
+               navi_connected=False, road_category=0, road_category_valid=False)
+  carrot = SimpleNamespace(v_cruise=80.0 * KPH_TO_MS, xState="cruise", trafficState="off")
+  clock.step(0.05)
+  boost.apply(sm, carrot, 80.0, 80.0, 80.0 * KPH_TO_MS)
+
+  out = warm_up_ready(
+    clock, ov, duration_s=3.0,
+    cs_kw={"vehicleNaviControlledAccessRoad": False, "vehicleNaviCurveRoadAllowed": False, "vCruise": 80.0, "vEgo": 80.0 * KPH_TO_MS},
+    kick_supported=False,
+  )
+  assert out.phase == PHASE_IDLE
+
+  # Mode 2 on 80 kph national road: needs 5.0 s confirmation BEFORE lead_slow_s (2.5 s) starts
+  clock2, _, _, ov2, _ = build_system(mode=2, kick=False)
+  out_3s = warm_up_ready(
+    clock2, ov2, duration_s=3.0,
+    cs_kw={"vehicleNaviControlledAccessRoad": False, "vehicleNaviCurveRoadAllowed": False, "speedLimit": 80.0, "vCruise": 80.0, "vEgo": 75.0 * KPH_TO_MS},
+    cm=make_carrot_man(nRoadLimitSpeed=80.0),
+    rs=make_radar(lead_one=make_lead(status=True, dRel=40.0, vLead=60.0 * KPH_TO_MS)),
+    kick_supported=False,
+  )
+  assert out_3s.phase == PHASE_IDLE  # < 5.0 s national confirmation
+  # Reach 5.5 s (national confirmed at 5.0 s, lead_slow only 0.5 s) -> still IDLE
+  out_55s = warm_up_ready(
+    clock2, ov2, duration_s=2.5,
+    cs_kw={"vehicleNaviControlledAccessRoad": False, "vehicleNaviCurveRoadAllowed": False, "speedLimit": 80.0, "vCruise": 80.0, "vEgo": 75.0 * KPH_TO_MS},
+    cm=make_carrot_man(nRoadLimitSpeed=80.0),
+    rs=make_radar(lead_one=make_lead(status=True, dRel=40.0, vLead=60.0 * KPH_TO_MS)),
+    kick_supported=False,
+  )
+  assert out_55s.phase == PHASE_IDLE
+  # Red traffic signal resets national_ok_s and imposes 12.0 s traffic_stop_hold!
+  out_red = warm_up_ready(
+    clock2, ov2, duration_s=0.5,
+    cs_kw={"vehicleNaviControlledAccessRoad": False, "vehicleNaviCurveRoadAllowed": False, "speedLimit": 80.0, "vCruise": 80.0, "vEgo": 75.0 * KPH_TO_MS},
+    cm=make_carrot_man(nRoadLimitSpeed=80.0, trafficState=1),
+    rs=make_radar(lead_one=make_lead(status=True, dRel=40.0, vLead=60.0 * KPH_TO_MS)),
+    kick_supported=False,
+  )
+  assert out_red.phase == PHASE_IDLE
+  # Wait 10 s after red (< 12 s hold) -> MUST remain IDLE
+  out_hold = warm_up_ready(
+    clock2, ov2, duration_s=10.0,
+    cs_kw={"vehicleNaviControlledAccessRoad": False, "vehicleNaviCurveRoadAllowed": False, "speedLimit": 80.0, "vCruise": 80.0, "vEgo": 75.0 * KPH_TO_MS},
+    cm=make_carrot_man(nRoadLimitSpeed=80.0, trafficState=0),
+    rs=make_radar(lead_one=make_lead(status=True, dRel=40.0, vLead=60.0 * KPH_TO_MS)),
+    kick_supported=False,
+  )
+  assert out_hold.phase == PHASE_IDLE
+  # Wait remaining 2.5 s hold + 5.0 s national confirmation + 2.6 s lead_slow -> triggers PREBLINK_LEFT!
+  out_ok = warm_up_ready(
+    clock2, ov2, duration_s=10.5,
+    cs_kw={"vehicleNaviControlledAccessRoad": False, "vehicleNaviCurveRoadAllowed": False, "speedLimit": 80.0, "vCruise": 80.0, "vEgo": 75.0 * KPH_TO_MS},
+    cm=make_carrot_man(nRoadLimitSpeed=80.0, trafficState=0),
+    rs=make_radar(lead_one=make_lead(status=True, dRel=40.0, vLead=60.0 * KPH_TO_MS)),
+    kick_supported=False,
+  )
+  assert out_ok.phase == PHASE_PREBLINK_LEFT
+
+
+# ─────────────────────────────────────────────────────────────
+# 6. OvertakeBoost: carrot.v_cruise Sync, 40Hz dt, F25/F26, Cancel & Race
+# ─────────────────────────────────────────────────────────────
+def test_boost_ramp_coasting_40hz_dt_and_carrot_vcruise_sync():
+  clock, params, pm, _, boost = build_system(mode=1, boost_kph=12)
+  writer = OvertakeSignalWriter(params_memory=pm, clock=clock.now)
+  carrot = SimpleNamespace(v_cruise=100.0 * KPH_TO_MS, xState="cruise", trafficState="off")
+
+  # Initial engage sync (tick continuously at 40Hz across 0.5 s grace period)
+  for _ in range(20):
+    clock.step(0.025)
+    sm = make_sm(clock, cs=make_carstate(clock, vCruise=100.0, vEgo=100.0 * KPH_TO_MS, vCluRatio=0.98))
+    boost.apply(sm, carrot, 100.0, 100.0, 100.0 * KPH_TO_MS * 0.98)
+
+  # Publish active boost session
+  writer.publish(mode=1, state=SIGNAL_STATE_ACTIVE, session_id=1, session_start_mono=clock.now(), boost_kph=12.0, force=True)
+
+  # Run 40Hz (dt=0.025s) for 2.0s -> ramp should be +4.0 kph/s * 2.0s = ~+8.0 kph (NOT doubled to +16!)
+  for _ in range(80):
+    clock.step(0.025)
+    sm = make_sm(clock, cs=make_carstate(clock, vCruise=100.0, vEgo=100.0 * KPH_TO_MS, vCluRatio=0.98))
+    kph, ms = boost.apply(sm, carrot, 100.0, 100.0, 100.0 * KPH_TO_MS * 0.98)
+  assert 107.5 <= kph <= 108.5
+  # Crucial long_mpc.py:449 sync verification!
+  assert carrot.v_cruise == pytest.approx(kph * KPH_TO_MS * 0.98)
+
+  # Switch to COAST at 40Hz for 2.0s -> once 5Hz poll sees COAST (<= 0.2s), drops strictly monotonically at -2.5 kph/s
+  writer.publish(mode=1, state=SIGNAL_STATE_COAST, session_id=1, session_start_mono=clock.now() - 2.0, boost_kph=12.0, force=True)
+  peak_kph = kph
+  prev_kph = None
+  coast_ticks = 0
+  for _ in range(88):
+    clock.step(0.025)
+    sm = make_sm(clock, cs=make_carstate(clock, vCruise=100.0, vEgo=100.0 * KPH_TO_MS, vCluRatio=0.98))
+    kph, ms = boost.apply(sm, carrot, 100.0, 100.0, 100.0 * KPH_TO_MS * 0.98)
+    if boost.coasting:
+      coast_ticks += 1
+      if prev_kph is not None:
+        assert kph <= prev_kph + 1e-6  # F26 strictly monotonic non-increasing while coasting!
+      prev_kph = kph
+    else:
+      peak_kph = max(peak_kph, kph)
+  assert coast_ticks >= 72
+  assert (peak_kph - kph) == pytest.approx(coast_ticks * 0.025 * 2.5, abs=0.4)
+
+
+def test_boost_local_cancel_heartbeat_race_and_ttl_expiry():
+  clock, params, pm, _, boost = build_system(mode=1, boost_kph=15)
+  writer = OvertakeSignalWriter(params_memory=pm, clock=clock.now)
+  carrot = SimpleNamespace(v_cruise=100.0 * KPH_TO_MS, xState="cruise", trafficState="off")
+
+  # Engage & pass 0.3s sync grace
+  for _ in range(10):
+    clock.step(0.05)
+    boost.apply(make_sm(clock), carrot, 100.0, 100.0, 100.0 * KPH_TO_MS)
+
+  sess_start = clock.now()
+  writer.publish(mode=1, state=SIGNAL_STATE_ACTIVE, session_id=7, session_start_mono=sess_start, boost_kph=15.0, force=True)
+  for _ in range(25):
+    clock.step(0.05)
+    kph, _ = boost.apply(make_sm(clock), carrot, 100.0, 100.0, 100.0 * KPH_TO_MS)
+  assert kph > 103.0
+
+  # Driver presses +/- (base_v_cruise 100 -> 105) -> immediate 0 cancel!
+  clock.step(0.05)
+  kph, _ = boost.apply(make_sm(clock, cs=make_carstate(clock, vCruise=105.0)), carrot, 105.0, 105.0, 105.0 * KPH_TO_MS)
+  assert kph == 105.0
+  assert boost.current_boost_kph == 0.0
+
+  # 1s heartbeat of the SAME session_id=7 arrives -> MUST NOT re-ignite!
+  clock.step(1.0)
+  writer.publish(mode=1, state=SIGNAL_STATE_ACTIVE, session_id=7, session_start_mono=sess_start, boost_kph=15.0, force=True)
+  kph, _ = boost.apply(make_sm(clock, cs=make_carstate(clock, vCruise=105.0)), carrot, 105.0, 105.0, 105.0 * KPH_TO_MS)
+  assert kph == 105.0
+  assert boost.current_boost_kph == 0.0
+
+  # Delayed stale session_id=8 whose session_start_mono <= last_local_cancel_mono -> MUST NOT ignite!
+  clock.step(0.25)
+  writer.publish(mode=1, state=SIGNAL_STATE_ACTIVE, session_id=8, session_start_mono=sess_start, boost_kph=15.0, force=True)
+  kph, _ = boost.apply(make_sm(clock, cs=make_carstate(clock, vCruise=105.0)), carrot, 105.0, 105.0, 105.0 * KPH_TO_MS)
+  assert kph == 105.0
+  assert boost.current_boost_kph == 0.0
+
+  # Fresh session_id=9 started AFTER cancel -> ignites, then TTL expires after 2.6s -> immediate 0!
+  clock.step(0.25)
+  writer.publish(mode=1, state=SIGNAL_STATE_ACTIVE, session_id=9, session_start_mono=clock.now(), boost_kph=15.0, force=True)
+  for _ in range(10):
+    clock.step(0.05)
+    kph, _ = boost.apply(make_sm(clock, cs=make_carstate(clock, vCruise=105.0)), carrot, 105.0, 105.0, 105.0 * KPH_TO_MS)
+  assert kph > 105.5
+
+  clock.step(IPC_TTL_S + 0.2)
+  kph, _ = boost.apply(make_sm(clock, cs=make_carstate(clock, vCruise=105.0)), carrot, 105.0, 105.0, 105.0 * KPH_TO_MS)
+  assert kph == 105.0
+  assert boost.current_boost_kph == 0.0
+
+
+def test_boost_long_active_first_tick_255_unset_does_not_false_cancel():
+  clock, _, pm, _, boost = build_system(mode=1, boost_kph=15)
+  writer = OvertakeSignalWriter(params_memory=pm, clock=clock.now)
+  carrot = SimpleNamespace(v_cruise=100.0 * KPH_TO_MS, xState="cruise", trafficState="off")
+
+  # Disengaged with V_CRUISE_UNSET (255)
+  boost.apply(make_sm(clock, long_active=False), carrot, 255.0, 255.0, 255.0 * KPH_TO_MS)
+  # Engage first tick: 255 -> 100 (within 0.3s sync grace) -> must NOT record local cancel!
+  clock.step(0.05)
+  boost.apply(make_sm(clock, long_active=True), carrot, 100.0, 100.0, 100.0 * KPH_TO_MS)
+  assert boost._last_local_cancel_mono < 0.0
+
+  # Subsequent boost session activates cleanly
+  clock.step(0.35)
+  writer.publish(mode=1, state=SIGNAL_STATE_ACTIVE, session_id=1, session_start_mono=clock.now(), boost_kph=15.0, force=True)
+  for _ in range(10):
+    clock.step(0.05)
+    kph, _ = boost.apply(make_sm(clock, long_active=True), carrot, 100.0, 100.0, 100.0 * KPH_TO_MS)
+  assert kph > 100.5
+
+
+def test_boost_direct_abort_and_emergency_cancel_immediately():
+  clock, _, pm, _, boost = build_system(mode=1, boost_kph=15)
+  writer = OvertakeSignalWriter(params_memory=pm, clock=clock.now)
+  carrot = SimpleNamespace(v_cruise=100.0 * KPH_TO_MS, xState="cruise", trafficState="off")
+
+  for _ in range(10):
+    clock.step(0.05)
+    boost.apply(make_sm(clock, md=make_model(lc_state="laneChangeStarting")), carrot, 100.0, 100.0, 100.0 * KPH_TO_MS)
+
+  writer.publish(mode=1, state=SIGNAL_STATE_ACTIVE, session_id=1, session_start_mono=clock.now(), boost_kph=15.0, force=True)
+  for _ in range(10):
+    clock.step(0.05)
+    kph, _ = boost.apply(make_sm(clock, md=make_model(lc_state="laneChangeStarting")), carrot, 100.0, 100.0, 100.0 * KPH_TO_MS)
+  assert kph > 100.5
+
+  # Direct transition laneChangeStarting -> off (skipping laneChangeFinishing) -> immediate 0!
+  clock.step(0.05)
+  kph, _ = boost.apply(make_sm(clock, md=make_model(lc_state="off")), carrot, 100.0, 100.0, 100.0 * KPH_TO_MS)
+  assert kph == 100.0
+  assert boost.last_reason == "local_cancel:lc_direct_abort"
+
+
+# ─────────────────────────────────────────────────────────────
+# 7. Exception Isolation & Circuit Breakers (3 consecutive / 5 in 60s)
+# ─────────────────────────────────────────────────────────────
+def test_overtake_v2_and_boost_circuit_breakers_and_nan_safety():
+  clock, _, _, ov, boost = build_system(mode=1, boost_kph=15)
+
+  # NaN / Inf inputs never raise
+  clock.step(0.05)
+  out = ov.update(
+    carstate=make_carstate(clock, vEgo=math.nan, aEgo=math.inf, leftLongDist=math.nan),
+    modeldata=make_model(y_left=math.nan, y_right=math.inf),
+    radarstate=make_radar(lead_one=make_lead(status=True, dRel=math.nan, vLead=math.inf)),
+    carrot_man=make_carrot_man(xDistToTurn=math.nan, desiredSpeed=math.nan),
+    lateral_active=True,
+    long_active=True,
+    lane_change_state="off",
+    left_side=make_side(lane_width=math.nan, dist_to_edge=math.inf),
+    right_side=make_side(),
+  )
+  assert out.phase == PHASE_IDLE
+  assert ov._circuit_open is False
+
+  # Force 3 consecutive exceptions in overtake_v2 -> opens circuit breaker without crashing!
+  def boom(*args, **kwargs):
+    raise RuntimeError("injected_fault")
+
+  ov._update_inner = boom
+  for _ in range(3):
+    clock.step(0.05)
+    out = ov.update(
+      carstate=make_carstate(clock),
+      modeldata=make_model(),
+      radarstate=make_radar(),
+      carrot_man=make_carrot_man(),
+      lateral_active=True,
+      long_active=True,
+      lane_change_state="off",
+      left_side=make_side(),
+      right_side=make_side(),
+    )
+    assert out.reason == "exception_cleared"
+  assert ov._circuit_open is True
+  out_after = ov.update(
+    carstate=make_carstate(clock),
+    modeldata=make_model(),
+    radarstate=make_radar(),
+    carrot_man=make_carrot_man(),
+    lateral_active=True,
+    long_active=True,
+    lane_change_state="off",
+    left_side=make_side(),
+    right_side=make_side(),
+  )
+  assert out_after.reason == "circuit_open"
+
+  # Force 3 consecutive exceptions in overtake_boost -> opens circuit breaker & returns stock unchanged!
+  boost._apply_inner = boom
+  carrot = SimpleNamespace(v_cruise=100.0 * KPH_TO_MS, xState="cruise", trafficState="off")
+  for _ in range(3):
+    clock.step(0.05)
+    kph, ms = boost.apply(make_sm(clock), carrot, 100.0, 100.0, 100.0 * KPH_TO_MS)
+    assert kph == 100.0
+    assert ms == pytest.approx(100.0 * KPH_TO_MS)
+  assert boost._circuit_open is True
+
+
+# ─────────────────────────────────────────────────────────────
+# 8. Extended Spec Coverage (BlockLane1, 0000054f, F03 Curve, Cooldowns, F25)
+# ─────────────────────────────────────────────────────────────
+def test_block_lane1_hysteresis_and_lane1_blocked_18s_timeout():
+  clock, _, _, ov, _ = build_system(mode=1, block_lane1=True, kick=False)
+  # Left edge 5.5 m (< 6.2 m enter) -> entering lane 1 is BLOCKED!
+  out_blk = warm_up_ready(
+    clock, ov, duration_s=3.5,
+    left_side=make_side(dist_to_edge=5.5),
+    kick_supported=False,
+  )
+  assert out_blk.phase == PHASE_IDLE
+  assert "block_lane1" in out_blk.reason
+
+  # Left edge 6.5 m (>= 6.2 m enter) -> allowed!
+  out_ok = warm_up_ready(
+    clock, ov, duration_s=1.0,
+    left_side=make_side(dist_to_edge=6.5),
+    kick_supported=False,
+  )
+  assert out_ok.phase == PHASE_PREBLINK_LEFT
+
+  # Test OVERTAKING lane1_blocked_timeout (18 s slow lead in lane 1 with RightReturn=ON)
+  clock2, _, _, ov2, _ = build_system(mode=1, right_return=True, boost_kph=10, kick=False)
+  enter_overtaking_phase(clock2, ov2, kick_supported=False)
+  assert ov2.state.phase == PHASE_OVERTAKING
+  # Slow car in lane 1 ahead of us (vEgo slowed to 85 kph < vCruise 100 - 5) for 18.5 s -> discard return & coast boost off
+  for _ in range(375):
+    clock2.step(0.05)
+    out = ov2.update(
+      carstate=make_carstate(clock2, vEgo=85.0 * KPH_TO_MS),
+      modeldata=make_model(),
+      radarstate=make_radar(lead_one=make_lead(status=True, dRel=35.0, vLead=80.0 * KPH_TO_MS)),
+      carrot_man=make_carrot_man(),
+      lateral_active=True,
+      long_active=True,
+      lane_change_state="off",
+      left_side=make_side(),
+      right_side=make_side(),
+      kick_supported=False,
+    )
+  assert out.phase == PHASE_IDLE
+  assert ov2.state.return_pending is False
+  assert ov2.state.boost_state == SIGNAL_STATE_COAST
+
+
+def test_tbt_dropout_0000054f_5s_hold_and_curve_orientation_rate_f03():
+  clock, _, _, ov, _ = build_system(mode=1, kick=False)
+  # Warm up road & dashed lines without lead
+  warm_up_ready(clock, ov, duration_s=2.0, rs=make_radar(), kick_supported=False)
+  # TBT reports upcoming turn at 120 m (<= 150 m 0000054f dropout trigger threshold)
+  clock.step(0.05)
+  ov.update(
+    carstate=make_carstate(clock),
+    modeldata=make_model(),
+    radarstate=make_radar(),
+    carrot_man=make_carrot_man(xTurnInfo=2, xDistToTurn=120.0),
+    lateral_active=True,
+    long_active=True,
+    lane_change_state="off",
+    left_side=make_side(),
+    right_side=make_side(),
+    kick_supported=False,
+  )
+  # Sudden TBT dropout (-1) -> must hold blocked for 5.0 s (0000054f)!
+  out_drop = warm_up_ready(
+    clock, ov, duration_s=3.5,
+    cm=make_carrot_man(xTurnInfo=-1, xDistToTurn=0.0),
+    kick_supported=False,
+  )
+  assert out_drop.phase == PHASE_IDLE
+
+  # Future curve orientationRate.z[14:21] * v_ego >= 1.2 m/s^2 blocks overtake (uses list() copy for F03)
+  clock2, _, _, ov2, _ = build_system(mode=1, kick=False)
+  sharp_ori = [0.0] * 33
+  for idx in range(14, 21):
+    sharp_ori[idx] = 0.06  # 0.06 rad/s * 27.78 m/s = 1.67 m/s^2 >= 1.2
+  out_curve = warm_up_ready(
+    clock2, ov2, duration_s=3.5,
+    md=make_model(ori_z=sharp_ori),
+    kick_supported=False,
+  )
+  assert out_curve.phase == PHASE_IDLE
+  assert ov2.road.curve_lat_accel_blocked is True
+
+
+def test_driver_override_cooldowns_esp_opposite_lever_same_lever_and_gas():
+  # 1) ESP active -> immediate clear + 30 s cooldown
+  clock, _, _, ov, _ = build_system(mode=1, kick=False)
+  out_pre = warm_up_ready(clock, ov, duration_s=3.0, kick_supported=False)
+  assert out_pre.phase == PHASE_PREBLINK_LEFT
+  clock.step(0.05)
+  out_esp = ov.update(
+    carstate=make_carstate(clock, espActive=True),
+    modeldata=make_model(),
+    radarstate=make_radar(),
+    carrot_man=make_carrot_man(),
+    lateral_active=True,
+    long_active=True,
+    lane_change_state="off",
+    left_side=make_side(),
+    right_side=make_side(),
+    kick_supported=False,
+  )
+  assert out_esp.phase == PHASE_IDLE
+  assert (ov.state.cooldown_until_mono - clock.now()) == pytest.approx(30.0, abs=0.2)
+
+  # 2) Opposite physical stalk during left preblink -> 25 s cooldown
+  clock2, _, _, ov2, _ = build_system(mode=1, kick=False)
+  warm_up_ready(clock2, ov2, duration_s=3.0, kick_supported=False)
+  clock2.step(0.05)
+  out_opp = ov2.update(
+    carstate=make_carstate(clock2, rightBlinker=True),
+    modeldata=make_model(),
+    radarstate=make_radar(),
+    carrot_man=make_carrot_man(),
+    lateral_active=True,
+    long_active=True,
+    lane_change_state="off",
+    left_side=make_side(),
+    right_side=make_side(),
+    driver_blinker_state=2,
+    physical_stalk_press=2,
+    kick_supported=False,
+  )
+  assert out_opp.phase == PHASE_IDLE
+  assert (ov2.state.cooldown_until_mono - clock2.now()) == pytest.approx(25.0, abs=0.2)
+
+  # 3) Same-side physical stalk during left preblink -> 12 s takeover cooldown
+  clock3, _, _, ov3, _ = build_system(mode=1, kick=False)
+  warm_up_ready(clock3, ov3, duration_s=3.0, kick_supported=False)
+  clock3.step(0.05)
+  out_same = ov3.update(
+    carstate=make_carstate(clock3, leftBlinker=True),
+    modeldata=make_model(),
+    radarstate=make_radar(),
+    carrot_man=make_carrot_man(),
+    lateral_active=True,
+    long_active=True,
+    lane_change_state="off",
+    left_side=make_side(),
+    right_side=make_side(),
+    driver_blinker_state=1,
+    physical_stalk_press=1,
+    kick_supported=False,
+  )
+  assert out_same.phase == PHASE_IDLE
+  assert (ov3.state.cooldown_until_mono - clock3.now()) == pytest.approx(12.0, abs=0.2)
+
+
+def test_right_return_off_4s_clear_and_35s_boost_cap():
+  clock, _, _, ov, _ = build_system(mode=1, right_return=False, boost_kph=10, kick=False)
+  enter_overtaking_phase(clock, ov, kick_supported=False)
+  assert ov.state.phase == PHASE_OVERTAKING
+  assert ov.state.return_pending is False
+  assert ov.state.boost_state == SIGNAL_STATE_ACTIVE
+
+  # Pass slow car on right -> seen_target_right then cleared -> 4.0 s clear ends boost into COAST!
+  for _ in range(10):
+    clock.step(0.05)
+    ov.update(
+      carstate=make_carstate(clock, rightBlindspotOem=True),
+      modeldata=make_model(),
+      radarstate=make_radar(),
+      carrot_man=make_carrot_man(),
+      lateral_active=True,
+      long_active=True,
+      lane_change_state="off",
+      left_side=make_side(),
+      right_side=make_side(),
+      kick_supported=False,
+    )
+  # Needs 2.5 s right_side_clear_s + 4.0 s right_clear_after_overtake_s = 6.5 s total clear
+  for _ in range(140):
+    clock.step(0.05)
+    out = ov.update(
+      carstate=make_carstate(clock, rightBlindspotOem=False),
+      modeldata=make_model(),
+      radarstate=make_radar(),
+      carrot_man=make_carrot_man(),
+      lateral_active=True,
+      long_active=True,
+      lane_change_state="off",
+      left_side=make_side(),
+      right_side=make_side(),
+      kick_supported=False,
+    )
+  assert out.phase == PHASE_IDLE
+  assert ov.state.boost_state == SIGNAL_STATE_COAST
+
+
+def test_boost_lead_decel_ttc_4s_speed_cam_450m_and_f25_sentinel_clamp():
+  clock, _, pm, _, boost = build_system(mode=1, boost_kph=15)
+  writer = OvertakeSignalWriter(params_memory=pm, clock=clock.now)
+  carrot = SimpleNamespace(v_cruise=100.0 * KPH_TO_MS, xState="cruise", trafficState="off")
+
+  for _ in range(10):
+    clock.step(0.05)
+    boost.apply(make_sm(clock), carrot, 100.0, 100.0, 100.0 * KPH_TO_MS)
+
+  # F25 sentinel guard: even if _prev_target_kph were poisoned to 250.0, output clamps near physical speed
+  boost._prev_target_kph = 250.0
+  writer.publish(mode=1, state=SIGNAL_STATE_ACTIVE, session_id=21, session_start_mono=clock.now(), boost_kph=15.0, force=True)
+  clock.step(0.05)
+  kph, _ = boost.apply(make_sm(clock), carrot, 100.0, 100.0, 100.0 * KPH_TO_MS)
+  assert kph < 105.0
+
+  # Speed camera within 450 m immediately cancels boost
+  clock.step(0.05)
+  kph_cam, _ = boost.apply(
+    make_sm(clock, cm=make_carrot_man(xSpdType=1, xSpdDist=400.0)),
+    carrot, 100.0, 100.0, 100.0 * KPH_TO_MS,
+  )
+  assert kph_cam == 100.0
+  assert "speed_camera_450m" in boost.last_reason
+
+  # Start fresh session and tick 0.25s so 5Hz signal reader picks up session_id=22, then trigger TTC < 4.0 s
+  clock.step(0.05)
+  writer.publish(mode=1, state=SIGNAL_STATE_ACTIVE, session_id=22, session_start_mono=clock.now(), boost_kph=15.0, force=True)
+  for _ in range(5):
+    clock.step(0.05)
+    kph_up, _ = boost.apply(make_sm(clock), carrot, 100.0, 100.0, 100.0 * KPH_TO_MS)
+  assert kph_up > 100.0
+  clock.step(0.05)
+  # vEgo = 27.78 m/s, vLead = 15 m/s -> rel_v = 12.78 m/s, dRel = 30 m -> TTC = 2.35 s < 4.0 s!
+  kph_ttc, _ = boost.apply(
+    make_sm(clock, rs=make_radar(lead_one=make_lead(status=True, dRel=30.0, vLead=15.0, aLeadK=0.0))),
+    carrot, 100.0, 100.0, 100.0 * KPH_TO_MS,
+  )
+  assert kph_ttc == 100.0
+  assert "lead_ttc_low" in boost.last_reason
+
+
+def test_crossed_boundary_opposite_torque_keeps_exterior_blinker_no_countersteer():
+  clock, _, _, ov, _ = build_system(mode=1, kick=False)
+  warm_up_ready(clock, ov, duration_s=3.0, kick_supported=False)
+  for _ in range(40):
+    clock.step(0.05)
+    out = ov.update(
+      carstate=make_carstate(clock),
+      modeldata=make_model(),
+      radarstate=make_radar(lead_one=make_lead(status=True, dRel=40.0, vLead=75.0 * KPH_TO_MS)),
+      carrot_man=make_carrot_man(),
+      lateral_active=True,
+      long_active=True,
+      lane_change_state="off",
+      left_side=make_side(),
+      right_side=make_side(),
+      kick_supported=False,
+    )
+    if out.request_start_dir == DIR_LEFT:
+      break
+  # Enter CHANGING_LEFT and cross boundary (d_toward = +0.65 m >= 0.50 m)
+  clock.step(0.05)
+  ov.update(
+    carstate=make_carstate(clock),
+    modeldata=make_model(y_left=-1.10, y_right=2.40),
+    radarstate=make_radar(),
+    carrot_man=make_carrot_man(),
+    lateral_active=True,
+    long_active=True,
+    lane_change_state="laneChangeStarting",
+    left_side=make_side(),
+    right_side=make_side(),
+    kick_supported=False,
+  )
+  assert ov.state.crossed_boundary is True
+
+  # Driver applies opposite (right = negative) steering torque after boundary crossed:
+  # MUST NOT abort/counter-steer, and MUST keep exterior blinker alive while lane_change_state != off!
+  clock.step(0.05)
+  out_torq = ov.update(
+    carstate=make_carstate(clock, steeringPressed=True, steeringTorque=-1.5),
+    modeldata=make_model(y_left=-1.10, y_right=2.40),
+    radarstate=make_radar(),
+    carrot_man=make_carrot_man(),
+    lateral_active=True,
+    long_active=True,
+    lane_change_state="laneChangeStarting",
+    left_side=make_side(),
+    right_side=make_side(),
+    kick_supported=False,
+  )
+  assert out_torq.abort_lane_change is False
+  assert out_torq.auto_turn_signal_dir == DIR_LEFT
+  assert out_torq.own_indicator_dir == DIR_NONE
+
+  # Next tick while still finishing lane change -> keeps exterior blinker ONLY until lane_change_state == off
+  clock.step(0.05)
+  out_fin = ov.update(
+    carstate=make_carstate(clock),
+    modeldata=make_model(),
+    radarstate=make_radar(),
+    carrot_man=make_carrot_man(),
+    lateral_active=True,
+    long_active=True,
+    lane_change_state="laneChangeFinishing",
+    left_side=make_side(),
+    right_side=make_side(),
+    kick_supported=False,
+  )
+  assert out_fin.auto_turn_signal_dir == DIR_LEFT
+  assert out_fin.abort_lane_change is False
+
+  # Once lane_change_state == off -> exterior blinker released
+  clock.step(0.05)
+  out_done = ov.update(
+    carstate=make_carstate(clock),
+    modeldata=make_model(),
+    radarstate=make_radar(),
+    carrot_man=make_carrot_man(),
+    lateral_active=True,
+    long_active=True,
+    lane_change_state="off",
+    left_side=make_side(),
+    right_side=make_side(),
+    kick_supported=False,
+  )
+  assert out_done.auto_turn_signal_dir == DIR_NONE
+
+
+# ─────────────────────────────────────────────────────────────
+# 9. Phase 2 Wiring: params_keys.h, carrot_settings.json & DesireHelper Adapter
+# ─────────────────────────────────────────────────────────────
+def test_phase2_params_keys_and_carrot_settings_parity():
+  import json
+  from pathlib import Path
+
+  root = Path(__file__).resolve().parents[1]
+  params_keys_text = (root / "openpilot" / "common" / "params_keys.h").read_text(encoding="utf-8")
+  settings = json.loads((root / "openpilot" / "selfdrive" / "carrot_settings.json").read_text(encoding="utf-8"))
+  by_name = {p["name"]: p for p in settings["params"]}
+
+  expected_ui = {
+    "OvertakeV2Mode": ("INT", 0, 2, 1, 0),
+    "OvertakeV2RightReturn": ("BOOL", 0, 1, 1, 0),
+    "OvertakeV2BoostKph": ("INT", 0, 20, 5, 0),
+    "OvertakeV2BlockLane1": ("BOOL", 0, 1, 1, 0),
+  }
+  for name, (kind, low, high, step, default) in expected_ui.items():
+    assert f'{{"{name}", {{PERSISTENT, {kind}, "{default}"}}}}' in params_keys_text
+    item = by_name[name]
+    assert (item["min"], item["max"], item["unit"], item["default"]) == (low, high, step, default)
+
+  # RAM IPC keys are registered with CLEAR_ON_MANAGER_START | DONT_LOG
+  assert '{"OvertakeV2Signal", {CLEAR_ON_MANAGER_START | DONT_LOG, STRING}}' in params_keys_text
+  assert '{"OvertakeV2Context", {CLEAR_ON_MANAGER_START | DONT_LOG, STRING}}' in params_keys_text
+
+  # Dedicated menu section STEER_OVERTAKE_V2 preserves upstream STEER_LANECHANGE untouched
+  driving = next(c for c in settings["menu"] if c["id"] == "DRIVING")
+  steer = next(g for g in driving["groups"] if g["id"] == "STEER")
+  lc_sec = next(s for s in steer["groups"] if s["id"] == "STEER_LANECHANGE")
+  ov_sec = next(s for s in steer["groups"] if s["id"] == "STEER_OVERTAKE_V2")
+  assert lc_sec["params"] == ["LaneChangeNeedTorque", "LaneChangeDelay", "LaneChangeBsd", "LaneLineCheck"]
+  assert ov_sec["params"] == list(expected_ui)
+
+
+def test_phase2_desire_helper_adapter_all_off_and_preblink_start_abort():
+  class FakeLCState:
+    off = "off"
+    preLaneChange = "preLaneChange"
+    laneChangeStarting = "laneChangeStarting"
+    laneChangeFinishing = "laneChangeFinishing"
+
+  class FakeLCDir:
+    none = "none"
+    left = "left"
+    right = "right"
+
+  class FakeBoundaryIndicator:
+    def __init__(self):
+      self.owned = []
+
+    def own(self, now, direction):
+      self.owned.append((now, direction))
+
+  def make_dh():
+    return SimpleNamespace(
+      lane_change_state=FakeLCState.off,
+      lane_change_direction=FakeLCDir.none,
+      lane_change_ll_prob=0.0,
+      maneuver_type="none",
+      turn_direction="none",
+      carrot_lane_change_count=0,
+      laneChangeNeedTorque=0,
+      kick_supported=True,
+      left=make_side(),
+      right=make_side(),
+      boundary_indicator=FakeBoundaryIndicator(),
+      city_lane_signal=SimpleNamespace(request_ns=0),
+      assistant_lane=SimpleNamespace(signal_id=0),
+    )
+
+  # 1) ALL-OFF (mode=0) -> zero mutations, returns FakeLCDir.none
+  clock0, _, pm0, ov0, _ = build_system(mode=0, kick=True)
+  dh0 = make_dh()
+  clock0.step(0.05)
+  sig0 = ov0.apply_to_desire_helper(
+    dh0, make_carstate(clock0), make_model(),
+    make_radar(lead_one=make_lead(status=True, dRel=40.0, vLead=75.0 * KPH_TO_MS)),
+    make_carrot_man(),
+    lateral_active=True, long_active=True, driver_st=0, physical_stalk_press=0,
+    atc_enabled=False, driver_enabled=False, below_lane_change_speed=False,
+    lane_change_state_cls=FakeLCState, lane_change_dir_cls=FakeLCDir,
+  )
+  assert sig0 == FakeLCDir.none
+  assert dh0.lane_change_state == FakeLCState.off
+  assert dh0.boundary_indicator.owned == []
+  assert len(pm0.writes) == 0
+
+  # 2) Mode=1 with CanfdBlinkerKick -> preblink owns indicator, outputs auto_turn_signal=left, then starts LC!
+  clock, _, _, ov, _ = build_system(mode=1, kick=True)
+  dh = make_dh()
+  lead_slow = make_radar(lead_one=make_lead(status=True, dRel=40.0, vLead=75.0 * KPH_TO_MS))
+  started = False
+  for i in range(120):
+    clock.step(0.05)
+    lamp = DIR_LEFT if ov.state.phase == PHASE_PREBLINK_LEFT and (i % 10 < 5) else 0
+    sig = ov.apply_to_desire_helper(
+      dh, make_carstate(clock, blinkerLamp=lamp), make_model(), lead_slow, make_carrot_man(),
+      lateral_active=True, long_active=True, driver_st=0, physical_stalk_press=0,
+      atc_enabled=False, driver_enabled=False, below_lane_change_speed=False,
+      lane_change_state_cls=FakeLCState, lane_change_dir_cls=FakeLCDir,
+    )
+    if dh.lane_change_state == FakeLCState.laneChangeStarting:
+      started = True
+      assert sig == FakeLCDir.left
+      assert dh.lane_change_direction == FakeLCDir.left
+      assert dh.maneuver_type == "lane_change"
+      assert len(dh.boundary_indicator.owned) > 0
+      break
+  assert started is True
+
+  # 3) Next tick enters CHANGING_LEFT, then sudden close vehicle (<18 m) before crossed_boundary aborts cleanly!
+  clock.step(0.05)
+  ov.apply_to_desire_helper(
+    dh, make_carstate(clock, blinkerLamp=DIR_LEFT), make_model(), make_radar(), make_carrot_man(),
+    lateral_active=True, long_active=True, driver_st=0, physical_stalk_press=0,
+    atc_enabled=False, driver_enabled=False, below_lane_change_speed=False,
+    lane_change_state_cls=FakeLCState, lane_change_dir_cls=FakeLCDir,
+  )
+  assert ov.state.phase == PHASE_CHANGING_LEFT
+  clock.step(0.05)
+  sig_abort = ov.apply_to_desire_helper(
+    dh, make_carstate(clock, blinkerLamp=DIR_LEFT, leftRearLongDist=12.0), make_model(), make_radar(), make_carrot_man(),
+    lateral_active=True, long_active=True, driver_st=0, physical_stalk_press=0,
+    atc_enabled=False, driver_enabled=False, below_lane_change_speed=False,
+    lane_change_state_cls=FakeLCState, lane_change_dir_cls=FakeLCDir,
+  )
+  assert sig_abort == FakeLCDir.none
+  assert dh.lane_change_state == FakeLCState.off
+  assert dh.lane_change_direction == FakeLCDir.none

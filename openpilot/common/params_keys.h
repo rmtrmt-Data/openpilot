@@ -489,4 +489,11 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"OnnxBsdThreshold", {PERSISTENT, INT, "94"}},
     {"OnnxBsdSmoothingMs", {PERSISTENT, INT, "200"}},
     {"OnnxBsdIntervalMs", {PERSISTENT, INT, "250"}},
+
+    {"OvertakeV2Mode", {PERSISTENT, INT, "0"}},
+    {"OvertakeV2RightReturn", {PERSISTENT, BOOL, "0"}},
+    {"OvertakeV2BoostKph", {PERSISTENT, INT, "0"}},
+    {"OvertakeV2BlockLane1", {PERSISTENT, BOOL, "0"}},
+    {"OvertakeV2Signal", {CLEAR_ON_MANAGER_START | DONT_LOG, STRING}},
+    {"OvertakeV2Context", {CLEAR_ON_MANAGER_START | DONT_LOG, STRING}},
 };

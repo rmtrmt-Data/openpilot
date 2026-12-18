@@ -26,6 +26,7 @@ from openpilot.selfdrive.controls.lib.desire_lib.atc_lanes import AtcLanePolicy
 from openpilot.selfdrive.controls.lib.desire_lib.city_lane_signal import CityLaneSignal, city_signal_direction
 from openpilot.selfdrive.controls.lib.desire_lib.maneuver_classifier import classify_maneuver_type
 from openpilot.selfdrive.controls.lib.desire_lib.lever import LEVER_REQUEST_WAIT_S, LaneCrossing, LeverForcedTurn, LeverRequestWait, lever_maneuver
+from openpilot.selfdrive.controls.lib.overtake_v2 import OvertakeV2
 
 # Without a model-detected crossing, a lever press this early in laneChangeFinishing is still the driver
 # re-lighting the lamp of the change that just crossed, not a request for the next one.
@@ -137,6 +138,7 @@ class DesireHelper(AtcLanePolicy):
     self._manual_signal_direction = BLINKER_NONE
     self._manual_signal_grace = 0.0
     self.auto_turn_journey = TeslaTurnJourney()
+    self.overtake_v2 = OvertakeV2()
 
     # keep pulse
     self.keep_pulse_timer = 0.0
@@ -983,6 +985,12 @@ class DesireHelper(AtcLanePolicy):
       self.lane_change_direction = LaneChangeDirection.none
       self.lane_change_state = LaneChangeState.off
       self.blinker_ignore = True
+    ov_signal = self.overtake_v2.apply_to_desire_helper(
+      self, carstate, modeldata, radarState, carrotMan,
+      lateral_active=lateral_active, long_active=long_active, driver_st=driver_st,
+      physical_stalk_press=physical_stalk_press, atc_enabled=atc_enabled,
+      driver_enabled=driver_enabled, below_lane_change_speed=below_lane_change_speed,
+      lane_change_state_cls=LaneChangeState, lane_change_dir_cls=LaneChangeDirection)
 
     if self.lane_change_state in (LaneChangeState.off, LaneChangeState.preLaneChange):
       self.crossing = LaneCrossing()
@@ -1050,6 +1058,8 @@ class DesireHelper(AtcLanePolicy):
       elif city_waiting or (self.lane_change_state == LaneChangeState.laneChangeStarting and (atc_lane_change_only or city_direction)):
         self.auto_turn_signal = self.lane_change_direction
         self.auto_turn_signal_lane_change = True
+    if ov_signal != LaneChangeDirection.none:
+      self.auto_turn_signal = ov_signal
     return self.desire
 
   def _update_auto_signal(self, carstate, carrot_man, lateral_active, atc_enabled, atc_st, driver_st, previous,
