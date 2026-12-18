@@ -313,6 +313,28 @@ def overtake_v2_lane_active(
     return False
 
 
+def resolve_overtake_v2_blink(
+  *,
+  auto: Any,
+  ov_lane_active: bool,
+  lane: str | None,
+  auto_valid_base: bool,
+  auto_valid: bool,
+  local_observation: bool,
+  auto_paused: bool,
+  ok: bool,
+  model_fresh: bool,
+) -> tuple[Any, bool]:
+  """Pure blink_source decision helper: promote OvertakeV2 lane blinker when no nav guidance is active."""
+  next_auto = ("lane", lane) if (auto is None and ov_lane_active and auto_valid_base and lane in ("left", "right")) else auto
+  policy_valid = (
+    (not auto_paused and ok and model_fresh)
+    if local_observation
+    else (auto_valid_base if ov_lane_active else auto_valid)
+  )
+  return next_auto, policy_valid
+
+
 class PlannerContextWriter:
   """Writes OvertakeV2Context from plannerd -> modeld at 5Hz; zero writes when mode == 0 (F16)."""
 

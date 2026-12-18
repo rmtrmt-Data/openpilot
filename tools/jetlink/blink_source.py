@@ -31,11 +31,14 @@ try:
   from openpilot.selfdrive.controls.lib.overtake_signal import (
     OvertakeSignalReader as _OvertakeSignalReader,
     overtake_v2_lane_active,
+    resolve_overtake_v2_blink,
   )
 except Exception:
   _OvertakeSignalReader = None
   def overtake_v2_lane_active(*_args, **_kwargs):
     return False
+  def resolve_overtake_v2_blink(*, auto, auto_valid, local_observation, auto_paused, ok, model_fresh, **_kwargs):
+    return auto, ((not auto_paused and ok and model_fresh) if local_observation else auto_valid)
 
 
 def vehicle_ready(sm, now):
@@ -188,6 +191,7 @@ def main(fd, ble=False, kick=False):
     # control state here too so an outstanding stock request cannot renew an indicator.
     nav_allowed = auto_fresh and navigation_allowed(sm['carrotMan'], cs, ok and sm['carControl'].longActive)
     auto = None
+    lane = None
     ov_lane_active = False
     if auto_fresh:
       meta, ss = sm['modelV2'].meta, sm['selfdriveState']
@@ -203,8 +207,7 @@ def main(fd, ble=False, kick=False):
                               distance=sm['carrotMan'].xDistToTurn, position=position, target=target,
                               travel=travelled, use_travel=True,
                               pressed=getattr(cs, 'steeringPressed', False), torque=getattr(cs, 'steeringTorque', 0.))
-      if auto is None and ov_lane_active and auto_valid_base:
-        auto = ('lane', lane)
+      auto, _ = resolve_overtake_v2_blink(auto=auto, ov_lane_active=ov_lane_active, lane=lane, auto_valid_base=auto_valid_base, auto_valid=auto_valid, local_observation=False, auto_paused=auto_paused, ok=ok, model_fresh=True)
     else:
       prev_ov_lane = None
       automatic.update(now, mode, False, 0., 'none', '', 'none', use_travel=True)
@@ -288,7 +291,7 @@ def main(fd, ble=False, kick=False):
       if advance is not None:
         auto = advance
     local_observation = (auto is not None and auto[0] == 'observation') or (auto is None and (policy.hold is None or policy.hold['source'] == 'observation'))
-    policy_valid = (not auto_paused and ok and model_fresh) if local_observation else (auto_valid_base if ov_lane_active else auto_valid)
+    _, policy_valid = resolve_overtake_v2_blink(auto=auto, ov_lane_active=ov_lane_active, lane=lane, auto_valid_base=auto_valid_base, auto_valid=auto_valid, local_observation=local_observation, auto_paused=auto_paused, ok=ok, model_fresh=model_fresh)
     commands, hold = policy.update(now, mode, ok, commands, cs.vEgo, cs.steeringAngleDeg,
                                   str(cs.gearShifter), remote, auto, policy_valid)
     if voice.bind(hold):

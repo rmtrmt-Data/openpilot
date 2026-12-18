@@ -2713,7 +2713,10 @@ class OvertakeV2:
     )
     if out.own_indicator_dir != DIR_NONE and hasattr(dh, "boundary_indicator"):
       dh.boundary_indicator.own(self._clock(), out.own_indicator_dir)
-    if out.abort_lane_change and dh.lane_change_state == lane_change_state_cls.laneChangeStarting:
+    if out.abort_lane_change and dh.lane_change_state in (
+      lane_change_state_cls.laneChangeStarting,
+      lane_change_state_cls.laneChangeFinishing,
+    ):
       dh.lane_change_state = lane_change_state_cls.off
       dh.lane_change_direction = lane_change_dir_cls.none
     elif (
