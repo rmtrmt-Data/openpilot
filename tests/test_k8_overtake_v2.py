@@ -3369,3 +3369,275 @@ def test_real_k8_rlog_sample_replay_all_off_and_mode1_zero_false_triggers():
   assert mode1_triggers == 0
   assert ov0._circuit_open is False and len(ov0._error_times) == 0
   assert ov1._circuit_open is False and len(ov1._error_times) == 0
+
+
+def test_section_control_allows_overtake_without_boost_option_a1():
+  """Option A1: allow left overtake in section control when not braking & >=8 kph gain, while keeping boost OFF."""
+  clock, params, pm, ov, boost = build_system(mode=2, boost_kph=14, kick=True)
+  # 1) 80 kph national section control: vCruise=91, hda_section desiredSpeed=88, vEgo=78, lead=78 -> allows overtake, boost stays OFF
+  out = None
+  for _ in range(160):  # 8.0 s (5s national confirm + 2.5s slow lead confirm)
+    clock.step(0.05)
+    out = ov.update(
+      carstate=make_carstate(
+        clock, vEgo=78.0 * KPH_TO_MS, vCruise=91.0, speedLimit=80.0,
+        vehicleNaviControlledAccessRoad=False, naviMotorway=False, vehicleNaviSectionActive=True,
+      ),
+      modeldata=make_model(),
+      radarstate=make_radar(lead_one=make_lead(status=True, dRel=47.0, vLead=78.0 * KPH_TO_MS)),
+      carrot_man=make_carrot_man(
+        nRoadLimitSpeed=80, desiredSource="hda_section", desiredSpeed=88.0, vehicleNaviSectionActive=True,
+      ),
+      lateral_active=True, long_active=True, lane_change_state="off",
+      left_side=make_side(), right_side=make_side(), kick_supported=True,
+    )
+    if out.phase == PHASE_PREBLINK_LEFT:
+      break
+  assert out is not None and out.phase == PHASE_PREBLINK_LEFT
+
+  # Complete preblink + enter CHANGING_LEFT and cross boundary -> boost_state MUST remain OFF inside section control!
+  for _ in range(42):
+    clock.step(0.05)
+    out = ov.update(
+      carstate=make_carstate(
+        clock, vEgo=78.0 * KPH_TO_MS, vCruise=91.0, speedLimit=80.0, blinkerLamp=DIR_LEFT,
+        vehicleNaviControlledAccessRoad=False, naviMotorway=False, vehicleNaviSectionActive=True,
+      ),
+      modeldata=make_model(),
+      radarstate=make_radar(lead_one=make_lead(status=True, dRel=47.0, vLead=78.0 * KPH_TO_MS)),
+      carrot_man=make_carrot_man(
+        nRoadLimitSpeed=80, desiredSource="hda_section", desiredSpeed=88.0, vehicleNaviSectionActive=True,
+      ),
+      lateral_active=True, long_active=True, lane_change_state="off",
+      left_side=make_side(), right_side=make_side(), kick_supported=True,
+    )
+    if out.request_start_dir == DIR_LEFT:
+      break
+  assert out.request_start_dir == DIR_LEFT
+
+  clock.step(0.05)
+  out_ch = ov.update(
+    carstate=make_carstate(
+      clock, vEgo=80.0 * KPH_TO_MS, vCruise=91.0, speedLimit=80.0, blinkerLamp=DIR_LEFT,
+      vehicleNaviControlledAccessRoad=False, naviMotorway=False, vehicleNaviSectionActive=True,
+    ),
+    modeldata=make_model(y_left=-0.9, y_right=2.6, lc_state="laneChangeStarting"),
+    radarstate=make_radar(lead_one=make_lead(status=True, dRel=47.0, vLead=78.0 * KPH_TO_MS)),
+    carrot_man=make_carrot_man(
+      nRoadLimitSpeed=80, desiredSource="hda_section", desiredSpeed=88.0, vehicleNaviSectionActive=True,
+    ),
+    lateral_active=True, long_active=True, lane_change_state="laneChangeStarting",
+    left_side=make_side(), right_side=make_side(), kick_supported=True,
+  )
+  assert out_ch.phase == PHASE_CHANGING_LEFT
+  assert out_ch.boost_state == SIGNAL_STATE_OFF
+
+  # 2) Section control target speed only +4 kph over lead (82 vs 78) -> must NOT overtake
+  clock2, _, _, ov2, _ = build_system(mode=2, boost_kph=14, kick=True)
+  for _ in range(180):
+    clock2.step(0.05)
+    out2 = ov2.update(
+      carstate=make_carstate(
+        clock2, vEgo=78.0 * KPH_TO_MS, vCruise=91.0, speedLimit=80.0,
+        vehicleNaviControlledAccessRoad=False, naviMotorway=False, vehicleNaviSectionActive=True,
+      ),
+      modeldata=make_model(),
+      radarstate=make_radar(lead_one=make_lead(status=True, dRel=47.0, vLead=78.0 * KPH_TO_MS)),
+      carrot_man=make_carrot_man(
+        nRoadLimitSpeed=80, desiredSource="hda_section", desiredSpeed=82.0, vehicleNaviSectionActive=True,
+      ),
+      lateral_active=True, long_active=True, lane_change_state="off",
+      left_side=make_side(), right_side=make_side(), kick_supported=True,
+    )
+  assert out2.phase == PHASE_IDLE
+  assert out2.reason == "lead_slow_confirming"
+
+  # 3) Section control actively decelerating ego (desiredSpeed=75 < vEgo=78 - 1) -> must block
+  clock3, _, _, ov3, _ = build_system(mode=2, boost_kph=14, kick=True)
+  for _ in range(120):
+    clock3.step(0.05)
+    out3 = ov3.update(
+      carstate=make_carstate(
+        clock3, vEgo=78.0 * KPH_TO_MS, vCruise=91.0, speedLimit=80.0,
+        vehicleNaviControlledAccessRoad=False, naviMotorway=False, vehicleNaviSectionActive=True,
+      ),
+      modeldata=make_model(),
+      radarstate=make_radar(lead_one=make_lead(status=True, dRel=47.0, vLead=65.0 * KPH_TO_MS)),
+      carrot_man=make_carrot_man(
+        nRoadLimitSpeed=80, desiredSource="hda_section", desiredSpeed=75.0, vehicleNaviSectionActive=True,
+      ),
+      lateral_active=True, long_active=True, lane_change_state="off",
+      left_side=make_side(), right_side=make_side(), kick_supported=True,
+    )
+  assert out3.phase == PHASE_IDLE
+  assert out3.reason == "road_env:carrot_decel:hda_section"
+
+
+def test_lead_shifting_left_curve_compensated_left_and_right_curves():
+  """Curve-compensated lead_shifting_left: no FP on left curves, detects real left shift on right curves."""
+  def make_curved_model(path_y_at_50m: float):
+    md = make_model()
+    xs = [0.0, 25.0, 50.0, 100.0]
+    ys = [0.0, path_y_at_50m * 0.25, path_y_at_50m, path_y_at_50m * 4.0]
+    md.position = SimpleNamespace(x=xs, y=ys)
+    return md
+
+  # 1) Gentle LEFT curve (path_y_right = -2.0 m at 50 m): lead centered in lane (yRel = +1.95 m, raw vLat = +0.45 m/s) -> MUST allow overtake
+  clock, _, _, ov, _ = build_system(mode=1, kick=True)
+  out = None
+  for _ in range(70):
+    clock.step(0.05)
+    out = ov.update(
+      carstate=make_carstate(clock, vEgo=80.0 * KPH_TO_MS, vCruise=100.0),
+      modeldata=make_curved_model(-2.0),
+      radarstate=make_radar(lead_one=make_lead(status=True, dRel=50.0, vLead=78.0 * KPH_TO_MS, yRel=1.95, vLat=0.45)),
+      carrot_man=make_carrot_man(),
+      lateral_active=True, long_active=True, lane_change_state="off",
+      left_side=make_side(), right_side=make_side(), kick_supported=True,
+    )
+    if out.phase == PHASE_PREBLINK_LEFT:
+      break
+  assert out is not None and out.phase == PHASE_PREBLINK_LEFT
+
+  # 2) Gentle RIGHT curve (path_y_right = +2.0 m at 50 m): lead centered in lane (yRel = -2.0 m) -> MUST allow overtake
+  clock2, _, _, ov2, _ = build_system(mode=1, kick=True)
+  out2 = None
+  for _ in range(70):
+    clock2.step(0.05)
+    out2 = ov2.update(
+      carstate=make_carstate(clock2, vEgo=80.0 * KPH_TO_MS, vCruise=100.0),
+      modeldata=make_curved_model(+2.0),
+      radarstate=make_radar(lead_one=make_lead(status=True, dRel=50.0, vLead=78.0 * KPH_TO_MS, yRel=-2.0, vLat=-0.30)),
+      carrot_man=make_carrot_man(),
+      lateral_active=True, long_active=True, lane_change_state="off",
+      left_side=make_side(), right_side=make_side(), kick_supported=True,
+    )
+    if out2.phase == PHASE_PREBLINK_LEFT:
+      break
+  assert out2 is not None and out2.phase == PHASE_PREBLINK_LEFT
+
+  # 3) Gentle RIGHT curve (path_y_right = +2.0 m at 50 m): lead ACTUALLY shifting LEFT (+1.0 m from center -> raw yRel = -1.0 m) -> MUST block!
+  clock3, _, _, ov3, _ = build_system(mode=1, kick=True)
+  for _ in range(70):
+    clock3.step(0.05)
+    out3 = ov3.update(
+      carstate=make_carstate(clock3, vEgo=80.0 * KPH_TO_MS, vCruise=100.0),
+      modeldata=make_curved_model(+2.0),
+      radarstate=make_radar(lead_one=make_lead(status=True, dRel=50.0, vLead=78.0 * KPH_TO_MS, yRel=-1.0, vLat=0.0)),
+      carrot_man=make_carrot_man(),
+      lateral_active=True, long_active=True, lane_change_state="off",
+      left_side=make_side(), right_side=make_side(), kick_supported=True,
+    )
+  assert out3.phase == PHASE_IDLE
+  assert out3.reason == "lead_shifting_left"
+
+
+def test_blink_policy_no_nav_arming_deadlock_fixed_and_stock_nav_cancel_preserved():
+  """Policy stays armed when OvertakeV2Mode>0 without nav guidance even when local_observation=False, while cancelled stock nav holds drop immediately."""
+  from pathlib import Path
+  import sys
+  repo = Path(__file__).resolve().parents[1]
+  jetlink_dir = str(repo / "tools" / "jetlink")
+  if jetlink_dir not in sys.path:
+    sys.path.insert(0, jetlink_dir)
+  from openpilot.selfdrive.controls.lib.overtake_signal import resolve_overtake_v2_blink
+  from blink_policy import Policy
+
+  # 1) No-nav IDLE (local_observation=False, auto_valid=False, ov_mode_enabled=True, has_hold=False) -> Policy stays armed!
+  policy = Policy()
+  for i in range(5):
+    t = 100.0 + i * 0.05
+    auto_i, pv_i = resolve_overtake_v2_blink(
+      auto=None, ov_lane_active=False, lane=None,
+      auto_valid_base=True, auto_valid=False,
+      local_observation=False, auto_paused=False, ok=True, model_fresh=True,
+      ov_mode_enabled=True, has_hold=(policy.hold is not None),
+    )
+    _, hold = policy.update(t, 2, True, [], 25.0, 0.0, "drive", False, automatic=auto_i, auto_valid=pv_i)
+    assert hold is None
+  assert policy.auto_armed is True and policy.suppressed is False
+
+  # Next tick: OvertakeV2 starts PREBLINK_LEFT -> Policy immediately fires hold!
+  auto_ov, pv_ov = resolve_overtake_v2_blink(
+    auto=None, ov_lane_active=True, lane="left",
+    auto_valid_base=True, auto_valid=False,
+    local_observation=False, auto_paused=False, ok=True, model_fresh=True,
+    ov_mode_enabled=True, has_hold=(policy.hold is not None),
+  )
+  _, hold_ov = policy.update(100.30, 2, True, [], 25.0, 0.0, "drive", False, automatic=auto_ov, auto_valid=pv_ov)
+  assert hold_ov is not None and hold_ov["direction"] == "left" and hold_ov["source"] == "lane"
+
+  # 2) Active stock nav hold (has_hold=True, ov_lane_active=False) when nav cancels (auto_valid=False) -> MUST drop hold immediately!
+  _, pv_cancel = resolve_overtake_v2_blink(
+    auto=None, ov_lane_active=False, lane=None,
+    auto_valid_base=True, auto_valid=False,
+    local_observation=False, auto_paused=False, ok=True, model_fresh=True,
+    ov_mode_enabled=True, has_hold=True,
+  )
+  assert pv_cancel is False
+
+  # 3) F16 ALL-OFF: ov_mode_enabled=False -> identical to stock (policy_valid=False)
+  auto0, pv0 = resolve_overtake_v2_blink(
+    auto=None, ov_lane_active=False, lane=None,
+    auto_valid_base=True, auto_valid=False,
+    local_observation=False, auto_paused=False, ok=True, model_fresh=True,
+    ov_mode_enabled=False, has_hold=False,
+  )
+  assert auto0 is None and pv0 is False
+
+
+def test_desire_log_records_overtake_v2_reason_only_when_enabled_and_empty():
+  """apply_to_desire_helper logs OV2:<phase>:<reason> into empty desireLog only when mode > 0 (F16 OFF untouched)."""
+  class FakeState:
+    off = "off"
+    preLaneChange = "preLaneChange"
+    laneChangeStarting = "laneChangeStarting"
+    laneChangeFinishing = "laneChangeFinishing"
+
+  class FakeDir:
+    none = "none"
+    left = "left"
+    right = "right"
+
+  # 1) Mode == 0 (F16): desireLog untouched
+  clock0, _, _, ov0, _ = build_system(mode=0, kick=True)
+  dh0 = SimpleNamespace(
+    lane_change_state="off", lane_change_direction="none", maneuver_type="none",
+    lane_change_ll_prob=1.0, left=make_side(), right=make_side(),
+    carrot_lane_change_count=0, turn_direction="none", laneChangeNeedTorque=0,
+    kick_supported=True, desireLog="",
+  )
+  ov0.apply_to_desire_helper(
+    dh0, make_carstate(clock0), make_model(), make_radar(), make_carrot_man(),
+    lateral_active=True, long_active=True, driver_st=0, physical_stalk_press=0,
+    atc_enabled=False, driver_enabled=False, below_lane_change_speed=False,
+    lane_change_state_cls=FakeState, lane_change_dir_cls=FakeDir,
+  )
+  assert dh0.desireLog == ""
+
+  # 2) Mode == 2 & empty desireLog -> populated with OV2:<phase>:<reason>
+  clock2, _, _, ov2, _ = build_system(mode=2, kick=True)
+  dh2 = SimpleNamespace(
+    lane_change_state="off", lane_change_direction="none", maneuver_type="none",
+    lane_change_ll_prob=1.0, left=make_side(), right=make_side(),
+    carrot_lane_change_count=0, turn_direction="none", laneChangeNeedTorque=0,
+    kick_supported=True, desireLog="",
+  )
+  ov2.apply_to_desire_helper(
+    dh2, make_carstate(clock2), make_model(), make_radar(), make_carrot_man(),
+    lateral_active=True, long_active=True, driver_st=0, physical_stalk_press=0,
+    atc_enabled=False, driver_enabled=False, below_lane_change_speed=False,
+    lane_change_state_cls=FakeState, lane_change_dir_cls=FakeDir,
+  )
+  assert dh2.desireLog.startswith("OV2:IDLE:")
+
+  # 3) Mode == 2 & existing desireLog -> preserved, NOT overwritten
+  dh2.desireLog = "TRAILER:MANEUVER_BLOCKED"
+  clock2.step(0.05)
+  ov2.apply_to_desire_helper(
+    dh2, make_carstate(clock2), make_model(), make_radar(), make_carrot_man(),
+    lateral_active=True, long_active=True, driver_st=0, physical_stalk_press=0,
+    atc_enabled=False, driver_enabled=False, below_lane_change_speed=False,
+    lane_change_state_cls=FakeState, lane_change_dir_cls=FakeDir,
+  )
+  assert dh2.desireLog == "TRAILER:MANEUVER_BLOCKED"

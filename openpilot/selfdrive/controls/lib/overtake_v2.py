@@ -183,8 +183,13 @@ LEAD_PREEMPT_EGO_DIFF_MS = 3.0 * KPH_TO_MS
 LEAD_PREEMPT_CRUISE_DIFF_MS = 10.0 * KPH_TO_MS
 PREBLINK_LEAD_RECOVER_S = 0.5
 GATE_LEAD_MISSING_MAX_S = 0.35
-LEAD_LEFT_DRIFT_Y_M = 0.60
+LEAD_LEFT_DRIFT_Y_M = 0.85
+LEAD_LEFT_DRIFT_COMB_Y_M = 0.40
 LEAD_LEFT_DRIFT_VLAT_MS = 0.35
+LEAD_VLAT_EMA_ALPHA = 0.25
+LEAD_TRACK_JUMP_M = 5.0
+STRAIGHT_PATH_Y_MAX_M = 0.30
+SECTION_ACTIVE_DECEL_MARGIN_KPH = 1.0
 
 # Abort & crossed_boundary (K8 half-width = 0.94 m)
 ABORT_MAX_TIME_S = 1.0
@@ -244,6 +249,8 @@ REAL_DECEL_SOURCES = frozenset((
   "school", "hda_curve", "hda_ramp", "vturn", "atc", "hda_atc", "atc2",
   "police", "waze", "route",
 ))
+SECTION_DECEL_SOURCES = frozenset(("section", "hda_section"))
+NON_SECTION_DECEL_SOURCES = REAL_DECEL_SOURCES - SECTION_DECEL_SOURCES
 SPEED_CAM_SDI_TYPES = frozenset((0, 1, 2, 3, 4, 5, 6, 7, 8, 75, 76, 100, 101))
 TUNNEL_SDI_TYPES = frozenset((24, 65))
 TOLL_SDI_TYPE = 26
@@ -391,12 +398,18 @@ class RadarMem:
   left_stop150_s: float = 0.0
   right_stop150_s: float = 0.0
   sensors_healthy: bool = False
+  prev_lead_rel_y: float | None = None
+  prev_lead_d_rel: float = 0.0
+  lead_rel_vlat_ema: float = 0.0
 
   def reset_transient(self) -> None:
     self.lead_slow_s = 0.0
     self.lead_missing_s = 0.0
     self.lead_recovered_s = 0.0
     self.right_front_clear_s = 0.0
+    self.prev_lead_rel_y = None
+    self.prev_lead_d_rel = 0.0
+    self.lead_rel_vlat_ema = 0.0
 
 
 @dataclass
@@ -1349,6 +1362,48 @@ class OvertakeV2:
     else:
       self.radar.right_front_clear_s = 0.0
 
+    # Curve-compensated leadOne lateral offset & speed (LEFT-positive: yRel + modelV2.position.y)
+    lead_rel_y_left = 0.0
+    lead_path_y_right = 0.0
+    lead_path_valid = False
+    if lead_one_status:
+      d_rel_now = finite_float(getattr(lead_one, "dRel", 0.0), 0.0)
+      y_rel_now = finite_float(getattr(lead_one, "yRel", 0.0), 0.0)
+      lead_path_y_right, lead_path_valid = self._interp_path_y(modeldata, d_rel_now)
+      lead_rel_y_left = y_rel_now + (lead_path_y_right if lead_path_valid else 0.0)
+      if (
+        self.radar.prev_lead_rel_y is not None
+        and 0.02 <= dt <= 0.25
+        and abs(d_rel_now - self.radar.prev_lead_d_rel) <= LEAD_TRACK_JUMP_M
+      ):
+        raw_rel_vlat = clip_float((lead_rel_y_left - self.radar.prev_lead_rel_y) / dt, -5.0, 5.0)
+        self.radar.lead_rel_vlat_ema = (
+          LEAD_VLAT_EMA_ALPHA * raw_rel_vlat + (1.0 - LEAD_VLAT_EMA_ALPHA) * self.radar.lead_rel_vlat_ema
+        )
+      else:
+        self.radar.lead_rel_vlat_ema = 0.0
+      self.radar.prev_lead_rel_y = lead_rel_y_left
+      self.radar.prev_lead_d_rel = d_rel_now
+    else:
+      self.radar.prev_lead_rel_y = None
+      self.radar.prev_lead_d_rel = 0.0
+      self.radar.lead_rel_vlat_ema = 0.0
+
+    # Section-control detection (Option A1: allow lane-change overtake within section target, keep boost OFF)
+    in_section_control = bool(getattr(carstate, "vehicleNaviSectionActive", False)) or (
+      carrot_man is not None and (
+        _opt_int(carrot_man, "xSpdType", -1) == 4
+        or bool(getattr(carrot_man, "vehicleNaviSectionActive", False))
+      )
+    )
+    eff_cruise_kph = base_v_cruise_kph
+    if carrot_man is not None:
+      cm_src = str(getattr(carrot_man, "desiredSource", "") or "")
+      cm_spd = finite_float(getattr(carrot_man, "desiredSpeed", 250.0), 250.0)
+      if cm_src in SECTION_DECEL_SOURCES and 0.0 < cm_spd < 200.0:
+        eff_cruise_kph = min(eff_cruise_kph, cm_spd)
+    eff_cruise_ms = eff_cruise_kph * KPH_TO_MS
+
     # Road environment check (used by lead_slow timer reset rule & overtake/return gates)
     road_env_ok, road_env_reason = self._road_env_ok(
       now=now,
@@ -1357,15 +1412,16 @@ class OvertakeV2:
       is_highway=is_highway,
       road_limit_kph=road_limit_kph,
       base_v_cruise_kph=base_v_cruise_kph,
+      v_ego_kph=v_ego_ms * MS_TO_KPH,
       traffic_red=traffic_red,
     )
 
-    # lead_slow & preblink lead recovery tracking
+    # lead_slow & preblink lead recovery tracking (uses section-capped eff_cruise_ms inside section control)
     if not road_env_ok:
       self.radar.lead_slow_s = 0.0
     elif lead_one_status:
       lead_v = finite_float(getattr(lead_one, "vLead", v_ego_ms), v_ego_ms)
-      if lead_v <= (base_v_cruise_ms - LEAD_SLOW_MARGIN_MS):
+      if lead_v <= (eff_cruise_ms - LEAD_SLOW_MARGIN_MS):
         self.radar.lead_slow_s = min(30.0, self.radar.lead_slow_s + dt)
       else:
         self.radar.lead_slow_s = 0.0
@@ -1375,7 +1431,7 @@ class OvertakeV2:
     if lead_one_status:
       self.radar.lead_missing_s = 0.0
       lead_v = finite_float(getattr(lead_one, "vLead", v_ego_ms), v_ego_ms)
-      if lead_v >= (base_v_cruise_ms - LEAD_RECOVER_MARGIN_MS):
+      if lead_v >= (eff_cruise_ms - LEAD_RECOVER_MARGIN_MS):
         self.radar.lead_recovered_s = min(10.0, self.radar.lead_recovered_s + dt)
       else:
         self.radar.lead_recovered_s = 0.0
@@ -1388,6 +1444,11 @@ class OvertakeV2:
       "v_ego_ms": v_ego_ms,
       "base_v_cruise_kph": base_v_cruise_kph,
       "base_v_cruise_ms": base_v_cruise_ms,
+      "eff_cruise_ms": eff_cruise_ms,
+      "in_section_control": in_section_control,
+      "lead_rel_y_left": lead_rel_y_left,
+      "lead_path_y_right": lead_path_y_right,
+      "lead_path_valid": lead_path_valid,
       "is_highway": is_highway,
       "road_limit_kph": road_limit_kph,
       "traffic_red": traffic_red,
@@ -1457,8 +1518,8 @@ class OvertakeV2:
             if d_toward >= BOUNDARY_TOWARD_MAX_M or dist_to_target <= BOUNDARY_LINE_DIST_MIN_M:
               self.state.crossed_boundary = True
           self.preblink.reset()
-          # Boost starts on LEFT only if already crossed boundary & road env valid, or COAST on RIGHT
-          if is_left and self.state.crossed_boundary and self.boost_kph > 0.0 and mem["road_env_ok"] and not mem["route_fork_2km"]:
+          # Boost starts on LEFT only if already crossed boundary, road env valid, and NOT in section control
+          if is_left and self.state.crossed_boundary and self.boost_kph > 0.0 and mem["road_env_ok"] and not mem["route_fork_2km"] and not mem["in_section_control"]:
             self._start_boost_session(now)
           elif not is_left and self.state.boost_state == SIGNAL_STATE_ACTIVE:
             self._enter_boost_coast(now)
@@ -1609,8 +1670,8 @@ class OvertakeV2:
             self.state.return_pending_mono = now
           else:
             self.state.return_pending = False
-          # If boost hasn't started yet (fast LC), start now if boost enabled & road env still valid
-          if self.boost_kph > 0.0 and self.state.boost_state == SIGNAL_STATE_OFF and mem["road_env_ok"] and not mem["route_fork_2km"]:
+          # If boost hasn't started yet (fast LC), start now if boost enabled, road env valid, and NOT in section control
+          if self.boost_kph > 0.0 and self.state.boost_state == SIGNAL_STATE_OFF and mem["road_env_ok"] and not mem["route_fork_2km"] and not mem["in_section_control"]:
             self._start_boost_session(now)
           return OvertakeOutput(
             active=True,
@@ -1658,10 +1719,14 @@ class OvertakeV2:
             self.state.crossed_boundary = True
           self.state.change_prev_center_y = mem["center_y"]
 
-      # Start boost on LEFT overtake once car actually commits across boundary
-      if is_left and self.state.crossed_boundary and not was_crossed and self.boost_kph > 0.0 and mem["road_env_ok"] and not mem["route_fork_2km"]:
+      # Start boost on LEFT overtake once car actually commits across boundary (never inside section control)
+      if is_left and self.state.crossed_boundary and not was_crossed and self.boost_kph > 0.0 and mem["road_env_ok"] and not mem["route_fork_2km"] and not mem["in_section_control"]:
         self._start_boost_session(now)
-      if self.state.boost_state == SIGNAL_STATE_ACTIVE:
+      if self.state.boost_state != SIGNAL_STATE_OFF and mem["in_section_control"]:
+        self.state.boost_state = SIGNAL_STATE_OFF
+        self.state.boost_coast_start_mono = 0.0
+        self.state.boost_continuous_start_mono = 0.0
+      elif self.state.boost_state == SIGNAL_STATE_ACTIVE:
         if not mem["road_env_ok"]:
           if str(mem["road_env_reason"]) in HARD_ROAD_ENV_CANCEL_REASONS:
             self.state.boost_state = SIGNAL_STATE_OFF
@@ -1821,7 +1886,11 @@ class OvertakeV2:
       self._set_cooldown(now, COOLDOWN_COMPLETE_S)
       return OvertakeOutput(boost_state=self.state.boost_state, reason="overtake_session_timeout")
 
-    # 2c) Road environment loss / 2 km fork / lane drop cancels active boost (both RightReturn ON and OFF)
+    # 2c) Road environment loss / section control / 2 km fork / lane drop cancels active boost
+    if mem["in_section_control"] and self.state.boost_state != SIGNAL_STATE_OFF:
+      self.state.boost_state = SIGNAL_STATE_OFF
+      self.state.boost_coast_start_mono = 0.0
+      self.state.boost_continuous_start_mono = 0.0
     env_ok = bool(mem["road_env_ok"])
     env_reason = str(mem["road_env_reason"])
     if not env_ok:
@@ -2003,10 +2072,20 @@ class OvertakeV2:
     if self.radar.lead_accel.active:
       return OvertakeOutput(reason="lead_accelerating")
 
-    # Simultaneous overtake block (leadOne shifting left: +yRel / +vLat is LEFT)
+    # Simultaneous overtake block (curve-compensated lane-relative offset & lateral velocity; + is LEFT)
     lead_y = finite_float(getattr(lead_one, "yRel", 0.0), 0.0)
     lead_vlat = finite_float(getattr(lead_one, "vLat", 0.0), 0.0)
-    if lead_y > LEAD_LEFT_DRIFT_Y_M or lead_vlat > LEAD_LEFT_DRIFT_VLAT_MS:
+    if mem["lead_path_valid"]:
+      rel_y_left = mem["lead_rel_y_left"]
+      straight_road = abs(mem["lead_path_y_right"]) < STRAIGHT_PATH_Y_MAX_M
+      eff_rel_vlat = max(self.radar.lead_rel_vlat_ema, lead_vlat) if straight_road else self.radar.lead_rel_vlat_ema
+      if (
+        rel_y_left > LEAD_LEFT_DRIFT_Y_M
+        or (rel_y_left > LEAD_LEFT_DRIFT_COMB_Y_M and eff_rel_vlat > LEAD_LEFT_DRIFT_VLAT_MS)
+        or (straight_road and lead_vlat > LEAD_LEFT_DRIFT_VLAT_MS)
+      ):
+        return OvertakeOutput(reason="lead_shifting_left")
+    elif lead_y > LEAD_LEFT_DRIFT_Y_M or lead_vlat > LEAD_LEFT_DRIFT_VLAT_MS:
       return OvertakeOutput(reason="lead_shifting_left")
 
     # Congestion block: BOTH ego AND leadLeft (< 100 m) below 65% of base_v_cruise
@@ -2374,6 +2453,40 @@ class OvertakeV2:
         else:
           self.road.right_edge_hold_until = max(self.road.right_edge_hold_until, now + EDGE_HOLD_S)
 
+  @staticmethod
+  def _interp_path_y(modeldata: Any, d_rel: float) -> tuple[float, bool]:
+    """Interpolate modelV2.position.y [m, RIGHT-positive] at forward distance d_rel [m]."""
+    pos = getattr(modeldata, "position", None)
+    if pos is None:
+      return 0.0, False
+    px = list(getattr(pos, "x", ()))
+    py = list(getattr(pos, "y", ()))
+    if len(px) < 2 or len(px) != len(py):
+      return 0.0, False
+    d = finite_float(d_rel, 0.0)
+    x0 = finite_float(px[0], math.nan)
+    y0 = finite_float(py[0], math.nan)
+    if not (math.isfinite(x0) and math.isfinite(y0)):
+      return 0.0, False
+    if d <= x0:
+      return y0, True
+    for j in range(len(px) - 1):
+      xa = finite_float(px[j], math.nan)
+      xb = finite_float(px[j + 1], math.nan)
+      if not (math.isfinite(xa) and math.isfinite(xb)):
+        return 0.0, False
+      if xa <= d <= xb:
+        ya = finite_float(py[j], math.nan)
+        yb = finite_float(py[j + 1], math.nan)
+        if not (math.isfinite(ya) and math.isfinite(yb)):
+          return 0.0, False
+        span = xb - xa
+        if span <= 1e-6:
+          return ya, True
+        return ya + ((d - xa) / span) * (yb - ya), True
+    ylast = finite_float(py[-1], math.nan)
+    return (ylast, True) if math.isfinite(ylast) else (0.0, False)
+
   def _extract_lane_center(self, modeldata: Any) -> tuple[float, float, float, bool]:
     lines = list(getattr(modeldata, "laneLines", ()))
     probs = list(getattr(modeldata, "laneLineProbs", ()))
@@ -2497,6 +2610,7 @@ class OvertakeV2:
     is_highway: bool,
     road_limit_kph: float,
     base_v_cruise_kph: float,
+    v_ego_kph: float = 0.0,
     traffic_red: bool,
   ) -> tuple[bool, str]:
     # Mode 1: highway/expressway only. Mode 2: highway OR confirmed >= 70 kph national road
@@ -2524,8 +2638,6 @@ class OvertakeV2:
     bump_d = finite_float(getattr(carstate, "speedBumpDistance", 0.0), 0.0)
     if 0.0 < bump_d <= SPEED_BUMP_BLOCK_DIST_M:
       return False, "speed_bump"
-    if bool(getattr(carstate, "vehicleNaviSectionActive", False)):
-      return False, "section_control"
     if self.road.toll_near_seen or self.road.toll_post_remain_m > 0.0:
       return False, "tollgate"
     if now < self.road.tbt_dropout_hold_until:
@@ -2550,15 +2662,15 @@ class OvertakeV2:
         return False, "sdi_bump"
       if x_spd_type == 20 and x_spd_dist > 0.0:
         return False, "sdi_school_zone"
-      if x_spd_type == 4 or bool(getattr(carrot_man, "vehicleNaviSectionActive", False)):
-        return False, "sdi_section_control"
       if x_spd_type in SPEED_CAM_SDI_TYPES and 0.0 < x_spd_dist <= SPEED_CAM_BLOCK_DIST_M:
         return False, "speed_camera_450m"
 
-      # Real deceleration advisory check (excluding plain 'road' limit clamp!)
+      # Real deceleration advisory check (excluding plain 'road' limit clamp; section allows non-braking overtake)
       desired_spd = finite_float(getattr(carrot_man, "desiredSpeed", 250.0), 250.0)
       desired_src = str(getattr(carrot_man, "desiredSource", "") or "")
-      if desired_src in REAL_DECEL_SOURCES and desired_spd < (base_v_cruise_kph - 0.5):
+      if desired_src in NON_SECTION_DECEL_SOURCES and desired_spd < (base_v_cruise_kph - 0.5):
+        return False, f"carrot_decel:{desired_src}"
+      if desired_src in SECTION_DECEL_SOURCES and desired_spd < (v_ego_kph - SECTION_ACTIVE_DECEL_MARGIN_KPH):
         return False, f"carrot_decel:{desired_src}"
 
       v_turn = abs(finite_float(getattr(carrot_man, "vTurnSpeed", 250.0), 250.0))
@@ -2730,6 +2842,8 @@ class OvertakeV2:
       dh.lane_change_state = lane_change_state_cls.laneChangeStarting
       dh.lane_change_direction = lane_change_dir_cls.left if out.request_start_dir == DIR_LEFT else lane_change_dir_cls.right
       dh.lane_change_ll_prob = 1.0
+    if self.mode > 0 and hasattr(dh, "desireLog") and not dh.desireLog:
+      dh.desireLog = f"OV2:{out.phase}:{out.reason}"
     if out.auto_turn_signal_dir == DIR_LEFT:
       return lane_change_dir_cls.left
     if out.auto_turn_signal_dir == DIR_RIGHT:

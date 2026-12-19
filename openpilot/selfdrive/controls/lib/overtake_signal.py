@@ -324,13 +324,16 @@ def resolve_overtake_v2_blink(
   auto_paused: bool,
   ok: bool,
   model_fresh: bool,
+  ov_mode_enabled: bool = False,
+  has_hold: bool = False,
 ) -> tuple[Any, bool]:
   """Pure blink_source decision helper: promote OvertakeV2 lane blinker when no nav guidance is active."""
   next_auto = ("lane", lane) if (auto is None and ov_lane_active and auto_valid_base and lane in ("left", "right")) else auto
+  use_ov_base = ov_lane_active or (ov_mode_enabled and next_auto is None and not has_hold)
   policy_valid = (
     (not auto_paused and ok and model_fresh)
     if local_observation
-    else (auto_valid_base if ov_lane_active else auto_valid)
+    else (auto_valid_base if use_ov_base else auto_valid)
   )
   return next_auto, policy_valid
 

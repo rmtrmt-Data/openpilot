@@ -291,7 +291,7 @@ def main(fd, ble=False, kick=False):
       if advance is not None:
         auto = advance
     local_observation = (auto is not None and auto[0] == 'observation') or (auto is None and (policy.hold is None or policy.hold['source'] == 'observation'))
-    _, policy_valid = resolve_overtake_v2_blink(auto=auto, ov_lane_active=ov_lane_active, lane=lane, auto_valid_base=auto_valid_base, auto_valid=auto_valid, local_observation=local_observation, auto_paused=auto_paused, ok=ok, model_fresh=model_fresh)
+    _, policy_valid = resolve_overtake_v2_blink(auto=auto, ov_lane_active=ov_lane_active, lane=lane, auto_valid_base=auto_valid_base, auto_valid=auto_valid, local_observation=local_observation, auto_paused=auto_paused, ok=ok, model_fresh=model_fresh, ov_mode_enabled=(params.get_int('OvertakeV2Mode') > 0), has_hold=(policy.hold is not None))
     commands, hold = policy.update(now, mode, ok, commands, cs.vEgo, cs.steeringAngleDeg,
                                   str(cs.gearShifter), remote, auto, policy_valid)
     if voice.bind(hold):
