@@ -27,18 +27,7 @@ from openpilot.selfdrive.controls.lib.desire_lib.boundary_lane import adjacent_l
 from openpilot.selfdrive.controls.lib.desire_lib.city_lane_signal import city_signal_direction
 from openpilot.selfdrive.controls.lib.desire_lib.constants import LANE_CHANGE_SPEED_MIN
 
-try:
-  from openpilot.selfdrive.controls.lib.overtake_signal import (
-    OvertakeSignalReader as _OvertakeSignalReader,
-    overtake_v2_lane_active,
-    resolve_overtake_v2_blink,
-  )
-except Exception:
-  _OvertakeSignalReader = None
-  def overtake_v2_lane_active(*_args, **_kwargs):
-    return False
-  def resolve_overtake_v2_blink(*, auto, auto_valid, local_observation, auto_paused, ok, model_fresh, **_kwargs):
-    return auto, ((not auto_paused and ok and model_fresh) if local_observation else auto_valid)
+from openpilot.selfdrive.controls.lib.overtake_signal import OvertakeBlinkHook
 
 
 def vehicle_ready(sm, now):
@@ -136,8 +125,7 @@ def main(fd, ble=False, kick=False):
   display = Publisher()
   feedback, activated_id = {}, None
   observation_feedback, tap_echo = ObservationFeedback(), TapEcho()
-  ov_signal_reader = _OvertakeSignalReader() if _OvertakeSignalReader is not None else None
-  prev_ov_lane = None
+  ov_blink = OvertakeBlinkHook(params)
   release_until = 0.
   def record_ownership(value):
     previous = read_json(RUNTIME/'boundary-indicator.json', {})
@@ -191,15 +179,11 @@ def main(fd, ble=False, kick=False):
     # control state here too so an outstanding stock request cannot renew an indicator.
     nav_allowed = auto_fresh and navigation_allowed(sm['carrotMan'], cs, ok and sm['carControl'].longActive)
     auto = None
-    lane = None
-    ov_lane_active = False
     if auto_fresh:
       meta, ss = sm['modelV2'].meta, sm['selfdriveState']
       position, target = turn_observations(sm, now)
       lane = (str(meta.autoTurnSignal) if meta.autoTurnSignalLaneChange and sm['carControl'].latActive and
               not getattr(meta, 'cityLaneSignalRequestMonoTime', 0) else None)
-      ov_lane_active = overtake_v2_lane_active(params, ov_signal_reader, lane, now, prev_ov_lane)
-      prev_ov_lane = lane if ov_lane_active else None
       auto = automatic.update(now, mode, auto_valid and nav_allowed,
                               ss.atcTurnStartMonoTime / 1e9, str(ss.atcTurnDirection), sm['carrotMan'].atcType,
                               str(meta.desire), lane,
@@ -207,9 +191,8 @@ def main(fd, ble=False, kick=False):
                               distance=sm['carrotMan'].xDistToTurn, position=position, target=target,
                               travel=travelled, use_travel=True,
                               pressed=getattr(cs, 'steeringPressed', False), torque=getattr(cs, 'steeringTorque', 0.))
-      auto, _ = resolve_overtake_v2_blink(auto=auto, ov_lane_active=ov_lane_active, lane=lane, auto_valid_base=auto_valid_base, auto_valid=auto_valid, local_observation=False, auto_paused=auto_paused, ok=ok, model_fresh=True)
+      auto = ov_blink.promote_auto(auto, lane, now, auto_valid_base)
     else:
-      prev_ov_lane = None
       automatic.update(now, mode, False, 0., 'none', '', 'none', use_travel=True)
     # The ATC add-on lights the real right indicator. Its CAN feedback goes through the
     # unchanged driver-blinker lane-change path; no LANECHANGE command is sent.
@@ -291,7 +274,7 @@ def main(fd, ble=False, kick=False):
       if advance is not None:
         auto = advance
     local_observation = (auto is not None and auto[0] == 'observation') or (auto is None and (policy.hold is None or policy.hold['source'] == 'observation'))
-    _, policy_valid = resolve_overtake_v2_blink(auto=auto, ov_lane_active=ov_lane_active, lane=lane, auto_valid_base=auto_valid_base, auto_valid=auto_valid, local_observation=local_observation, auto_paused=auto_paused, ok=ok, model_fresh=model_fresh, ov_mode_enabled=(params.get_int('OvertakeV2Mode') > 0), has_hold=(policy.hold is not None))
+    policy_valid = ov_blink.resolve_policy_valid(now, auto=auto, auto_valid_base=auto_valid_base, auto_valid=auto_valid, local_observation=local_observation, auto_paused=auto_paused, ok=ok, model_fresh=model_fresh, has_hold=(policy.hold is not None))
     commands, hold = policy.update(now, mode, ok, commands, cs.vEgo, cs.steeringAngleDeg,
                                   str(cs.gearShifter), remote, auto, policy_valid)
     if voice.bind(hold):

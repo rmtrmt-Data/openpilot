@@ -2672,18 +2672,19 @@ def test_blink_source_allows_overtake_v2_without_nav_guidance_and_keeps_f16_stoc
   jetlink_dir = str(repo / "tools" / "jetlink")
   if jetlink_dir not in sys.path:
     sys.path.insert(0, jetlink_dir)
-  from openpilot.selfdrive.controls.lib.overtake_signal import overtake_v2_lane_active, resolve_overtake_v2_blink
+  from openpilot.selfdrive.controls.lib.overtake_signal import OvertakeBlinkHook, overtake_v2_lane_active, resolve_overtake_v2_blink
   from blink_policy import Policy
 
-  # 0) AST wiring guard: verify tools/jetlink/blink_source.py actually calls BOTH overtake_v2_lane_active and resolve_overtake_v2_blink!
+  # 0) AST wiring guard: verify tools/jetlink/blink_source.py wires OvertakeBlinkHook cleanly (<= 10 diff lines)
   bs_src = (repo / "tools" / "jetlink" / "blink_source.py").read_text(encoding="utf-8")
   bs_tree = ast.parse(bs_src)
   bs_calls = {
     (n.func.id if isinstance(n.func, ast.Name) else (n.func.attr if isinstance(n.func, ast.Attribute) else ""))
     for n in ast.walk(bs_tree) if isinstance(n, ast.Call)
   }
-  assert "overtake_v2_lane_active" in bs_calls
-  assert "resolve_overtake_v2_blink" in bs_calls
+  assert "OvertakeBlinkHook" in bs_calls
+  assert "promote_auto" in bs_calls
+  assert "resolve_policy_valid" in bs_calls
 
   # 1) F16 ALL-OFF: OvertakeV2Mode == 0 -> overtake_v2_lane_active=False, resolve_overtake_v2_blink keeps stock (None, False)
   clock0, params0, pm0, _, _ = build_system(mode=0, boost_kph=0, kick=True)
@@ -2750,6 +2751,46 @@ def test_blink_source_allows_overtake_v2_without_nav_guidance_and_keeps_f16_stoc
   assert auto_off is None
   _, hold_off = policy.update(t + 0.10, 2, True, [], 25.0, 0.0, "drive", False, automatic=auto_off, auto_valid=pv_off)
   assert hold_off is None
+
+  # 5) OvertakeBlinkHook end-to-end: 1s cached Params + auto_fresh=False reset + F16 ALL-OFF stock identity
+  hook_reads = [0]
+
+  class CountingParams(FakeParams):
+    def get_int(self, key: str) -> int:
+      hook_reads[0] += 1
+      return super().get_int(key)
+
+  cp0 = CountingParams({"OvertakeV2Mode": 0})
+  hook0 = OvertakeBlinkHook(cp0, reader=OvertakeSignalReader(params_memory=pm0, clock=clock0.now))
+  assert hook0.promote_auto(None, "left", 10.0, True) is None
+  assert hook0.resolve_policy_valid(
+    10.0, auto=None, auto_valid_base=True, auto_valid=False,
+    local_observation=False, auto_paused=False, ok=True, model_fresh=True, has_hold=False,
+  ) is False
+  assert hook_reads[0] == 1  # cached across promote_auto + resolve_policy_valid within 1.0 s!
+
+  cp1 = CountingParams({"OvertakeV2Mode": 1})
+  hook1 = OvertakeBlinkHook(cp1, reader=OvertakeSignalReader(params_memory=pm, clock=clock.now))
+  # Active signal at t -> promoted even with navigation_cancelled (auto_valid=False)
+  ov_w = warm_up_ready(clock, ov, duration_s=3.0, kick_supported=True)
+  assert ov_w.phase == PHASE_PREBLINK_LEFT
+  t_h = clock.now()
+  hook_reads[0] = 0
+  for step in range(5):
+    ts = t_h + step * 0.05
+    a_h = hook1.promote_auto(None, "left", ts, True)
+    pv_h = hook1.resolve_policy_valid(
+      ts, auto=a_h, auto_valid_base=True, auto_valid=False,
+      local_observation=False, auto_paused=False, ok=True, model_fresh=True, has_hold=False,
+    )
+    assert a_h == ("lane", "left") and pv_h is True
+  assert hook_reads[0] == 1  # 5 ticks (0.25 s) -> only 1 Params read!
+  # auto_fresh=False tick (promote_auto skipped) -> active cleared, stock hold cancellation preserved
+  pv_stale = hook1.resolve_policy_valid(
+    t_h + 0.30, auto=None, auto_valid_base=True, auto_valid=False,
+    local_observation=False, auto_paused=False, ok=True, model_fresh=True, has_hold=True,
+  )
+  assert pv_stale is False
 
 
 def test_changing_right_safety_abort_returns_to_overtaking_not_orphaned_idle():
@@ -3641,3 +3682,514 @@ def test_desire_log_records_overtake_v2_reason_only_when_enabled_and_empty():
     lane_change_state_cls=FakeState, lane_change_dir_cls=FakeDir,
   )
   assert dh2.desireLog == "TRAILER:MANEUVER_BLOCKED"
+
+
+def test_real_k8_all_sample_rlogs_all_off_mode1_and_mode2_safety():
+  """Replay ALL 4 real 2026 KIA_K8_HEV_PE sample rlogs across Mode 0 (F16), Mode 1, and Mode 2."""
+  import os
+  from pathlib import Path
+
+  repo = Path(__file__).resolve().parents[1]
+  samples = sorted((repo / "logs" / "samples").glob("*.zst"))
+  if len(samples) < 4:
+    pytest.skip("Full 4-segment K8 sample rlog set not present on this checkout")
+  try:
+    import capnp
+    import zstandard
+  except ImportError:
+    pytest.skip("pycapnp/zstandard required for real rlog replay")
+
+  prev_cwd = os.getcwd()
+  try:
+    os.chdir(str(repo))
+    log_capnp = capnp.load(
+      "openpilot/cereal/log.capnp",
+      imports=["openpilot/cereal", "openpilot", ".", "openpilot/cereal/include", "opendbc_repo", "opendbc_repo/opendbc/car"],
+    )
+  finally:
+    os.chdir(prev_cwd)
+
+  class _ReplaySM:
+    def __init__(self):
+      self.data = {}
+      self.seen = {}
+      self.valid = {}
+      self.alive = {}
+      self.recv_time = {}
+
+    def __getitem__(self, key):
+      return self.data[key]
+
+  total_frames = 0
+  for sample in samples:
+    chunks = []
+    with open(sample, "rb") as f:
+      reader = zstandard.ZstdDecompressor().stream_reader(f, read_across_frames=True)
+      while True:
+        buf = reader.read(1 << 20)
+        if not buf:
+          break
+        chunks.append(buf)
+    raw = b"".join(chunks)
+
+    clock_box = [0.0, 0]
+    runners = {}
+    for mode_val in (0, 1, 2):
+      p = FakeParams({
+        "OvertakeV2Mode": mode_val,
+        "OvertakeV2RightReturn": 1 if mode_val else 0,
+        "OvertakeV2BoostKph": 10 if mode_val else 0,
+        "OvertakeV2BlockLane1": 0,
+        "AutoBlinkerControl": 2,
+        "CanfdBlinkerKick": 1,
+      })
+      pm = FakeParams()
+      ov = OvertakeV2(params=p, params_memory=pm, clock=lambda: clock_box[0], boottime_ns_fn=lambda: clock_box[1])
+      bo = OvertakeBoost(params=p, params_memory=pm, clock=lambda: clock_box[0])
+      runners[mode_val] = {"ov": ov, "bo": bo, "pm": pm, "phases": set(), "starts": 0, "all_off_muts": 0}
+
+    latest = {}
+    sm = _ReplaySM()
+    seg_frames = 0
+    try:
+      it = log_capnp.Event.read_multiple_bytes(raw, traversal_limit_in_words=2**63 - 1)
+    except (TypeError, OverflowError):
+      it = log_capnp.Event.read_multiple_bytes(raw)
+
+    for ev in it:
+      try:
+        which = ev.which()
+      except Exception:
+        continue
+      if which not in ("carState", "modelV2", "radarState", "carrotMan", "carControl", "selfdriveState", "controlsState", "carrotNavi"):
+        continue
+      mono_ns = int(ev.logMonoTime)
+      mono_s = mono_ns * 1e-9
+      clock_box[0] = mono_s
+      clock_box[1] = mono_ns
+      msg = getattr(ev, which)
+      latest[which] = msg
+      sm.data[which] = msg
+      sm.seen[which] = True
+      sm.valid[which] = bool(ev.valid)
+      sm.alive[which] = True
+      sm.recv_time[which] = mono_s
+
+      if which == "modelV2" and "carState" in latest and "radarState" in latest and "carrotMan" in latest:
+        seg_frames += 1
+        cs = latest["carState"]
+        rs = latest["radarState"]
+        cm = latest["carrotMan"]
+        cc = latest.get("carControl")
+        ss = latest.get("selfdriveState")
+        lat_act = bool(getattr(cc, "latActive", False)) if cc is not None else False
+        lng_act = bool(getattr(cc, "longActive", False)) if cc is not None else False
+        en = bool(getattr(ss, "enabled", False)) if ss is not None else False
+        lc_st = str(getattr(getattr(msg, "meta", None), "laneChangeState", "off"))
+
+        for mode_val, r in runners.items():
+          out = r["ov"].update(
+            carstate=cs, modeldata=msg, radarstate=rs, carrot_man=cm,
+            lateral_active=lat_act, long_active=lng_act, lane_change_state=lc_st,
+            left_side=make_side(), right_side=make_side(), enabled=en, kick_supported=True,
+          )
+          r["phases"].add(out.phase)
+          if out.request_start_dir != DIR_NONE:
+            r["starts"] += 1
+          if mode_val == 0 and (out.phase != PHASE_IDLE or out.auto_turn_signal_dir != DIR_NONE or out.request_start_dir != DIR_NONE or out.abort_lane_change):
+            r["all_off_muts"] += 1
+          if "controlsState" in latest and "selfdriveState" in latest:
+            vc_kph = float(getattr(cs, "vCruise", 0.0))
+            vc_ms = vc_kph * KPH_TO_MS
+            carrot = SimpleNamespace(v_cruise=vc_ms, xState="cruise", trafficState="off", soft_hold_active=False, prepare_control_active=False, user_stop_distance=-1.0)
+            k_out, m_out = r["bo"].apply(sm, carrot, vc_kph, vc_kph, vc_ms)
+            if mode_val == 0 and (k_out != vc_kph or m_out != vc_ms or carrot.v_cruise != vc_ms):
+              r["all_off_muts"] += 1
+
+    total_frames += seg_frames
+    assert seg_frames >= 1000, f"{sample.name}: unexpectedly short segment ({seg_frames} frames)"
+    # Mode 0 (F16): 100% stock identity, 0 IPC writes, 0 errors
+    assert runners[0]["all_off_muts"] == 0
+    assert len(runners[0]["pm"].writes) == 0
+    # Mode 1 (Highway only): 0 false triggers on these non-highway K8 segments
+    assert runners[1]["phases"] == {PHASE_IDLE}
+    assert runners[1]["starts"] == 0
+    # Mode 2 (Highway + National): never starts an unverified LC without real blinkerLamp feedback (fail-closed)
+    assert runners[2]["starts"] == 0
+    assert runners[2]["phases"] <= {PHASE_IDLE, PHASE_PREBLINK_LEFT}
+    if "--00--" in sample.name or "--06--" in sample.name:
+      assert runners[2]["phases"] == {PHASE_IDLE}
+    # Zero exceptions / circuit breaker trips across all modes
+    for mode_val in (0, 1, 2):
+      assert runners[mode_val]["ov"]._circuit_open is False
+      assert len(runners[mode_val]["ov"]._error_times) == 0
+
+  assert total_frames >= 4000
+
+
+def test_overtake_v2_and_boost_realtime_cpu_budget_1000_ticks():
+  """Comma 4 lightweight hot-loop guard: 1,000 active ticks must stay well below 20 Hz frame budget."""
+  import time
+
+  clock, _, _, ov, boost = build_system(mode=1, boost_kph=10, kick=True)
+  lead_slow = make_radar(lead_one=make_lead(status=True, dRel=40.0, vLead=75.0 * KPH_TO_MS))
+  cm = make_carrot_man()
+  md = make_model()
+  left_side = make_side()
+  right_side = make_side()
+
+  t0 = time.perf_counter()
+  for i in range(1000):
+    clock.step(0.05)
+    cs = make_carstate(clock, blinkerLamp=(DIR_LEFT if i % 10 < 5 else 0))
+    ov.update(
+      carstate=cs, modeldata=md, radarstate=lead_slow, carrot_man=cm,
+      lateral_active=True, long_active=True, lane_change_state="off",
+      left_side=left_side, right_side=right_side, enabled=True, kick_supported=True,
+    )
+    sm = make_sm(clock, cs=cs, cm=cm)
+    carrot = SimpleNamespace(
+      v_cruise=100.0 * KPH_TO_MS,
+      xState="cruise",
+      trafficState="off",
+      soft_hold_active=False,
+      prepare_control_active=False,
+      user_stop_distance=-1.0,
+    )
+    boost.apply(sm, carrot, 100.0, 100.0, 100.0 * KPH_TO_MS)
+  elapsed_ms = (time.perf_counter() - t0) * 1000.0
+  avg_ms = elapsed_ms / 1000.0
+  assert avg_ms < 2.0, f"OvertakeV2 + OvertakeBoost too slow: {avg_ms:.3f} ms/tick (budget < 2.0 ms)"
+
+
+def test_apply_to_desire_helper_with_real_int_pycapnp_enums_full_lifecycle():
+  """Repro 00000586: pycapnp int enums (TurnDirection.none==0, LaneChangeState==0..3) must work end-to-end."""
+  class IntState:
+    off = 0
+    preLaneChange = 1
+    laneChangeStarting = 2
+    laneChangeFinishing = 3
+
+  class IntDir:
+    none = 0
+    left = 1
+    right = 2
+
+  class IntTurn:
+    none = 0
+    turnLeft = 1
+    turnRight = 2
+
+  clock, _, _, ov, _ = build_system(mode=1, right_return=True, boost_kph=10, kick=True)
+  dh = SimpleNamespace(
+    lane_change_state=IntState.off, lane_change_direction=IntDir.none, maneuver_type="none",
+    lane_change_ll_prob=1.0, left=make_side(), right=make_side(),
+    carrot_lane_change_count=0, turn_direction=IntTurn.none, laneChangeNeedTorque=0,
+    kick_supported=True, desireLog="",
+  )
+  md = make_model()
+  cm = make_carrot_man()
+  rs = make_radar(lead_one=make_lead(status=True, dRel=40.0, vLead=75.0 * KPH_TO_MS))
+
+  # 1) Warm up >2.5 s with turn_direction=0 (int!) -> must enter PREBLINK_LEFT, NOT external_lc_busy
+  sig = IntDir.none
+  for _ in range(55):
+    clock.step(0.05)
+    sig = ov.apply_to_desire_helper(
+      dh, make_carstate(clock), md, rs, cm,
+      lateral_active=True, long_active=True, driver_st=0, physical_stalk_press=0,
+      atc_enabled=False, driver_enabled=False, below_lane_change_speed=False,
+      lane_change_state_cls=IntState, lane_change_dir_cls=IntDir,
+    )
+    if ov.state.phase == PHASE_PREBLINK_LEFT:
+      break
+  assert ov.state.phase == PHASE_PREBLINK_LEFT, f"Blocked by int enum bug: {dh.desireLog}"
+  assert sig == IntDir.left
+
+  # 2) Complete 1.8 s physical blinkerLamp preblink -> DesireHelper enters IntState.laneChangeStarting (2)
+  for _ in range(42):
+    clock.step(0.05)
+    ov.apply_to_desire_helper(
+      dh, make_carstate(clock, blinkerLamp=DIR_LEFT), md, rs, cm,
+      lateral_active=True, long_active=True, driver_st=0, physical_stalk_press=0,
+      atc_enabled=False, driver_enabled=False, below_lane_change_speed=False,
+      lane_change_state_cls=IntState, lane_change_dir_cls=IntDir,
+    )
+    if dh.lane_change_state == IntState.laneChangeStarting:
+      break
+  assert dh.lane_change_state == IntState.laneChangeStarting
+  assert dh.lane_change_direction == IntDir.left
+
+  # 3) Next tick with dh.lane_change_state == 2 -> must transition to PHASE_CHANGING_LEFT
+  clock.step(0.05)
+  ov.apply_to_desire_helper(
+    dh, make_carstate(clock, blinkerLamp=DIR_LEFT), md, rs, cm,
+    lateral_active=True, long_active=True, driver_st=0, physical_stalk_press=0,
+    atc_enabled=False, driver_enabled=False, below_lane_change_speed=False,
+    lane_change_state_cls=IntState, lane_change_dir_cls=IntDir,
+  )
+  assert ov.state.phase == PHASE_CHANGING_LEFT
+
+  # 4) Finishing (3) -> off (0) must transition cleanly to PHASE_OVERTAKING (saw_finishing=True)
+  dh.lane_change_state = IntState.laneChangeFinishing
+  clock.step(0.05)
+  ov.apply_to_desire_helper(
+    dh, make_carstate(clock, blinkerLamp=DIR_LEFT), md, rs, cm,
+    lateral_active=True, long_active=True, driver_st=0, physical_stalk_press=0,
+    atc_enabled=False, driver_enabled=False, below_lane_change_speed=False,
+    lane_change_state_cls=IntState, lane_change_dir_cls=IntDir,
+  )
+  assert ov.state.saw_finishing is True
+
+  dh.lane_change_state = IntState.off
+  dh.lane_change_direction = IntDir.none
+  clock.step(0.05)
+  ov.apply_to_desire_helper(
+    dh, make_carstate(clock, blinkerLamp=0), md, rs, cm,
+    lateral_active=True, long_active=True, driver_st=0, physical_stalk_press=0,
+    atc_enabled=False, driver_enabled=False, below_lane_change_speed=False,
+    lane_change_state_cls=IntState, lane_change_dir_cls=IntDir,
+  )
+  assert ov.state.phase == PHASE_OVERTAKING
+
+  # 5) Real active turn_direction == 1 (turnLeft) MUST yield as external_lc_busy
+  dh.turn_direction = IntTurn.turnLeft
+  clock.step(0.05)
+  ov.apply_to_desire_helper(
+    dh, make_carstate(clock), md, rs, cm,
+    lateral_active=True, long_active=True, driver_st=0, physical_stalk_press=0,
+    atc_enabled=False, driver_enabled=False, below_lane_change_speed=False,
+    lane_change_state_cls=IntState, lane_change_dir_cls=IntDir,
+  )
+  assert ov.state.phase == PHASE_IDLE
+  assert dh.desireLog == "OV2:IDLE:external_lc_busy"
+
+
+def test_k8_rear_radar_saturation_24_8_24_4_hysteresis_and_real_approach():
+  """Repro 00000586/00000584: K8 24.8..25.0m rear saturation must not block; real <=24.4m approach MUST block."""
+  clock, _, _, ov, _ = build_system(mode=1, right_return=True, kick=True)
+  md = make_model()
+  cm = make_carrot_man()
+  rs = make_radar(lead_one=make_lead(status=True, dRel=40.0, vLead=75.0 * KPH_TO_MS))
+  ls, rside = make_side(), make_side()
+
+  # 1) 25.0 / 24.9 / 24.8 m saturation jitter for 3 s -> left_side_clear_s builds & enters PREBLINK_LEFT
+  sat_seq = (25.0, 25.0, 24.9, 25.0, 24.8, 24.9)
+  out = None
+  for i in range(60):
+    clock.step(0.05)
+    out = ov.update(
+      carstate=make_carstate(clock, leftRearLongDist=sat_seq[i % len(sat_seq)]),
+      modeldata=md, radarstate=rs, carrot_man=cm,
+      lateral_active=True, long_active=True, lane_change_state="off",
+      left_side=ls, right_side=rside, enabled=True, kick_supported=True,
+    )
+    if out.phase == PHASE_PREBLINK_LEFT:
+      break
+  assert out.phase == PHASE_PREBLINK_LEFT, f"Saturated 24.8..25.0m blocked overtake: {out}"
+  assert ov.radar.left_rear.saturated is True
+
+  # 2) Real approaching car leaving saturation (00000584--27: 25.0 -> 24.7 -> 24.4 -> 24.0 -> 23.6 m) MUST cancel & reset clear timer!
+  for d in (25.0, 24.7, 24.4, 24.0, 23.6):
+    clock.step(0.05)
+    out = ov.update(
+      carstate=make_carstate(clock, leftRearLongDist=d, blinkerLamp=DIR_LEFT),
+      modeldata=md, radarstate=rs, carrot_man=cm,
+      lateral_active=True, long_active=True, lane_change_state="off",
+      left_side=ls, right_side=rside, enabled=True, kick_supported=True,
+    )
+  assert ov.radar.left_rear.saturated is False
+  assert ov.radar.left_side_clear_s == 0.0
+  assert out.phase == PHASE_IDLE
+
+  # 3) F22 pass-confirm must NOT latch seen_target_right from saturated 24.8..25.0 m guardrail
+  ov.state.phase = PHASE_OVERTAKING
+  ov.state.return_pending = True
+  ov.state.seen_target_right = False
+  ov.state.passed_confirmed = False
+  ov.state.overtake_complete_mono = clock.now
+  ov.state.return_pending_mono = clock.now
+  for d in (25.0, 24.9, 24.8, 24.9, 25.0):
+    clock.step(0.05)
+    ov.update(
+      carstate=make_carstate(clock, rightRearLongDist=d),
+      modeldata=md, radarstate=make_radar(), carrot_man=cm,
+      lateral_active=True, long_active=True, lane_change_state="off",
+      left_side=ls, right_side=rside, enabled=True, kick_supported=True,
+    )
+  assert ov.state.seen_target_right is False
+
+
+def test_desire_log_refreshes_ov2_and_clears_stale_alc_while_preserving_active_and_trailer():
+  """Repro 00000586: stale 'right:ALC=False, ' & previous 'OV2:' refresh live when driver/ATC idle; trailer/active/F16 preserved."""
+  class IntState:
+    off = 0
+    preLaneChange = 1
+    laneChangeStarting = 2
+    laneChangeFinishing = 3
+
+  class IntDir:
+    none = 0
+    left = 1
+    right = 2
+
+  clock, _, _, ov, _ = build_system(mode=2, kick=True)
+  dh = SimpleNamespace(
+    lane_change_state=IntState.off, lane_change_direction=IntDir.none, maneuver_type="none",
+    lane_change_ll_prob=1.0, left=make_side(), right=make_side(),
+    carrot_lane_change_count=0, turn_direction=0, laneChangeNeedTorque=0,
+    kick_supported=True, desireLog="right:ALC=False, ",
+  )
+  # 1) Driver blinker active -> preserve DesireHelper's active ALC log
+  ov.apply_to_desire_helper(
+    dh, make_carstate(clock), make_model(), make_radar(), make_carrot_man(),
+    lateral_active=True, long_active=True, driver_st=2, physical_stalk_press=0,
+    atc_enabled=False, driver_enabled=True, below_lane_change_speed=False,
+    lane_change_state_cls=IntState, lane_change_dir_cls=IntDir,
+  )
+  assert dh.desireLog == "right:ALC=False, "
+
+  # 2) Driver blinker OFF -> stale ALC string is replaced with live OV2:<phase>:<reason>
+  clock.step(0.05)
+  ov.apply_to_desire_helper(
+    dh, make_carstate(clock), make_model(), make_radar(), make_carrot_man(),
+    lateral_active=True, long_active=True, driver_st=0, physical_stalk_press=0,
+    atc_enabled=False, driver_enabled=False, below_lane_change_speed=False,
+    lane_change_state_cls=IntState, lane_change_dir_cls=IntDir,
+  )
+  assert dh.desireLog.startswith("OV2:IDLE:")
+  first_ov_log = dh.desireLog
+
+  # 3) Next tick with different reason (sensors_valid=False) -> OV2 log refreshes live!
+  clock.step(0.05)
+  ov.apply_to_desire_helper(
+    dh, make_carstate(clock), make_model(), make_radar(), make_carrot_man(),
+    lateral_active=True, long_active=True, driver_st=0, physical_stalk_press=0,
+    atc_enabled=False, driver_enabled=False, below_lane_change_speed=False,
+    sensors_valid=False, lane_change_state_cls=IntState, lane_change_dir_cls=IntDir,
+  )
+  assert dh.desireLog == "OV2:IDLE:sensors_stale"
+  assert dh.desireLog != first_ov_log
+
+  # 4) Trailer warning preserved
+  dh.desireLog = "TRAILER:MANEUVER_BLOCKED"
+  clock.step(0.05)
+  ov.apply_to_desire_helper(
+    dh, make_carstate(clock), make_model(), make_radar(), make_carrot_man(),
+    lateral_active=True, long_active=True, driver_st=0, physical_stalk_press=0,
+    atc_enabled=False, driver_enabled=False, below_lane_change_speed=False,
+    lane_change_state_cls=IntState, lane_change_dir_cls=IntDir,
+  )
+  assert dh.desireLog == "TRAILER:MANEUVER_BLOCKED"
+
+
+def test_real_k8_00000586_14_apply_to_desire_helper_int_enum_triggers_preblink():
+  """Replay real 00000586--14 via apply_to_desire_helper with real int enums: Mode 2 enters PREBLINK_LEFT, Mode 0 F16 untouched."""
+  import os
+  from pathlib import Path
+
+  repo = Path(__file__).resolve().parents[1]
+  sample = repo / "logs" / "samples" / "00000586--c57cfe9f86--14--overtake_cand_lr25_manual--rlog.zst"
+  if not sample.is_file():
+    pytest.skip("00000586--14 sample rlog not present")
+  try:
+    import capnp
+    import zstandard
+  except ImportError:
+    pytest.skip("pycapnp/zstandard required")
+
+  prev_cwd = os.getcwd()
+  try:
+    os.chdir(str(repo))
+    log_capnp = capnp.load(
+      "openpilot/cereal/log.capnp",
+      imports=["openpilot/cereal", "openpilot", ".", "openpilot/cereal/include", "opendbc_repo", "opendbc_repo/opendbc/car"],
+    )
+  finally:
+    os.chdir(prev_cwd)
+
+  class IntState:
+    off = 0
+    preLaneChange = 1
+    laneChangeStarting = 2
+    laneChangeFinishing = 3
+
+  class IntDir:
+    none = 0
+    left = 1
+    right = 2
+
+  lc_str_to_int = {"off": 0, "preLaneChange": 1, "laneChangeStarting": 2, "laneChangeFinishing": 3}
+
+  chunks = []
+  with open(sample, "rb") as f:
+    reader = zstandard.ZstdDecompressor().stream_reader(f, read_across_frames=True)
+    while True:
+      buf = reader.read(1 << 20)
+      if not buf:
+        break
+      chunks.append(buf)
+  raw = b"".join(chunks)
+
+  evts = []
+  try:
+    it = log_capnp.Event.read_multiple_bytes(raw, traversal_limit_in_words=2**63 - 1)
+  except (TypeError, OverflowError):
+    it = log_capnp.Event.read_multiple_bytes(raw)
+  for ev in it:
+    try:
+      w = ev.which()
+    except Exception:
+      continue
+    if w in ("carState", "modelV2", "radarState", "carrotMan", "carControl", "selfdriveState"):
+      evts.append((int(ev.logMonoTime), w, ev))
+  evts.sort(key=lambda x: x[0])
+
+  clock_box = [0.0, 0]
+  p2 = FakeParams({"OvertakeV2Mode": 2, "OvertakeV2RightReturn": 1, "OvertakeV2BoostKph": 14,
+                   "OvertakeV2BlockLane1": 0, "AutoBlinkerControl": 2, "CanfdBlinkerKick": 1})
+  ov2 = OvertakeV2(params=p2, params_memory=FakeParams(), clock=lambda: clock_box[0], boottime_ns_fn=lambda: clock_box[1])
+  dh2 = SimpleNamespace(
+    lane_change_state=IntState.off, lane_change_direction=IntDir.none, maneuver_type="none",
+    lane_change_ll_prob=1.0, left=make_side(), right=make_side(),
+    carrot_lane_change_count=0, turn_direction=0, laneChangeNeedTorque=0,
+    kick_supported=True, desireLog="right:ALC=False, ",
+  )
+
+  latest = {}
+  preblink_seen = False
+  ov_logs_seen = 0
+  for mono_ns, w, ev in evts:
+    clock_box[0] = mono_ns * 1e-9
+    clock_box[1] = mono_ns
+    latest[w] = getattr(ev, w)
+    if w == "modelV2" and all(k in latest for k in ("carState", "radarState", "carrotMan", "carControl", "selfdriveState")):
+      cs, md, rs, cm, cc, ss = latest["carState"], latest["modelV2"], latest["radarState"], latest["carrotMan"], latest["carControl"], latest["selfdriveState"]
+      dh2.lane_change_state = lc_str_to_int.get(str(md.meta.laneChangeState), 0)
+      dh2.left = make_side(
+        lane_width=float(getattr(md.meta, "laneWidthLeft", 3.3) or 3.3),
+        dist_to_edge=float(getattr(md.meta, "distanceToRoadEdgeLeft", 4.5) or 4.5),
+        available=bool(getattr(md.meta, "laneChangeAvailableLeft", True)),
+      )
+      dh2.right = make_side(
+        lane_width=float(getattr(md.meta, "laneWidthRight", 3.3) or 3.3),
+        dist_to_edge=float(getattr(md.meta, "distanceToRoadEdgeRight", 4.5) or 4.5),
+        available=bool(getattr(md.meta, "laneChangeAvailableRight", True)),
+      )
+      dst = 1 if cs.leftBlinker else (2 if cs.rightBlinker else 0)
+      sig = ov2.apply_to_desire_helper(
+        dh2, cs, md, rs, cm,
+        lateral_active=bool(cc.latActive), long_active=bool(cc.longActive),
+        driver_st=dst, physical_stalk_press=0, atc_enabled=False,
+        driver_enabled=(dst != 0), below_lane_change_speed=(cs.vEgo < 30.0 * KPH_TO_MS),
+        sensors_valid=True, lane_change_state_cls=IntState, lane_change_dir_cls=IntDir,
+      )
+      if dh2.desireLog.startswith("OV2:"):
+        ov_logs_seen += 1
+      if ov2.state.phase == PHASE_PREBLINK_LEFT and sig == IntDir.left:
+        preblink_seen = True
+
+  assert preblink_seen is True, "Mode 2 must enter PREBLINK_LEFT on real 00000586--14 slow-lead window"
+  assert ov_logs_seen >= 500, f"desireLog must refresh live OV2 status (got {ov_logs_seen})"
+
+

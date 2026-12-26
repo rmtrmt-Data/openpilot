@@ -129,6 +129,8 @@ CORNER_EMA_ALPHA = 0.35
 CORNER_VALID_UPDATES_MIN = 2
 REAR_ABS_BLOCK_M = 20.0
 REAR_CHECK_MAX_M = 25.0
+REAR_SATURATED_ENTER_M = 24.8
+REAR_SATURATED_EXIT_M = 24.4
 REAR_RECEDE_MIN_MS = 1.0
 FRONT_ABS_BLOCK_M = 20.0
 FRONT_APPROACH_MAX_M = 45.0
@@ -258,6 +260,14 @@ ROUTE_FORK_TURN_INFOS = frozenset((1, 2, 3, 4, 5, 7))
 STOCK_FORK_TURN_INFOS = frozenset((1, 2, 3, 4, 5, 7, 10))
 
 
+_LANE_CHANGE_STATE_NAMES: dict[int, str] = {
+  0: "off",
+  1: "preLaneChange",
+  2: "laneChangeStarting",
+  3: "laneChangeFinishing",
+}
+
+
 def _state_name(enum_or_str: Any) -> str:
   if enum_or_str is None:
     return "off"
@@ -269,6 +279,33 @@ def _state_name(enum_or_str: Any) -> str:
   return str(enum_or_str)
 
 
+def _lane_change_state_name(enum_or_str: Any, state_cls: Any = None) -> str:
+  if enum_or_str is None:
+    return "off"
+  if isinstance(enum_or_str, str):
+    return enum_or_str
+  if state_cls is not None:
+    for attr in ("off", "preLaneChange", "laneChangeStarting", "laneChangeFinishing"):
+      if hasattr(state_cls, attr) and enum_or_str == getattr(state_cls, attr):
+        return attr
+  name = getattr(enum_or_str, "name", None)
+  if isinstance(name, str):
+    return name
+  if isinstance(enum_or_str, int) and not isinstance(enum_or_str, bool):
+    return _LANE_CHANGE_STATE_NAMES.get(enum_or_str, str(enum_or_str))
+  return str(enum_or_str)
+
+
+def _is_turn_direction_active(val: Any) -> bool:
+  if val is None:
+    return False
+  if isinstance(val, bool):
+    return val
+  if isinstance(val, int):
+    return val != 0
+  return _state_name(val).strip().lower() not in ("", "none", "off", "0")
+
+
 def _opt_int(obj: Any, attr: str, default: int) -> int:
   raw = getattr(obj, attr, default)
   return default if raw is None else int(raw)
@@ -276,6 +313,8 @@ def _opt_int(obj: Any, attr: str, default: int) -> int:
 
 @dataclass
 class CornerChannelState:
+  sat_enter_m: float = 0.0
+  sat_exit_m: float = 0.0
   prev_dist: float = 0.0
   prev_update_mono: float = 0.0
   d_rate: float = 0.0
@@ -283,6 +322,7 @@ class CornerChannelState:
   d_rate_valid: bool = False
   approach_frames: int = 0
   sudden_close_abort: bool = False
+  saturated: bool = False
 
   def reset(self) -> None:
     self.prev_dist = 0.0
@@ -292,6 +332,7 @@ class CornerChannelState:
     self.d_rate_valid = False
     self.approach_frames = 0
     self.sudden_close_abort = False
+    self.saturated = False
 
   def update(self, dist: float, now: float) -> None:
     self.sudden_close_abort = False
@@ -299,6 +340,12 @@ class CornerChannelState:
     if d <= CORNER_INVALID_DIST_M:
       self.reset()
       return
+
+    if self.sat_enter_m > 0.0:
+      if d >= self.sat_enter_m:
+        self.saturated = True
+      elif d <= self.sat_exit_m:
+        self.saturated = False
 
     if self.prev_dist <= CORNER_INVALID_DIST_M or self.prev_update_mono <= 0.0:
       self.prev_dist = d
@@ -381,9 +428,13 @@ class DebounceHyst:
 @dataclass
 class RadarMem:
   left_front: CornerChannelState = field(default_factory=CornerChannelState)
-  left_rear: CornerChannelState = field(default_factory=CornerChannelState)
+  left_rear: CornerChannelState = field(
+    default_factory=lambda: CornerChannelState(sat_enter_m=REAR_SATURATED_ENTER_M, sat_exit_m=REAR_SATURATED_EXIT_M)
+  )
   right_front: CornerChannelState = field(default_factory=CornerChannelState)
-  right_rear: CornerChannelState = field(default_factory=CornerChannelState)
+  right_rear: CornerChannelState = field(
+    default_factory=lambda: CornerChannelState(sat_enter_m=REAR_SATURATED_ENTER_M, sat_exit_m=REAR_SATURATED_EXIT_M)
+  )
   left_side_clear_s: float = 0.0
   right_side_clear_s: float = 0.0
   right_front_clear_s: float = 0.0
@@ -775,7 +826,7 @@ class OvertakeV2:
     if self._circuit_open:
       return OvertakeOutput(reason="circuit_open")
 
-    lc_state_str = _state_name(lane_change_state)
+    lc_state_str = _lane_change_state_name(lane_change_state)
     try:
       mode_turned_off = self._refresh_params(t_now)
 
@@ -1833,7 +1884,11 @@ class OvertakeV2:
     right_oem_bsd = bool(getattr(carstate, "rightBlindspotOem", False))
     rf = finite_float(getattr(carstate, "rightLongDist", 0.0), 0.0)
     rr = finite_float(getattr(carstate, "rightRearLongDist", 0.0), 0.0)
-    if right_oem_bsd or (CORNER_INVALID_DIST_M < rf < 24.9) or (CORNER_INVALID_DIST_M < rr < 24.9):
+    if (
+      right_oem_bsd
+      or (CORNER_INVALID_DIST_M < rf < 24.9)
+      or (not self.radar.right_rear.saturated and CORNER_INVALID_DIST_M < rr < REAR_SATURATED_ENTER_M)
+    ):
       self.state.seen_target_right = True
 
     # Guard against premature pass confirm if the overtaken slow vehicle is still ahead in lane 2
@@ -2212,7 +2267,7 @@ class OvertakeV2:
         return False, "abort_sudden_close"
       if (f_ch.d_rate_valid and f_ch.approach_frames >= ABORT_APPROACH_FRAMES and f_dist <= FRONT_APPROACH_MAX_M):
         return False, "abort_front_approaching"
-      if (r_ch.d_rate_valid and r_ch.approach_frames >= ABORT_APPROACH_FRAMES and r_dist <= REAR_CHECK_MAX_M):
+      if (not r_ch.saturated and r_ch.d_rate_valid and r_ch.approach_frames >= ABORT_APPROACH_FRAMES and r_dist <= REAR_CHECK_MAX_M):
         return False, "abort_rear_approaching"
       # Geometry abort hysteresis
       lw = finite_float(getattr(side_obj, "lane_width", 0.0), 0.0)
@@ -2416,11 +2471,11 @@ class OvertakeV2:
 
   @staticmethod
   def _side_channels_clear_enter(f_dist: float, f_ch: CornerChannelState, r_dist: float, r_ch: CornerChannelState) -> bool:
-    # Rear corner radar (0..24.9 m)
+    # Rear corner radar (0..24.9 m; K8 saturates at 24.8..25.0 m with 24.4 m exit hysteresis)
     if r_dist > CORNER_INVALID_DIST_M:
       if r_dist < REAR_ABS_BLOCK_M:
         return False
-      if r_dist <= REAR_CHECK_MAX_M:
+      if r_dist <= REAR_CHECK_MAX_M and not r_ch.saturated:
         if not (r_ch.d_rate_valid and r_ch.d_rate > REAR_RECEDE_MIN_MS):
           return False
     # Front corner radar (0..79.6 m): only gate <= 45 m; > 45 m handled by _target_front_ok
@@ -2790,7 +2845,7 @@ class OvertakeV2:
     lane_change_dir_cls: Any,
   ) -> Any:
     """Thin adapter called from DesireHelper.update() (keeps desire_helper hook <= 10 lines)."""
-    lc_state_str = _state_name(dh.lane_change_state)
+    lc_state_str = _lane_change_state_name(dh.lane_change_state, lane_change_state_cls)
     our_lc = (
       self.state.phase in (PHASE_CHANGING_LEFT, PHASE_CHANGING_RIGHT)
       or self.preblink.start_requested_mono > 0.0
@@ -2800,7 +2855,7 @@ class OvertakeV2:
     assist_lane = getattr(dh, "assistant_lane", None)
     external_lc_busy = bool(
       int(getattr(dh, "carrot_lane_change_count", 0) or 0) > 0
-      or _state_name(getattr(dh, "turn_direction", "none")) != "none"
+      or _is_turn_direction_active(getattr(dh, "turn_direction", 0))
       or (city_sig is not None and bool(getattr(city_sig, "request_ns", 0)))
       or (assist_lane is not None and bool(getattr(assist_lane, "signal_id", 0)))
       or (dh.lane_change_state != lane_change_state_cls.off and not our_lc)
@@ -2842,8 +2897,14 @@ class OvertakeV2:
       dh.lane_change_state = lane_change_state_cls.laneChangeStarting
       dh.lane_change_direction = lane_change_dir_cls.left if out.request_start_dir == DIR_LEFT else lane_change_dir_cls.right
       dh.lane_change_ll_prob = 1.0
-    if self.mode > 0 and hasattr(dh, "desireLog") and not dh.desireLog:
-      dh.desireLog = f"OV2:{out.phase}:{out.reason}"
+    if self.mode > 0 and hasattr(dh, "desireLog"):
+      cur_log = str(dh.desireLog or "")
+      if (
+        not cur_log
+        or cur_log.startswith("OV2:")
+        or (not driver_enabled and not atc_enabled and cur_log.startswith(("left:ALC=", "right:ALC=")))
+      ):
+        dh.desireLog = f"OV2:{out.phase}:{out.reason}"
     if out.auto_turn_signal_dir == DIR_LEFT:
       return lane_change_dir_cls.left
     if out.auto_turn_signal_dir == DIR_RIGHT:

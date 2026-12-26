@@ -36,6 +36,7 @@ VALID_SIGNAL_STATES = (SIGNAL_STATE_OFF, SIGNAL_STATE_ACTIVE, SIGNAL_STATE_COAST
 IPC_HEARTBEAT_S = 1.0
 IPC_POLL_INTERVAL_S = 0.2
 IPC_TTL_S = 2.5
+MODE_POLL_INTERVAL_S = 1.0
 
 KPH_TO_MS = 1.0 / 3.6
 MS_TO_KPH = 3.6
@@ -220,10 +221,38 @@ class OvertakeSignalReader:
     self._clock = clock
     self._last_poll_mono: float = -1e9
     self._cached: BoostSignal = BoostSignal()
+    self._mode_cache: int = 0
+    self._last_mode_poll_mono: float = -1e9
+    self._last_mode_params_id: int = 0
 
   def reset(self) -> None:
     self._last_poll_mono = -1e9
     self._cached = BoostSignal()
+    self._mode_cache = 0
+    self._last_mode_poll_mono = -1e9
+    self._last_mode_params_id = 0
+
+  def _refresh_params(self, params: Any, now: float | None = None) -> int:
+    """1s cached reader for OvertakeV2Mode (avoids per-tick Params DB reads in hot loops)."""
+    if params is None:
+      self._mode_cache = 0
+      return 0
+    t_now = self._clock() if now is None else float(now)
+    if not math.isfinite(t_now):
+      return 0
+    pid = id(params)
+    if (
+      pid != self._last_mode_params_id
+      or (t_now - self._last_mode_poll_mono) >= MODE_POLL_INTERVAL_S
+      or t_now < self._last_mode_poll_mono
+    ):
+      self._last_mode_poll_mono = t_now
+      self._last_mode_params_id = pid
+      try:
+        self._mode_cache = int(params.get_int("OvertakeV2Mode"))
+      except Exception:
+        self._mode_cache = 0
+    return self._mode_cache
 
   def read(self, now: float | None = None, *, force: bool = False) -> BoostSignal:
     t_now = self._clock() if now is None else float(now)
@@ -305,7 +334,7 @@ def overtake_v2_lane_active(
   if reader is None or lane not in ("left", "right"):
     return False
   try:
-    if params.get_int("OvertakeV2Mode") <= 0:
+    if reader._refresh_params(params, now) <= 0:
       return False
     sig = reader.read(now, force=(lane != prev_lane))
     return (not sig.expired and sig.mode > 0 and sig.blinker_dir == (1 if lane == "left" else 2))
@@ -336,6 +365,72 @@ def resolve_overtake_v2_blink(
     else (auto_valid_base if use_ov_base else auto_valid)
   )
   return next_auto, policy_valid
+
+
+class OvertakeBlinkHook:
+  """Thin adapter keeping tools/jetlink/blink_source.py <= 10 lines with 1s cached Params."""
+
+  def __init__(self, params: Any, reader: OvertakeSignalReader | None = None):
+    self._params = params
+    self._reader = reader if reader is not None else OvertakeSignalReader()
+    self._prev_lane: str | None = None
+    self._last_active_now: float = -1e9
+    self._last_lane: str | None = None
+    self._active: bool = False
+
+  def promote_auto(self, auto: Any, lane: str | None, now: float, auto_valid_base: bool) -> Any:
+    active = overtake_v2_lane_active(self._params, self._reader, lane, now, self._prev_lane)
+    self._prev_lane = lane if active else None
+    self._last_active_now = now
+    self._last_lane = lane
+    self._active = active
+    if not active:
+      return auto
+    next_auto, _ = resolve_overtake_v2_blink(
+      auto=auto,
+      ov_lane_active=True,
+      lane=lane,
+      auto_valid_base=auto_valid_base,
+      auto_valid=auto_valid_base,
+      local_observation=False,
+      auto_paused=False,
+      ok=True,
+      model_fresh=True,
+    )
+    return next_auto
+
+  def resolve_policy_valid(
+    self,
+    now: float,
+    *,
+    auto: Any,
+    auto_valid_base: bool,
+    auto_valid: bool,
+    local_observation: bool,
+    auto_paused: bool,
+    ok: bool,
+    model_fresh: bool,
+    has_hold: bool = False,
+  ) -> bool:
+    if self._last_active_now != now:
+      self._active = False
+      self._prev_lane = None
+      self._last_lane = None
+    ov_mode_enabled = self._reader._refresh_params(self._params, now) > 0
+    _, policy_valid = resolve_overtake_v2_blink(
+      auto=auto,
+      ov_lane_active=self._active,
+      lane=self._last_lane,
+      auto_valid_base=auto_valid_base,
+      auto_valid=auto_valid,
+      local_observation=local_observation,
+      auto_paused=auto_paused,
+      ok=ok,
+      model_fresh=model_fresh,
+      ov_mode_enabled=ov_mode_enabled,
+      has_hold=has_hold,
+    )
+    return policy_valid
 
 
 class PlannerContextWriter:
