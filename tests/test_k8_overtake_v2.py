@@ -4193,3 +4193,127 @@ def test_real_k8_00000586_14_apply_to_desire_helper_int_enum_triggers_preblink()
   assert ov_logs_seen >= 500, f"desireLog must refresh live OV2 status (got {ov_logs_seen})"
 
 
+def test_handoff_50ms_gas_pressed_preserves_blinker_and_abort_while_keeping_boost_off():
+  """Audit Blocker #1: gasPressed on the 50 ms PREBLINK->laneChangeStarting handoff must NOT drop blinker or abort supervision,
+  must keep boost OFF even if center is unreliable, and must still cancel immediately if DesireHelper stayed in 'off'."""
+  clock, _, _, ov, _ = build_system(mode=1, right_return=True, boost_kph=12, kick=True)
+  md = make_model()
+  cm = make_carrot_man()
+  rs = make_radar(lead_one=make_lead(status=True, dRel=40.0, vLead=75.0 * KPH_TO_MS))
+  ls, rside = make_side(), make_side()
+
+  # Warm up to PREBLINK_LEFT and advance through 2.0 s preblink until final_start_gate emits request_start_dir=DIR_LEFT
+  out = warm_up_ready(clock, ov, duration_s=3.0, kick_supported=True)
+  assert out.phase == PHASE_PREBLINK_LEFT
+  for i in range(50):
+    clock.step(0.05)
+    lamp = DIR_LEFT if (i % 10) < 5 else DIR_NONE
+    out = ov.update(
+      carstate=make_carstate(clock, blinkerLamp=lamp), modeldata=md, radarstate=rs, carrot_man=cm,
+      lateral_active=True, long_active=True, lane_change_state="off",
+      left_side=ls, right_side=rside, enabled=True, kick_supported=True,
+    )
+    if out.request_start_dir == DIR_LEFT:
+      break
+  assert out.request_start_dir == DIR_LEFT
+  assert ov.preblink.start_requested_mono > 0.0
+
+  # Case A: Next tick (50 ms handoff) DesireHelper IS in laneChangeStarting AND driver presses gas (with unreliable center -> immediate crossed=True)
+  clock.step(0.05)
+  out_handoff = ov.update(
+    carstate=make_carstate(clock, gasPressed=True, blinkerLamp=DIR_LEFT),
+    modeldata=make_model(y_left=-1.75, y_right=1.75),
+    radarstate=rs, carrot_man=cm,
+    lateral_active=True, long_active=True, lane_change_state="laneChangeStarting",
+    left_side=ls, right_side=rside, enabled=True, kick_supported=True,
+  )
+  assert out_handoff.phase == PHASE_CHANGING_LEFT, f"50ms handoff gasPressed must promote to CHANGING_LEFT: {out_handoff}"
+  assert out_handoff.auto_turn_signal_dir == DIR_LEFT, "External blinker must stay lit during active lane change"
+  assert out_handoff.boost_state == SIGNAL_STATE_OFF, "Boost must stay OFF while gasPressed=True"
+
+  # Safety abort supervision must still be alive on the very next tick (e.g. leftBlindspot -> immediate safe abort before crossing!)
+  clock.step(0.05)
+  out_abort = ov.update(
+    carstate=make_carstate(clock, gasPressed=True, leftBlindspot=True, blinkerLamp=DIR_LEFT),
+    modeldata=make_model(y_left=-1.75, y_right=1.75),
+    radarstate=rs, carrot_man=cm,
+    lateral_active=True, long_active=True, lane_change_state="laneChangeStarting",
+    left_side=ls, right_side=rside, enabled=True, kick_supported=True,
+  )
+  assert out_abort.abort_lane_change is True, f"Abort supervision lost after 50ms handoff gasPressed: {out_abort}"
+
+  # Case B: Same 50 ms handoff with gasPressed=True while DesireHelper is STILL 'off' (did NOT start LC) -> must cancel preblink!
+  clock2, _, _, ov2, _ = build_system(mode=1, right_return=True, boost_kph=12, kick=True)
+  out2 = warm_up_ready(clock2, ov2, duration_s=3.0, kick_supported=True)
+  assert out2.phase == PHASE_PREBLINK_LEFT
+  for i in range(50):
+    clock2.step(0.05)
+    lamp = DIR_LEFT if (i % 10) < 5 else DIR_NONE
+    out2 = ov2.update(
+      carstate=make_carstate(clock2, blinkerLamp=lamp), modeldata=md, radarstate=rs, carrot_man=cm,
+      lateral_active=True, long_active=True, lane_change_state="off",
+      left_side=ls, right_side=rside, enabled=True, kick_supported=True,
+    )
+    if out2.request_start_dir == DIR_LEFT:
+      break
+  assert out2.request_start_dir == DIR_LEFT
+  clock2.step(0.05)
+  out2_cancel = ov2.update(
+    carstate=make_carstate(clock2, gasPressed=True, blinkerLamp=DIR_LEFT),
+    modeldata=md, radarstate=rs, carrot_man=cm,
+    lateral_active=True, long_active=True, lane_change_state="off",
+    left_side=ls, right_side=rside, enabled=True, kick_supported=True,
+  )
+  assert out2_cancel.phase == PHASE_IDLE
+  assert out2_cancel.request_start_dir == DIR_NONE
+
+  # Case C: Handoff with unreliable center (crossed_boundary=True immediately) + gasPressed=True -> boost MUST stay OFF!
+  clock3, _, _, ov3, _ = build_system(mode=1, right_return=True, boost_kph=12, kick=True)
+  out3 = warm_up_ready(clock3, ov3, duration_s=3.0, kick_supported=True)
+  for i in range(50):
+    clock3.step(0.05)
+    lamp = DIR_LEFT if (i % 10) < 5 else DIR_NONE
+    out3 = ov3.update(
+      carstate=make_carstate(clock3, blinkerLamp=lamp), modeldata=md, radarstate=rs, carrot_man=cm,
+      lateral_active=True, long_active=True, lane_change_state="off",
+      left_side=ls, right_side=rside, enabled=True, kick_supported=True,
+    )
+    if out3.request_start_dir == DIR_LEFT:
+      break
+  clock3.step(0.05)
+  out3_unrel = ov3.update(
+    carstate=make_carstate(clock3, gasPressed=True, blinkerLamp=DIR_LEFT),
+    modeldata=make_model(probs=(0.0, 0.05, 0.05, 0.0)),
+    radarstate=rs, carrot_man=cm,
+    lateral_active=True, long_active=True, lane_change_state="laneChangeStarting",
+    left_side=ls, right_side=rside, enabled=True, kick_supported=True,
+  )
+  assert out3_unrel.phase == PHASE_CHANGING_LEFT
+  assert ov3.state.crossed_boundary is True
+  assert out3_unrel.boost_state == SIGNAL_STATE_OFF
+
+
+def test_external_lc_busy_discards_return_pending_zero_orphan_flags():
+  """Audit Minor #1: yielding to external_lc_busy during PHASE_OVERTAKING must discard return_pending (zero orphan flags)."""
+  clock, _, _, ov, _ = build_system(mode=1, right_return=True, boost_kph=10, kick=True)
+  enter_overtaking_phase(clock, ov, kick_supported=True)
+  assert ov.state.phase == PHASE_OVERTAKING
+  assert ov.state.return_pending is True
+
+  clock.step(0.05)
+  out = ov.update(
+    carstate=make_carstate(clock),
+    modeldata=make_model(),
+    radarstate=make_radar(),
+    carrot_man=make_carrot_man(),
+    lateral_active=True, long_active=True, lane_change_state="laneChangeStarting",
+    left_side=make_side(), right_side=make_side(),
+    external_lc_busy=True, kick_supported=True,
+  )
+  assert out.phase == PHASE_IDLE
+  assert out.reason == "external_lc_busy"
+  assert out.abort_lane_change is False
+  assert ov.state.return_pending is False
+
+
+

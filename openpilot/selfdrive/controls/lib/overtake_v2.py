@@ -1007,7 +1007,7 @@ class OvertakeV2:
       keep_live = (not hazard) and (not can_abort) and (not external_lc_busy) and (lane_change_state != "off")
       self.clear_all(
         now,
-        discard_return=(hazard or atc_busy),
+        discard_return=True,
         keep_blinker_if_crossed=(not hazard) and (not can_abort),
         keep_blinker_if_active=keep_live,
         reason="yield",
@@ -1049,7 +1049,10 @@ class OvertakeV2:
       if self.state.boost_state != SIGNAL_STATE_OFF:
         self.state.boost_state = SIGNAL_STATE_OFF
         self._publish_signal(now, force=True)
-      if self.state.phase in (PHASE_PREBLINK_LEFT, PHASE_PREBLINK_RIGHT):
+      if (
+        self.state.phase in (PHASE_PREBLINK_LEFT, PHASE_PREBLINK_RIGHT)
+        and not (self.preblink.start_requested_mono > 0.0 and lane_change_state == "laneChangeStarting")
+      ):
         self._cancel_preblink(now, cooldown_s=COOLDOWN_GAS_RELEASE_S, discard_return=False)
 
     # Check return_pending permanent invalidation rules (road exit, 2 km fork, lane drop, TTL)
@@ -1569,8 +1572,16 @@ class OvertakeV2:
             if d_toward >= BOUNDARY_TOWARD_MAX_M or dist_to_target <= BOUNDARY_LINE_DIST_MIN_M:
               self.state.crossed_boundary = True
           self.preblink.reset()
-          # Boost starts on LEFT only if already crossed boundary, road env valid, and NOT in section control
-          if is_left and self.state.crossed_boundary and self.boost_kph > 0.0 and mem["road_env_ok"] and not mem["route_fork_2km"] and not mem["in_section_control"]:
+          # Boost starts on LEFT only if already crossed boundary, road env valid, and NOT in section control / gasPressed
+          if (
+            is_left
+            and self.state.crossed_boundary
+            and self.boost_kph > 0.0
+            and mem["road_env_ok"]
+            and not mem["route_fork_2km"]
+            and not mem["in_section_control"]
+            and not bool(getattr(carstate, "gasPressed", False))
+          ):
             self._start_boost_session(now)
           elif not is_left and self.state.boost_state == SIGNAL_STATE_ACTIVE:
             self._enter_boost_coast(now)
