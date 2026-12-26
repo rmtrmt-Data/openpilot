@@ -59,7 +59,7 @@ PHASE_CHANGING_RIGHT = "CHANGING_RIGHT"
 # Fixed single-value tuning constants (all SI: m, m/s, s)
 PARAM_REFRESH_S = 1.0
 PREBLINK_CONFIRM_S = 1.8
-LAMP_FIRST_LIGHT_TIMEOUT_S = 1.5
+LAMP_FIRST_LIGHT_TIMEOUT_S = 2.2
 LAMP_DARK_CANCEL_S = 1.0
 START_CONFIRM_TIMEOUT_S = 0.30
 
@@ -105,8 +105,9 @@ COLOR_HOLD_S = 12.0
 FORK15_HOLD_S = 9.0
 EDGE_EMA_ALPHA = 0.20
 EDGE_WINDOW_S = 1.5
-EDGE_JUMP_M = 1.3
-EDGE_HOLD_S = 7.0
+EDGE_JUMP_M = 1.8
+EDGE_JUMP_NEAR_MAX_M = 4.5
+EDGE_HOLD_S = 4.0
 BLOCK_LANE1_ENTER_M = 6.2
 BLOCK_LANE1_EXIT_M = 5.8
 SPEED_CAM_BLOCK_DIST_M = 450.0
@@ -136,6 +137,8 @@ REAR_RECEDED_MIN_DELTA_M = -0.05
 REAR_RECEDED_MIN_GAIN_M = 0.3
 REAR_RECEDED_GRACE_S = 0.50
 REAR_FAR_HOLD_S = 1.0
+REAR_SAT_STEADY_RELEASE_S = 5.0
+REAR_SAT_LAT_JUMP_M = 1.5
 REAR_EXIT_SAT_TTC_HOLD_S = 0.50
 REAR_TTC_HOLD_S = 1.0
 REAR_TTC_MIN_SAMPLES = 6
@@ -166,6 +169,9 @@ ADJ_TRACK_REAR_MIN_VREL_MS = -1.0
 F22_RF_PASS_MAX_M = 15.0
 F22_RR_PASS_MAX_M = 10.0
 F22_RF_AHEAD_HOLD_M = 24.9
+UNCROSSED_RELABEL_NEAR_M = 1.0
+UNCROSSED_RELABEL_JUMP_M = 1.5
+UNCROSSED_LEAD_SPEED_TOL_MS = 3.0
 
 # Target front & lead slow rules
 STOPPED_FAR_SPEED_MS = 40.0 * KPH_TO_MS
@@ -211,6 +217,7 @@ LEAD_SLOW_CONFIRM_S = 2.5
 LEAD_PREEMPT_EGO_DIFF_MS = 3.0 * KPH_TO_MS
 LEAD_PREEMPT_CRUISE_DIFF_MS = 10.0 * KPH_TO_MS
 PREBLINK_LEAD_RECOVER_S = 0.5
+PREBLINK_LEAD_SHIFT_CONFIRM_S = 0.25
 GATE_LEAD_MISSING_MAX_S = 0.35
 LEAD_LEFT_DRIFT_Y_M = 0.85
 LEAD_LEFT_DRIFT_COMB_Y_M = 0.40
@@ -224,6 +231,8 @@ SECTION_ACTIVE_DECEL_MARGIN_KPH = 1.0
 ABORT_MAX_TIME_S = 1.0
 BOUNDARY_TOWARD_MAX_M = 0.50
 BOUNDARY_LINE_DIST_MIN_M = 1.15
+PHYS_CROSS_TOWARD_M = 1.20
+PHYS_CROSS_LINE_DIST_M = 0.35
 CENTER_JUMP_LATCH_M = 1.2
 LANE_PROB_RELIABLE_MIN = 0.30
 LANE_WIDTH_RELIABLE_MIN_M = 2.2
@@ -358,6 +367,9 @@ class CornerChannelState:
   receded_grace_s: float = 0.0
   far_approaching: bool = False
   far_hold_s: float = 0.0
+  sat_steady_s: float = 0.0
+  sat_prev_adjacent: bool = False
+  sat_prev_lat: float = 0.0
   ttc_hist: deque = field(default_factory=lambda: deque(maxlen=REAR_TTC_MAX_SAMPLES))
   ttc_hold_s: float = 0.0
   ttc_closing: bool = False
@@ -420,15 +432,19 @@ class CornerChannelState:
     if self.sat_enter_m > 0.0:
       was_far = self.far_approaching
       was_saturated = self.saturated
+      was_sat_unreceded = was_saturated and (not self.receded_out)
       if d <= CORNER_INVALID_DIST_M:
         self.far_approaching = False
         self.receded_grace_s = REAR_RECEDED_GRACE_S if self.receded_out else max(0.0, self.receded_grace_s - safe_dt)
         self.receded_out = False
         self.far_hold_s = max(0.0, self.far_hold_s - safe_dt)
+        self.sat_steady_s = 0.0
+        self.sat_prev_adjacent = False
+        self.sat_prev_lat = 0.0
         self.last_delta_m = 0.0
         self.last_raw_dist = 0.0
         self.recede_min_dist_m = 0.0
-        self._update_rear_ols_ttc(0.0, now, lat, v_ego_ms, safe_dt, was_far)
+        self._update_rear_ols_ttc(0.0, now, lat, v_ego_ms, safe_dt, was_far or was_sat_unreceded)
         self.reset()
         return
       exit_thresh = self.sat_exit_m if self.sat_exit_m > 0.0 else self.sat_enter_m
@@ -436,6 +452,9 @@ class CornerChannelState:
       if not in_sat:
         self.far_approaching = False
         self.saturated = False
+        self.sat_steady_s = 0.0
+        self.sat_prev_adjacent = False
+        self.sat_prev_lat = 0.0
         if (not was_saturated) and (CORNER_INVALID_DIST_M < self.last_raw_dist < self.sat_enter_m):
           delta_raw = d - self.last_raw_dist
           self.last_delta_m = delta_raw
@@ -452,7 +471,7 @@ class CornerChannelState:
         self.receded_grace_s = 0.0
         self.receded_out = False
         self.far_hold_s = 0.0
-        self._update_rear_ols_ttc(d, now, lat, v_ego_ms, safe_dt, was_far)
+        self._update_rear_ols_ttc(d, now, lat, v_ego_ms, safe_dt, was_far or was_sat_unreceded)
         self.last_raw_dist = d
       else:
         abs_lat = abs(finite_float(lat, 0.0))
@@ -471,12 +490,30 @@ class CornerChannelState:
             )
             or (self.last_raw_dist <= CORNER_INVALID_DIST_M and self.receded_grace_s > 0.0)
           )
+        if (not adjacent) or self.receded_out:
+          self.sat_steady_s = 0.0
+        else:
+          lat_jumped = (
+            self.sat_prev_lat > CORNER_INVALID_DIST_M
+            and abs_lat > CORNER_INVALID_DIST_M
+            and abs(abs_lat - self.sat_prev_lat) > REAR_SAT_LAT_JUMP_M
+          )
+          if (not was_saturated) or (not self.sat_prev_adjacent) or lat_jumped:
+            self.sat_steady_s = 0.0
+          else:
+            self.sat_steady_s = min(60.0, self.sat_steady_s + safe_dt)
+        self.sat_prev_adjacent = adjacent
+        self.sat_prev_lat = abs_lat
         self.receded_grace_s = 0.0
         self.recede_min_dist_m = 0.0
         self.saturated = True
-        self.far_approaching = adjacent and (not self.receded_out)
+        self.far_approaching = (
+          adjacent
+          and (not self.receded_out)
+          and (self.sat_steady_s < (REAR_SAT_STEADY_RELEASE_S - 1e-6))
+        )
         self.far_hold_s = REAR_FAR_HOLD_S if self.far_approaching else 0.0
-        self._update_rear_ols_ttc(self.sat_enter_m, now, lat, v_ego_ms, safe_dt, was_far)
+        self._update_rear_ols_ttc(self.sat_enter_m, now, lat, v_ego_ms, safe_dt, was_far or was_sat_unreceded)
         self.last_raw_dist = d
     elif d <= CORNER_INVALID_DIST_M:
       self.reset()
@@ -576,6 +613,7 @@ class RadarMem:
   lead_slow_s: float = 0.0
   lead_missing_s: float = 0.0
   lead_recovered_s: float = 0.0
+  lead_shift_left_s: float = 0.0
   a_ego_decel: DebounceHyst = field(default_factory=lambda: DebounceHyst(ACCEL_DEBOUNCE_S))
   lead_hard_decel: DebounceHyst = field(default_factory=lambda: DebounceHyst(ACCEL_DEBOUNCE_S))
   lead_accel: DebounceHyst = field(default_factory=lambda: DebounceHyst(ACCEL_DEBOUNCE_S))
@@ -595,6 +633,7 @@ class RadarMem:
     self.lead_slow_s = 0.0
     self.lead_missing_s = 0.0
     self.lead_recovered_s = 0.0
+    self.lead_shift_left_s = 0.0
     self.right_front_clear_s = 0.0
     self.lead_one_track_id = -1
     self.prev_lead_rel_y = None
@@ -643,14 +682,19 @@ class RoadMem:
 class OvertakeState:
   phase: str = PHASE_IDLE
   crossed_boundary: bool = False
+  phys_crossed: bool = False
+  uncertain_center_seen: bool = False
+  boost_started_this_lc: bool = False
   saw_finishing: bool = False
   change_start_mono: float = 0.0
   change_prev_center_y: float | None = None
+  change_min_line_dist: float | None = None
   return_pending: bool = False
   return_pending_mono: float = 0.0
   overtake_complete_mono: float = 0.0
   overtake_start_lane_count: int = 0
   overtake_target_v_ms: float = 0.0
+  overtake_target_track_id: int = -1
   seen_target_right: bool = False
   passed_confirmed: bool = False
   passed_confirmed_mono: float = 0.0
@@ -797,6 +841,14 @@ class OvertakeV2:
       t_now = self._clock() if now is None else float(now)
       if not math.isfinite(t_now):
         t_now = 0.0
+      prev_keep = self.state.keep_ext_blinker_dir
+      was_dirty = (
+        self.state.phase != PHASE_IDLE
+        or self.state.boost_state != SIGNAL_STATE_OFF
+        or self.preblink.direction != DIR_NONE
+        or self.preblink.start_requested_mono > 0.0
+        or (discard_return and self.state.return_pending)
+      )
       in_changing = self.state.phase in (PHASE_CHANGING_LEFT, PHASE_CHANGING_RIGHT)
       in_just_started = (
         self.state.phase in (PHASE_PREBLINK_LEFT, PHASE_PREBLINK_RIGHT)
@@ -807,20 +859,29 @@ class OvertakeV2:
         else (DIR_RIGHT if self.state.phase in (PHASE_PREBLINK_RIGHT, PHASE_CHANGING_RIGHT) else DIR_NONE)
       )
       if (keep_blinker_if_crossed and self.state.crossed_boundary and in_changing) or (keep_blinker_if_active and (in_changing or in_just_started)):
-        self.state.keep_ext_blinker_dir = active_dir_now
+        new_keep = active_dir_now
+      elif (keep_blinker_if_crossed or keep_blinker_if_active) and prev_keep != DIR_NONE:
+        new_keep = prev_keep
       else:
-        self.state.keep_ext_blinker_dir = DIR_NONE
+        new_keep = DIR_NONE
+      keep_changed = (new_keep != prev_keep)
+      self.state.keep_ext_blinker_dir = new_keep
       self.preblink.reset()
       self.state.phase = PHASE_IDLE
       self.state.crossed_boundary = False
+      self.state.phys_crossed = False
+      self.state.uncertain_center_seen = False
+      self.state.boost_started_this_lc = False
       self.state.saw_finishing = False
       self.state.change_start_mono = 0.0
       self.state.change_prev_center_y = None
+      self.state.change_min_line_dist = None
       self.state.lane1_blocked_s = 0.0
       self.state.right_clear_after_overtake_s = 0.0
       if discard_return:
         self.state.return_pending = False
         self.state.return_pending_mono = 0.0
+        self.state.overtake_target_track_id = -1
         self.state.seen_target_right = False
         self.state.passed_confirmed = False
         self.state.passed_confirmed_mono = 0.0
@@ -829,16 +890,17 @@ class OvertakeV2:
       self.state.boost_active_start_mono = 0.0
       self.state.boost_coast_start_mono = 0.0
       self.radar.reset_transient()
-      self._signal_writer.publish(
-        mode=self.mode,
-        state=SIGNAL_STATE_OFF,
-        session_id=self.state.boost_session_id,
-        session_start_mono=self.state.boost_session_start_mono,
-        boost_kph=0.0,
-        blinker_dir=self.state.keep_ext_blinker_dir,
-        force=(self.mode != 0),
-        now=t_now,
-      )
+      if was_dirty or keep_changed or self.state.keep_ext_blinker_dir != DIR_NONE:
+        self._signal_writer.publish(
+          mode=self.mode,
+          state=SIGNAL_STATE_OFF,
+          session_id=self.state.boost_session_id,
+          session_start_mono=self.state.boost_session_start_mono,
+          boost_kph=0.0,
+          blinker_dir=self.state.keep_ext_blinker_dir,
+          force=(was_dirty or keep_changed) and (self.mode != 0),
+          now=t_now,
+        )
     except Exception:
       self.state.phase = PHASE_IDLE
       self.state.boost_state = SIGNAL_STATE_OFF
@@ -1060,11 +1122,12 @@ class OvertakeV2:
     # Poll planner context (navi_motorway, e2e_stop, traffic_red, selfdrive_enabled, planner_fcw)
     self._last_ctx = self._ctx_reader.read(now)
 
-    # Clear exterior blinker carry-over once lane change completes
-    if lane_change_state == "off":
+    # Clear exterior blinker carry-over once lane change completes (flush bdir=0 to /dev/shm/params immediately)
+    if lane_change_state == "off" and self.state.keep_ext_blinker_dir != DIR_NONE:
       self.state.keep_ext_blinker_dir = DIR_NONE
+      self._publish_signal(now, force=(self.mode != 0))
 
-    # Auto-expire boost COAST back to OFF after 10 s (max physical coast 8 s) to stop idle IPC heartbeats
+    # Auto-expire boost COAST back to OFF after 10 s (max physical coast 8 s) and flush OFF once to stop idle heartbeats
     if (
       self.state.boost_state == SIGNAL_STATE_COAST
       and self.state.boost_coast_start_mono > 0.0
@@ -1072,6 +1135,7 @@ class OvertakeV2:
     ):
       self.state.boost_state = SIGNAL_STATE_OFF
       self.state.boost_coast_start_mono = 0.0
+      self._publish_signal(now, force=(self.mode != 0))
 
     # 1) Update all sensor/road/radar memories first
     mem = self._update_memories(
@@ -1209,6 +1273,7 @@ class OvertakeV2:
       left_side=left_side,
       right_side=right_side,
       mem=mem,
+      lane_change_need_torque=lane_change_need_torque,
       kick_supported=kick_supported,
     )
     if abort_out is not None:
@@ -1322,19 +1387,39 @@ class OvertakeV2:
       self.state.return_pending = False
     self.road.was_manual_lc = manual_lc_now
 
-    # Unsignaled manual lane change / steering discard of return_pending
+    # Unsignaled manual lane change / steering override immediately yields PHASE_OVERTAKING, PREBLINK, boost & return_pending
     center_y, y_left, y_right, center_reliable = self._extract_lane_center(modeldata)
+    preblink_manual_override = False
     if self.state.phase not in (PHASE_CHANGING_LEFT, PHASE_CHANGING_RIGHT):
-      if center_reliable and self.road.prev_center_y is not None and abs(center_y - self.road.prev_center_y) > CENTER_JUMP_LATCH_M:
-        if self.state.return_pending:
-          self.state.return_pending = False
-          self._set_cooldown(now, COOLDOWN_MANUAL_OP_S)
+      unsignaled_jump = (
+        lane_change_state == "off"
+        and center_reliable
+        and self.road.prev_center_y is not None
+        and abs(center_y - self.road.prev_center_y) > CENTER_JUMP_LATCH_M
+      )
       if bool(getattr(carstate, "steeringPressed", False)):
         self.road.steering_pressed_s += dt
-        if self.road.steering_pressed_s >= MANUAL_STEER_DISCARD_S and self.state.return_pending:
-          self.state.return_pending = False
       else:
         self.road.steering_pressed_s = 0.0
+      manual_steer_override = self.road.steering_pressed_s >= MANUAL_STEER_DISCARD_S
+      if unsignaled_jump or manual_steer_override:
+        if self.state.phase in (PHASE_PREBLINK_LEFT, PHASE_PREBLINK_RIGHT):
+          preblink_manual_override = True
+        elif self.state.phase == PHASE_OVERTAKING:
+          self.clear_all(
+            now,
+            discard_return=True,
+            keep_blinker_if_crossed=False,
+            keep_blinker_if_active=False,
+            reason="manual_unsignaled_lane_jump" if unsignaled_jump else "manual_steer_override",
+          )
+          self._set_cooldown(now, COOLDOWN_MANUAL_OP_S)
+        elif self.state.return_pending:
+          self.state.return_pending = False
+          if unsignaled_jump:
+            self._set_cooldown(now, COOLDOWN_MANUAL_OP_S)
+    else:
+      self.road.steering_pressed_s = 0.0
     self.road.prev_center_y = center_y if center_reliable else None
 
     # Radar & BSD sensor health gate (prevents treating dead/unreceived 0.0 as safe)
@@ -1653,6 +1738,7 @@ class OvertakeV2:
       self.radar.lead_slow_s = 0.0
       self.radar.lead_one_track_id = -1
 
+    lead_shifting_left_now = False
     if lead_one_status:
       self.radar.lead_missing_s = 0.0
       lead_v = finite_float(getattr(lead_one, "vLead", v_ego_ms), v_ego_ms)
@@ -1660,9 +1746,17 @@ class OvertakeV2:
         self.radar.lead_recovered_s = min(10.0, self.radar.lead_recovered_s + dt)
       else:
         self.radar.lead_recovered_s = 0.0
+      lead_shifting_left_now = self._is_lead_shifting_left(
+        lead_one, lead_rel_y_left, lead_path_y_right, lead_path_valid,
+      )
+      if lead_shifting_left_now:
+        self.radar.lead_shift_left_s = min(10.0, self.radar.lead_shift_left_s + dt)
+      else:
+        self.radar.lead_shift_left_s = 0.0
     else:
       self.radar.lead_missing_s = min(10.0, self.radar.lead_missing_s + dt)
       self.radar.lead_recovered_s = min(10.0, self.radar.lead_recovered_s + dt)
+      self.radar.lead_shift_left_s = 0.0
 
     route_fork_2km = self._is_route_fork_within_2km(carstate, carrot_man)
     return {
@@ -1674,6 +1768,7 @@ class OvertakeV2:
       "lead_rel_y_left": lead_rel_y_left,
       "lead_path_y_right": lead_path_y_right,
       "lead_path_valid": lead_path_valid,
+      "lead_shifting_left": lead_shifting_left_now,
       "is_highway": is_highway,
       "road_limit_kph": road_limit_kph,
       "traffic_red": traffic_red,
@@ -1684,6 +1779,7 @@ class OvertakeV2:
       "y_left": y_left,
       "y_right": y_right,
       "center_reliable": center_reliable,
+      "preblink_manual_override": preblink_manual_override,
       "left_edge": left_edge,
       "right_edge": right_edge,
       "lane_count": lane_count,
@@ -1705,6 +1801,7 @@ class OvertakeV2:
     left_side: Any,
     right_side: Any,
     mem: dict[str, Any],
+    lane_change_need_torque: int = 0,
     kick_supported: bool,
   ) -> OvertakeOutput | None:
     phase = self.state.phase
@@ -1757,26 +1854,80 @@ class OvertakeV2:
           reason="preblink_route_fork_2km",
         )
 
+      # Unsignaled manual lane change or >=0.5 s manual steering during preblink (incl. 50 ms handoff) -> immediate yield
+      if mem["preblink_manual_override"]:
+        can_abort = self._can_abort_active_lc(now, lane_change_state, enforce_time_limit=False, allow_after_cross=True)
+        self._set_cooldown(now, COOLDOWN_MANUAL_OP_S)
+        self.clear_all(
+          now,
+          discard_return=True,
+          keep_blinker_if_crossed=False,
+          keep_blinker_if_active=False,
+          reason="preblink_manual_override",
+        )
+        return OvertakeOutput(
+          auto_turn_signal_dir=DIR_NONE,
+          abort_lane_change=can_abort,
+          boost_state=SIGNAL_STATE_OFF,
+          reason="preblink_manual_override",
+        )
+
+      # Right-return preblink invalidated (e.g. 75 s TTL / lane drop / road exit cleared return_pending) -> cancel immediately
+      if (not is_left) and (not self.state.return_pending):
+        can_abort = self._can_abort_active_lc(now, lane_change_state, enforce_time_limit=False, allow_after_cross=True)
+        if can_abort:
+          self._set_cooldown(now, COOLDOWN_ABORT_S)
+          self.clear_all(
+            now,
+            discard_return=True,
+            keep_blinker_if_crossed=False,
+            keep_blinker_if_active=False,
+            reason="preblink_return_invalidated",
+          )
+        else:
+          self._cancel_preblink(now, cooldown_s=COOLDOWN_ABORT_S, discard_return=True)
+        return OvertakeOutput(
+          auto_turn_signal_dir=DIR_NONE,
+          abort_lane_change=can_abort,
+          boost_state=SIGNAL_STATE_OFF if can_abort else self.state.boost_state,
+          reason="preblink_return_invalidated",
+        )
+
       # Check if DesireHelper actually entered laneChangeStarting after start request
       if self.preblink.start_requested_mono > 0.0:
         if lane_change_state == "laneChangeStarting":
           self.state.phase = PHASE_CHANGING_LEFT if is_left else PHASE_CHANGING_RIGHT
           self.state.crossed_boundary = False
+          self.state.phys_crossed = False
+          self.state.uncertain_center_seen = False
+          self.state.boost_started_this_lc = False
           self.state.saw_finishing = False
           self.state.change_start_mono = now
           self.state.change_prev_center_y = mem["center_y"] if mem["center_reliable"] else None
+          self.state.change_min_line_dist = None
           if not mem["center_reliable"]:
             self.state.crossed_boundary = True
+            self.state.uncertain_center_seen = True
           else:
             d_toward = mem["center_y"] if is_left else -mem["center_y"]
             dist_to_target = (-mem["y_left"]) if is_left else mem["y_right"]
+            self.state.change_min_line_dist = dist_to_target
             if d_toward >= BOUNDARY_TOWARD_MAX_M or dist_to_target <= BOUNDARY_LINE_DIST_MIN_M:
               self.state.crossed_boundary = True
+            if d_toward >= PHYS_CROSS_TOWARD_M or dist_to_target <= PHYS_CROSS_LINE_DIST_M:
+              self.state.phys_crossed = True
           self.preblink.reset()
-          # Boost starts on LEFT only if already crossed boundary, road env valid, and NOT in section control / gasPressed
+          # Boost starts on LEFT only if genuinely committed (>=0.50 m / phys_crossed / faint lines), road env valid, no gas/section
+          boost_commit_ok = (
+            self.state.phys_crossed
+            or self.state.uncertain_center_seen
+            or (mem["center_reliable"] and (mem["center_y"] if is_left else -mem["center_y"]) >= BOUNDARY_TOWARD_MAX_M)
+          )
           if (
             is_left
             and self.state.crossed_boundary
+            and boost_commit_ok
+            and not self._left_lc_remained_behind_target(radarstate, mem)
             and self.boost_kph > 0.0
             and mem["road_env_ok"]
             and not mem["route_fork_2km"]
@@ -1784,6 +1935,7 @@ class OvertakeV2:
             and not bool(getattr(carstate, "gasPressed", False))
           ):
             self._start_boost_session(now)
+            self.state.boost_started_this_lc = True
           elif not is_left and self.state.boost_state == SIGNAL_STATE_ACTIVE:
             self._enter_boost_coast(now)
           return OvertakeOutput(
@@ -1797,6 +1949,27 @@ class OvertakeV2:
         if (now - self.preblink.start_requested_mono) > START_CONFIRM_TIMEOUT_S:
           self._cancel_preblink(now, cooldown_s=COOLDOWN_ABORT_S, discard_return=False)
           return OvertakeOutput(reason="start_confirm_timeout")
+        # Re-verify blinker output, torque setting (only 0 allows auto LC), and full final_start_gate before every re-request tick
+        if not self._blinker_output_enabled(kick_supported):
+          self._cancel_preblink(now, cooldown_s=COOLDOWN_ABORT_S, discard_return=False)
+          return OvertakeOutput(reason="preblink_auto_blinker_disabled")
+        if lane_change_need_torque != 0:
+          self._cancel_preblink(now, cooldown_s=COOLDOWN_ABORT_S, discard_return=False)
+          return OvertakeOutput(reason="preblink_need_torque_enabled")
+        retry_ok, retry_reason = self.final_start_gate(
+          now=now,
+          carstate=carstate,
+          modeldata=modeldata,
+          radarstate=radarstate,
+          carrot_man=carrot_man,
+          left_side=left_side,
+          right_side=right_side,
+          mem=mem,
+          side=side_name,
+        )
+        if not retry_ok:
+          self._cancel_preblink(now, cooldown_s=COOLDOWN_ABORT_S, discard_return=False)
+          return OvertakeOutput(reason=f"start_retry_reject:{retry_reason}")
         return OvertakeOutput(
           active=True,
           phase=phase,
@@ -1807,15 +1980,27 @@ class OvertakeV2:
           reason="waiting_lc_start",
         )
 
-      # Live toggle-off of AutoBlinkerControl / CanfdBlinkerKick during preblink -> cancel immediately
+      # Live toggle-off of AutoBlinkerControl / CanfdBlinkerKick or need-torque != 0 during preblink
       if not self._blinker_output_enabled(kick_supported):
         self._cancel_preblink(now, cooldown_s=COOLDOWN_ABORT_S, discard_return=False)
         return OvertakeOutput(reason="preblink_auto_blinker_disabled")
+      if lane_change_need_torque != 0:
+        self._cancel_preblink(now, cooldown_s=COOLDOWN_ABORT_S, discard_return=False)
+        return OvertakeOutput(reason="preblink_need_torque_enabled")
 
-      # Left-only lead recovery / disappearance cancel (0.5 s debounce; NEVER applied to right return)
+      # Left-only lead recovery / disappearance (0.5 s) & simultaneous left-overtake drift (0.25 s debounce)
       if is_left and self.radar.lead_recovered_s >= PREBLINK_LEAD_RECOVER_S:
         self._cancel_preblink(now, cooldown_s=COOLDOWN_ABORT_S, discard_return=False)
         return OvertakeOutput(reason="preblink_lead_recovered")
+      if is_left and self.radar.lead_shift_left_s >= (PREBLINK_LEAD_SHIFT_CONFIRM_S - 1e-6):
+        self._cancel_preblink(now, cooldown_s=COOLDOWN_ABORT_S, discard_return=False)
+        return OvertakeOutput(reason="preblink_lead_shifting_left")
+
+      # Re-verify DesireHelper SideState availability throughout preblink (prevents forcing LC when side closes)
+      side_obj = left_side if is_left else right_side
+      if not bool(getattr(side_obj, "lane_change_available", False)):
+        self._cancel_preblink(now, cooldown_s=COOLDOWN_ABORT_S, discard_return=False)
+        return OvertakeOutput(reason=f"preblink_dh_{side_name}_unavailable")
 
       # Continuous safety gate check during preblink (including right _target_front_ok every tick)
       safe, reason = self.check_lane_change_safe(
@@ -1918,10 +2103,26 @@ class OvertakeV2:
             reason="lc_external_abort",
           )
         if is_left:
+          if self._left_lc_remained_behind_target(radarstate, mem):
+            self.clear_all(now, discard_return=True, keep_blinker_if_crossed=False, reason="left_lc_not_crossed")
+            self._set_cooldown(now, COOLDOWN_ABORT_S)
+            return OvertakeOutput(
+              active=False,
+              phase=PHASE_IDLE,
+              boost_state=SIGNAL_STATE_OFF,
+              reason="left_lc_not_crossed",
+            )
+          already_boosted = self.state.boost_started_this_lc
           self.state.phase = PHASE_OVERTAKING
           self.state.overtake_complete_mono = now
           self.state.crossed_boundary = False
+          self.state.phys_crossed = False
+          self.state.uncertain_center_seen = False
+          self.state.boost_started_this_lc = False
           self.state.saw_finishing = False
+          self.state.change_prev_center_y = None
+          self.state.change_min_line_dist = None
+          self.state.overtake_target_track_id = -1
           self.state.lane1_blocked_s = 0.0
           self.state.right_clear_after_overtake_s = 0.0
           self.state.seen_target_right = False
@@ -1933,9 +2134,11 @@ class OvertakeV2:
             self.state.return_pending_mono = now
           else:
             self.state.return_pending = False
-          # If boost hasn't started yet (fast LC), start now if boost enabled, road env valid, and NOT in section control / gasPressed
+          # If boost hasn't started yet (fast LC), start now if boost enabled, road env valid, and NOT in section control / gasPressed / cooldown
           if (
             self.boost_kph > 0.0
+            and not already_boosted
+            and now >= self.state.cooldown_until_mono
             and self.state.boost_state == SIGNAL_STATE_OFF
             and mem["road_env_ok"]
             and not mem["route_fork_2km"]
@@ -1952,7 +2155,12 @@ class OvertakeV2:
         # Right return finished -> IDLE + cooldown + coast boost off
         self.state.phase = PHASE_IDLE
         self.state.crossed_boundary = False
+        self.state.phys_crossed = False
+        self.state.uncertain_center_seen = False
+        self.state.boost_started_this_lc = False
         self.state.saw_finishing = False
+        self.state.change_prev_center_y = None
+        self.state.change_min_line_dist = None
         self.state.return_pending = False
         self.state.seen_target_right = False
         self.state.passed_confirmed = False
@@ -1970,30 +2178,65 @@ class OvertakeV2:
       if lane_change_state == "laneChangeFinishing":
         self.state.saw_finishing = True
 
+      # Track early anti-countersteer latch (crossed_boundary) AND strict real-crossing proof (phys_crossed) separately
+      early_crossed_now = False
+      if not mem["center_reliable"]:
+        self.state.uncertain_center_seen = True
+        self.state.change_prev_center_y = None
+      else:
+        d_toward_now = mem["center_y"] if is_left else -mem["center_y"]
+        dist_to_target_now = (-mem["y_left"]) if is_left else mem["y_right"]
+        jump_now = (
+          self.state.change_prev_center_y is not None
+          and abs(mem["center_y"] - self.state.change_prev_center_y) > CENTER_JUMP_LATCH_M
+        )
+        min_d = (
+          dist_to_target_now
+          if self.state.change_min_line_dist is None
+          else min(self.state.change_min_line_dist, dist_to_target_now)
+        )
+        relabel_jump = (
+          min_d < UNCROSSED_RELABEL_NEAR_M
+          and (dist_to_target_now - min_d) > UNCROSSED_RELABEL_JUMP_M
+        )
+        self.state.change_min_line_dist = min_d
+        early_crossed_now = (
+          d_toward_now >= BOUNDARY_TOWARD_MAX_M
+          or dist_to_target_now <= BOUNDARY_LINE_DIST_MIN_M
+          or jump_now
+        )
+        if (
+          d_toward_now >= PHYS_CROSS_TOWARD_M
+          or dist_to_target_now <= PHYS_CROSS_LINE_DIST_M
+          or jump_now
+          or relabel_jump
+        ):
+          self.state.phys_crossed = True
+        self.state.change_prev_center_y = mem["center_y"]
+
       # Update crossed_boundary one-way latch (signed toward-target + K8 half-width line distance)
-      was_crossed = self.state.crossed_boundary
       if not self.state.crossed_boundary:
         if lane_change_state == "laneChangeFinishing":
           self.state.crossed_boundary = True
         elif not mem["center_reliable"]:
           # Uncertain lane position mid-change -> fail-safe latch (never counter-steer blind)
           self.state.crossed_boundary = True
-        else:
-          d_toward = mem["center_y"] if is_left else -mem["center_y"]
-          dist_to_target = (-mem["y_left"]) if is_left else mem["y_right"]
-          jump = (
-            self.state.change_prev_center_y is not None
-            and abs(mem["center_y"] - self.state.change_prev_center_y) > CENTER_JUMP_LATCH_M
-          )
-          if d_toward >= BOUNDARY_TOWARD_MAX_M or dist_to_target <= BOUNDARY_LINE_DIST_MIN_M or jump:
-            self.state.crossed_boundary = True
-          self.state.change_prev_center_y = mem["center_y"]
+        elif early_crossed_now or self.state.phys_crossed:
+          self.state.crossed_boundary = True
 
-      # Start boost on LEFT overtake once car actually commits across boundary (never inside section control or gasPressed)
+      # Start boost on LEFT overtake once car genuinely commits leftward (>=0.50 m / phys_crossed / faint lines),
+      # never on a tiny in-lane drift or uncrossed laneChangeFinishing (and never inside section control or gasPressed).
+      boost_commit_ok = (
+        self.state.phys_crossed
+        or self.state.uncertain_center_seen
+        or (mem["center_reliable"] and (mem["center_y"] if is_left else -mem["center_y"]) >= BOUNDARY_TOWARD_MAX_M)
+      )
       if (
         is_left
         and self.state.crossed_boundary
-        and not was_crossed
+        and not self.state.boost_started_this_lc
+        and self.state.boost_state == SIGNAL_STATE_OFF
+        and boost_commit_ok
         and self.boost_kph > 0.0
         and mem["road_env_ok"]
         and not mem["route_fork_2km"]
@@ -2001,6 +2244,7 @@ class OvertakeV2:
         and not bool(getattr(carstate, "gasPressed", False))
       ):
         self._start_boost_session(now)
+        self.state.boost_started_this_lc = True
       if self.state.boost_state != SIGNAL_STATE_OFF and mem["in_section_control"]:
         self.state.boost_state = SIGNAL_STATE_OFF
         self.state.boost_coast_start_mono = 0.0
@@ -2060,9 +2304,12 @@ class OvertakeV2:
             self.preblink.reset()
             self.state.phase = PHASE_OVERTAKING if self.state.return_pending else PHASE_IDLE
             self.state.crossed_boundary = False
+            self.state.phys_crossed = False
+            self.state.uncertain_center_seen = False
             self.state.saw_finishing = False
             self.state.change_start_mono = 0.0
             self.state.change_prev_center_y = None
+            self.state.change_min_line_dist = None
             self.state.keep_ext_blinker_dir = DIR_NONE
             self.state.boost_state = SIGNAL_STATE_OFF
             self.state.boost_active_start_mono = 0.0
@@ -2121,10 +2368,10 @@ class OvertakeV2:
     ):
       self.state.seen_target_right = True
 
-    # Guard against premature pass confirm if the overtaken slow vehicle is still ahead in lane 2
+    # Guard against premature pass confirm if the overtaken slow vehicle is still ahead in lane 2 (aligned with 95 m preempt range)
     lead_right = getattr(radarstate, "leadRight", None)
     slow_target_still_ahead = (CORNER_INVALID_DIST_M < rf < F22_RF_AHEAD_HOLD_M) or any(
-      0.1 < finite_float(getattr(trk, "dRel", 999.0), 999.0) < 60.0
+      0.1 < finite_float(getattr(trk, "dRel", 999.0), 999.0) <= PREEMPT_OVERTAKE_MAX_M
       and finite_float(getattr(trk, "vLead", 99.0), 99.0) <= (self.state.overtake_target_v_ms + 10.0 * KPH_TO_MS)
       for trk, _ in self._iter_adjacent_tracks(radarstate, "right")
     )
@@ -2249,7 +2496,7 @@ class OvertakeV2:
     if now < self.state.cooldown_until_mono or now < self.road.esp_active_hold_until:
       return OvertakeOutput(active=True, phase=PHASE_OVERTAKING, boost_state=self.state.boost_state, reason="return_cooldown")
 
-    if gas_pressed or mem["route_fork_2km"] or lane_change_need_torque > 0:
+    if gas_pressed or mem["route_fork_2km"] or lane_change_need_torque != 0:
       return OvertakeOutput(active=True, phase=PHASE_OVERTAKING, boost_state=self.state.boost_state, reason="return_hold_driver_or_route")
 
     if not self.state.passed_confirmed:
@@ -2321,7 +2568,7 @@ class OvertakeV2:
       return OvertakeOutput(reason="gas_pressed")
     if now < self.state.cooldown_until_mono or now < self.road.esp_active_hold_until:
       return OvertakeOutput(reason="cooldown")
-    if lane_change_need_torque > 0:
+    if lane_change_need_torque != 0:
       return OvertakeOutput(reason="need_torque_enabled")
     if not self._blinker_output_enabled(kick_supported):
       return OvertakeOutput(reason="auto_blinker_disabled")
@@ -2357,19 +2604,7 @@ class OvertakeV2:
       return OvertakeOutput(reason="lead_accelerating")
 
     # Simultaneous overtake block (curve-compensated lane-relative offset & lateral velocity; + is LEFT)
-    lead_y = finite_float(getattr(lead_one, "yRel", 0.0), 0.0)
-    lead_vlat = finite_float(getattr(lead_one, "vLat", 0.0), 0.0)
-    if mem["lead_path_valid"]:
-      rel_y_left = mem["lead_rel_y_left"]
-      straight_road = abs(mem["lead_path_y_right"]) < STRAIGHT_PATH_Y_MAX_M
-      eff_rel_vlat = max(self.radar.lead_rel_vlat_ema, lead_vlat) if straight_road else self.radar.lead_rel_vlat_ema
-      if (
-        rel_y_left > LEAD_LEFT_DRIFT_Y_M
-        or (rel_y_left > LEAD_LEFT_DRIFT_COMB_Y_M and eff_rel_vlat > LEAD_LEFT_DRIFT_VLAT_MS)
-        or (straight_road and lead_vlat > LEAD_LEFT_DRIFT_VLAT_MS)
-      ):
-        return OvertakeOutput(reason="lead_shifting_left")
-    elif lead_y > LEAD_LEFT_DRIFT_Y_M or lead_vlat > LEAD_LEFT_DRIFT_VLAT_MS:
+    if mem["lead_shifting_left"]:
       return OvertakeOutput(reason="lead_shifting_left")
 
     # Congestion block: BOTH ego AND leadLeft (< 100 m) below 65% of base_v_cruise
@@ -2417,9 +2652,10 @@ class OvertakeV2:
     if not safe:
       return OvertakeOutput(reason=f"overtake_blocked:{reason}")
 
-    # Record start metadata for F22 & lane-drop checks, then start left preblink (boost stays OFF!)
+    # Record start metadata for F22, uncrossed-LC guard & lane-drop checks, then start left preblink (boost stays OFF!)
     self.state.overtake_start_lane_count = mem["lane_count"]
     self.state.overtake_target_v_ms = lead_v
+    self.state.overtake_target_track_id = _opt_int(lead_one, "radarTrackId", -1)
     self._begin_preblink(now, DIR_LEFT, kick_supported)
     return OvertakeOutput(
       active=True,
@@ -2627,11 +2863,17 @@ class OvertakeV2:
     if not safe:
       return False, reason
 
+    side_obj = left_side if side == "left" else right_side
+    if not bool(getattr(side_obj, "lane_change_available", False)):
+      return False, f"gate_dh_{side}_unavailable"
+
     if side == "left":
       if self.radar.lead_missing_s >= GATE_LEAD_MISSING_MAX_S:
         return False, "gate_lead_missing"
       if self.radar.lead_recovered_s >= PREBLINK_LEAD_RECOVER_S:
         return False, "gate_lead_recovered"
+      if self.radar.lead_shift_left_s >= (PREBLINK_LEAD_SHIFT_CONFIRM_S - 1e-6):
+        return False, "gate_lead_shifting_left"
       lead_one = getattr(radarstate, "leadOne", None)
       if lead_one is None or not bool(getattr(lead_one, "status", False)):
         return False, "gate_no_lead"
@@ -2762,7 +3004,7 @@ class OvertakeV2:
       hist.popleft()
     if len(hist) >= 2:
       vals = [v for _, v in hist]
-      if (max(vals) - min(vals)) >= EDGE_JUMP_M:
+      if (max(vals) - min(vals)) >= EDGE_JUMP_M and min(vals) <= EDGE_JUMP_NEAR_MAX_M:
         if is_left:
           self.road.left_edge_hold_until = max(self.road.left_edge_hold_until, now + EDGE_HOLD_S)
         else:
@@ -3115,6 +3357,47 @@ class OvertakeV2:
             return False
 
     return True
+
+  def _is_lead_shifting_left(
+    self,
+    lead_one: Any,
+    lead_rel_y_left: float,
+    lead_path_y_right: float,
+    lead_path_valid: bool,
+  ) -> bool:
+    """Detect lead vehicle simultaneously drifting/changing into the left lane (+ is LEFT)."""
+    if lead_one is None or not bool(getattr(lead_one, "status", False)):
+      return False
+    lead_y = finite_float(getattr(lead_one, "yRel", 0.0), 0.0)
+    lead_vlat = finite_float(getattr(lead_one, "vLat", 0.0), 0.0)
+    if lead_path_valid:
+      straight_road = abs(lead_path_y_right) < STRAIGHT_PATH_Y_MAX_M
+      eff_rel_vlat = max(self.radar.lead_rel_vlat_ema, lead_vlat) if straight_road else self.radar.lead_rel_vlat_ema
+      return (
+        lead_rel_y_left > LEAD_LEFT_DRIFT_Y_M
+        or (lead_rel_y_left > LEAD_LEFT_DRIFT_COMB_Y_M and eff_rel_vlat > LEAD_LEFT_DRIFT_VLAT_MS)
+        or (straight_road and lead_vlat > LEAD_LEFT_DRIFT_VLAT_MS)
+      )
+    return lead_y > LEAD_LEFT_DRIFT_Y_M or lead_vlat > LEAD_LEFT_DRIFT_VLAT_MS
+
+  def _left_lc_remained_behind_target(self, radarstate: Any, mem: dict[str, Any]) -> bool:
+    """Detect a left LC that ended via laneChangeFinishing without physically crossing out of the ego lane."""
+    if self.state.phys_crossed or self.state.uncertain_center_seen:
+      return False
+    lead_one = getattr(radarstate, "leadOne", None)
+    if lead_one is None or not bool(getattr(lead_one, "status", False)):
+      return False
+    d_rel = finite_float(getattr(lead_one, "dRel", 999.0), 999.0)
+    if not (0.1 < d_rel <= PREEMPT_OVERTAKE_MAX_M):
+      return False
+    tid_now = _opt_int(lead_one, "radarTrackId", -1)
+    if self.state.overtake_target_track_id >= 0 and tid_now >= 0:
+      return tid_now == self.state.overtake_target_track_id
+    v_lead = finite_float(getattr(lead_one, "vLead", 99.0), 99.0)
+    return (
+      v_lead <= (self.state.overtake_target_v_ms + UNCROSSED_LEAD_SPEED_TOL_MS)
+      and v_lead <= (mem["eff_cruise_ms"] - LEAD_SLOW_MARGIN_MS)
+    )
 
   def _check_return_invalidation(self, now: float, carstate: Any, mem: dict[str, Any]) -> None:
     if not self.state.return_pending:
