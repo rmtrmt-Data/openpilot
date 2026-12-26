@@ -129,8 +129,24 @@ CORNER_EMA_ALPHA = 0.35
 CORNER_VALID_UPDATES_MIN = 2
 REAR_ABS_BLOCK_M = 20.0
 REAR_CHECK_MAX_M = 25.0
-REAR_SATURATED_ENTER_M = 24.8
+REAR_SATURATED_ENTER_M = 24.85
 REAR_SATURATED_EXIT_M = 24.4
+REAR_RECEDED_MIN_LAST_M = 18.0
+REAR_RECEDED_MIN_DELTA_M = -0.05
+REAR_RECEDED_MIN_GAIN_M = 0.3
+REAR_RECEDED_GRACE_S = 0.50
+REAR_FAR_HOLD_S = 1.0
+REAR_EXIT_SAT_TTC_HOLD_S = 0.50
+REAR_TTC_HOLD_S = 1.0
+REAR_TTC_MIN_SAMPLES = 6
+REAR_TTC_MAX_SAMPLES = 11
+REAR_TTC_JUMP_RESET_M = 2.5
+REAR_TTC_CLOSING_MIN_MS = 1.5
+REAR_TTC_RECEDE_RELEASE_MS = 0.5
+REAR_TTC_HIGH_SPEED_MS = 95.0 * KPH_TO_MS
+REAR_TTC_LIMIT_HIGH_S = 5.5
+REAR_TTC_LIMIT_LOW_S = 4.5
+REAR_ADJ_LAT_MAX_M = 4.6
 REAR_RECEDE_MIN_MS = 1.0
 FRONT_ABS_BLOCK_M = 20.0
 FRONT_APPROACH_MAX_M = 45.0
@@ -139,6 +155,17 @@ ABORT_SIDE_DIST_M = 18.0
 ABORT_APPROACH_FRAMES = 2
 SIDE_CLEAR_REQ_S = 2.5
 DISPLAY_ICON_MAX_AGE_MS = 500
+RADAR_MD_MAX_GAP_S = 0.30
+
+# Adjacent multi-track & F22 bounds
+ADJ_TRACK_MAX_DPATH_M = 5.2
+ADJ_TRACK_SBS_MIN_M = -15.0
+ADJ_TRACK_SBS_MAX_M = 5.0
+ADJ_TRACK_REAR_MIN_M = -25.0
+ADJ_TRACK_REAR_MIN_VREL_MS = -1.0
+F22_RF_PASS_MAX_M = 15.0
+F22_RR_PASS_MAX_M = 10.0
+F22_RF_AHEAD_HOLD_M = 24.9
 
 # Target front & lead slow rules
 STOPPED_FAR_SPEED_MS = 40.0 * KPH_TO_MS
@@ -323,6 +350,17 @@ class CornerChannelState:
   approach_frames: int = 0
   sudden_close_abort: bool = False
   saturated: bool = False
+  # Rear saturation distinction (receded_out vs far_approaching) & OLS TTC state
+  last_raw_dist: float = 0.0
+  last_delta_m: float = 0.0
+  recede_min_dist_m: float = 0.0
+  receded_out: bool = False
+  receded_grace_s: float = 0.0
+  far_approaching: bool = False
+  far_hold_s: float = 0.0
+  ttc_hist: deque = field(default_factory=lambda: deque(maxlen=REAR_TTC_MAX_SAMPLES))
+  ttc_hold_s: float = 0.0
+  ttc_closing: bool = False
 
   def reset(self) -> None:
     self.prev_dist = 0.0
@@ -334,18 +372,115 @@ class CornerChannelState:
     self.sudden_close_abort = False
     self.saturated = False
 
-  def update(self, dist: float, now: float) -> None:
+  def _update_rear_ols_ttc(self, d: float, now: float, lat: float, v_ego_ms: float, dt: float, was_far: bool) -> None:
+    if d <= CORNER_INVALID_DIST_M or d >= self.sat_enter_m:
+      self.ttc_hist.clear()
+      self.ttc_closing = False
+      self.ttc_hold_s = max(0.0, self.ttc_hold_s - dt)
+      return
+    if was_far and d >= REAR_RECEDED_MIN_LAST_M and not self.ttc_hist:
+      self.ttc_hold_s = max(self.ttc_hold_s, REAR_EXIT_SAT_TTC_HOLD_S)
+    if self.ttc_hist:
+      last_t, last_d = self.ttc_hist[-1]
+      if abs(last_d - d) >= REAR_TTC_JUMP_RESET_M or now < last_t or (now - last_t) > 0.35:
+        self.ttc_hist.clear()
+    if not self.ttc_hist or now > self.ttc_hist[-1][0]:
+      self.ttc_hist.append((now, d))
+    n = len(self.ttc_hist)
+    if n >= REAR_TTC_MIN_SAMPLES:
+      t0 = self.ttc_hist[0][0]
+      ts = [pt[0] - t0 for pt in self.ttc_hist]
+      ds = [pt[1] for pt in self.ttc_hist]
+      t_mean = sum(ts) / n
+      d_mean = sum(ds) / n
+      num = sum((tk - t_mean) * (dk - d_mean) for tk, dk in zip(ts, ds))
+      den = sum((tk - t_mean) * (tk - t_mean) for tk in ts)
+      if den > 1e-6:
+        slope = num / den
+        abs_lat = abs(finite_float(lat, 0.0))
+        adjacent = (not (0.5 <= abs_lat <= 6.0)) or (abs_lat <= REAR_ADJ_LAT_MAX_M)
+        ttc_limit = REAR_TTC_LIMIT_HIGH_S if v_ego_ms >= REAR_TTC_HIGH_SPEED_MS else REAR_TTC_LIMIT_LOW_S
+        if adjacent and (-slope) >= REAR_TTC_CLOSING_MIN_MS and (d / (-slope)) < ttc_limit:
+          self.ttc_closing = True
+          self.ttc_hold_s = REAR_TTC_HOLD_S
+          return
+        if slope > REAR_TTC_RECEDE_RELEASE_MS:
+          self.ttc_closing = False
+          self.ttc_hold_s = 0.0
+          return
+    self.ttc_closing = False
+    self.ttc_hold_s = max(0.0, self.ttc_hold_s - dt)
+
+  def update(self, dist: float, now: float, *, lat: float = 0.0, v_ego_ms: float = 0.0, dt: float = 0.05) -> None:
     self.sudden_close_abort = False
     d = finite_float(dist, 0.0)
-    if d <= CORNER_INVALID_DIST_M:
+    safe_dt = clip_float(finite_float(dt, 0.05), 0.0, 0.25)
+
+    # Rear channel saturation distinction (receded_out vs far_approaching) & OLS TTC
+    if self.sat_enter_m > 0.0:
+      was_far = self.far_approaching
+      was_saturated = self.saturated
+      if d <= CORNER_INVALID_DIST_M:
+        self.far_approaching = False
+        self.receded_grace_s = REAR_RECEDED_GRACE_S if self.receded_out else max(0.0, self.receded_grace_s - safe_dt)
+        self.receded_out = False
+        self.far_hold_s = max(0.0, self.far_hold_s - safe_dt)
+        self.last_delta_m = 0.0
+        self.last_raw_dist = 0.0
+        self.recede_min_dist_m = 0.0
+        self._update_rear_ols_ttc(0.0, now, lat, v_ego_ms, safe_dt, was_far)
+        self.reset()
+        return
+      exit_thresh = self.sat_exit_m if self.sat_exit_m > 0.0 else self.sat_enter_m
+      in_sat = (d >= self.sat_enter_m) or (was_saturated and d > exit_thresh)
+      if not in_sat:
+        self.far_approaching = False
+        self.saturated = False
+        if (not was_saturated) and (CORNER_INVALID_DIST_M < self.last_raw_dist < self.sat_enter_m):
+          delta_raw = d - self.last_raw_dist
+          self.last_delta_m = delta_raw
+          if delta_raw >= REAR_RECEDED_MIN_DELTA_M:
+            if self.recede_min_dist_m <= CORNER_INVALID_DIST_M:
+              self.recede_min_dist_m = self.last_raw_dist
+            else:
+              self.recede_min_dist_m = min(self.recede_min_dist_m, self.last_raw_dist)
+          else:
+            self.recede_min_dist_m = d
+        else:
+          self.last_delta_m = 0.0
+          self.recede_min_dist_m = d
+        self.receded_grace_s = 0.0
+        self.receded_out = False
+        self.far_hold_s = 0.0
+        self._update_rear_ols_ttc(d, now, lat, v_ego_ms, safe_dt, was_far)
+        self.last_raw_dist = d
+      else:
+        abs_lat = abs(finite_float(lat, 0.0))
+        adjacent = (not (0.5 <= abs_lat <= 6.0)) or (abs_lat <= REAR_ADJ_LAT_MAX_M)
+        if not was_saturated:
+          recede_gain = (
+            (self.last_raw_dist - self.recede_min_dist_m)
+            if self.recede_min_dist_m > CORNER_INVALID_DIST_M
+            else 0.0
+          )
+          self.receded_out = (
+            (
+              self.last_raw_dist >= REAR_RECEDED_MIN_LAST_M
+              and self.last_delta_m >= REAR_RECEDED_MIN_DELTA_M
+              and recede_gain >= REAR_RECEDED_MIN_GAIN_M
+            )
+            or (self.last_raw_dist <= CORNER_INVALID_DIST_M and self.receded_grace_s > 0.0)
+          )
+        self.receded_grace_s = 0.0
+        self.recede_min_dist_m = 0.0
+        self.saturated = True
+        self.far_approaching = adjacent and (not self.receded_out)
+        self.far_hold_s = REAR_FAR_HOLD_S if self.far_approaching else 0.0
+        self._update_rear_ols_ttc(self.sat_enter_m, now, lat, v_ego_ms, safe_dt, was_far)
+        self.last_raw_dist = d
+    elif d <= CORNER_INVALID_DIST_M:
       self.reset()
       return
-
-    if self.sat_enter_m > 0.0:
-      if d >= self.sat_enter_m:
-        self.saturated = True
-      elif d <= self.sat_exit_m:
-        self.saturated = False
 
     if self.prev_dist <= CORNER_INVALID_DIST_M or self.prev_update_mono <= 0.0:
       self.prev_dist = d
@@ -372,10 +507,10 @@ class CornerChannelState:
       return
 
     # Only differentiate on real distance change with dt >= 0.04s to avoid 0.0 dilution & 0x1EA/0x162 phase spikes.
-    dt = now - self.prev_update_mono
+    dt_step = now - self.prev_update_mono
     did_update = False
-    if abs(delta) > 1e-4 and dt >= CORNER_MIN_DT_S:
-      raw_rate = clip_float(delta / dt, -50.0, 50.0)
+    if abs(delta) > 1e-4 and dt_step >= CORNER_MIN_DT_S:
+      raw_rate = clip_float(delta / dt_step, -50.0, 50.0)
       if self.valid_updates <= 1:
         self.d_rate = raw_rate
       else:
@@ -385,7 +520,7 @@ class CornerChannelState:
       self.valid_updates += 1
       self.d_rate_valid = self.valid_updates >= CORNER_VALID_UPDATES_MIN
       did_update = True
-    elif dt > 0.6:
+    elif dt_step > 0.6:
       # Stationary / saturated (e.g. stuck at 24.9 m): rate decays toward 0.0 and stays valid.
       self.d_rate = 0.0
       self.prev_update_mono = now
@@ -449,6 +584,9 @@ class RadarMem:
   left_stop150_s: float = 0.0
   right_stop150_s: float = 0.0
   sensors_healthy: bool = False
+  lead_one_track_id: int = -1
+  last_radar_md_ns: int = 0
+  last_radar_md_rx_mono: float = 0.0
   prev_lead_rel_y: float | None = None
   prev_lead_d_rel: float = 0.0
   lead_rel_vlat_ema: float = 0.0
@@ -458,6 +596,7 @@ class RadarMem:
     self.lead_missing_s = 0.0
     self.lead_recovered_s = 0.0
     self.right_front_clear_s = 0.0
+    self.lead_one_track_id = -1
     self.prev_lead_rel_y = None
     self.prev_lead_d_rel = 0.0
     self.lead_rel_vlat_ema = 0.0
@@ -1205,26 +1344,49 @@ class OvertakeV2:
       radar_fault = any(bool(getattr(radar_errors, f, False)) for f in (
         "canError", "radarFault", "wrongConfig", "radarUnavailableTemporary",
       ))
+    radar_md_stale = False
+    md_ns = _opt_int(radarstate, "mdMonoTime", 0) if radarstate is not None else 0
+    if md_ns > 0:
+      if md_ns != self.radar.last_radar_md_ns:
+        if self.radar.last_radar_md_ns > 0:
+          md_dt = (md_ns - self.radar.last_radar_md_ns) * 1e-9
+          radar_md_stale = not (0.0 < md_dt <= RADAR_MD_MAX_GAP_S)
+        self.radar.last_radar_md_ns = md_ns
+        self.radar.last_radar_md_rx_mono = now
+      elif (now - self.radar.last_radar_md_rx_mono) > RADAR_MD_MAX_GAP_S:
+        radar_md_stale = True
     tbt_rear_ok = bool(getattr(carstate, "tbtRearInputsAvailable", True))
     icon_mono = int(getattr(carstate, "stockDisplayIconMonoTime", 0) or 0)
     icon_age_ms = int(getattr(carstate, "stockDisplayIconAgeMs", 0) or 0)
     # If stockDisplayIconMonoTime field exists on schema, require fresh 0x162 (< 500 ms).
     icon_ok = (icon_mono > 0 and 0 <= icon_age_ms < DISPLAY_ICON_MAX_AGE_MS) if hasattr(carstate, "stockDisplayIconMonoTime") else True
-    self.radar.sensors_healthy = (not radar_fault) and tbt_rear_ok and icon_ok
+    self.radar.sensors_healthy = (not radar_fault) and (not radar_md_stale) and tbt_rear_ok and icon_ok
 
     # Update 4 independent corner radar channels
     lf = finite_float(getattr(carstate, "leftLongDist", 0.0), 0.0)
     lr = finite_float(getattr(carstate, "leftRearLongDist", 0.0), 0.0)
+    lr_lat = finite_float(getattr(carstate, "leftRearLatDist", 0.0), 0.0)
     rf = finite_float(getattr(carstate, "rightLongDist", 0.0), 0.0)
     rr = finite_float(getattr(carstate, "rightRearLongDist", 0.0), 0.0)
-    self.radar.left_front.update(lf, now)
-    self.radar.left_rear.update(lr, now)
-    self.radar.right_front.update(rf, now)
-    self.radar.right_rear.update(rr, now)
+    rr_lat = finite_float(getattr(carstate, "rightRearLatDist", 0.0), 0.0)
+    self.radar.left_front.update(lf, now, dt=dt)
+    self.radar.left_rear.update(lr, now, lat=lr_lat, v_ego_ms=v_ego_ms, dt=dt)
+    self.radar.right_front.update(rf, now, dt=dt)
+    self.radar.right_rear.update(rr, now, lat=rr_lat, v_ego_ms=v_ego_ms, dt=dt)
 
     # Update left/right side_clear_s timers
-    left_bsd = bool(getattr(carstate, "leftBlindspot", False) or getattr(carstate, "leftBlindspotOem", False))
-    right_bsd = bool(getattr(carstate, "rightBlindspot", False) or getattr(carstate, "rightBlindspotOem", False))
+    left_bsd = bool(
+      getattr(carstate, "leftBlindspot", False)
+      or getattr(carstate, "leftBlindspotOem", False)
+      or getattr(carstate, "leftBlindspotOnnx", False)
+    )
+    right_tbt_blk = bool(getattr(carstate, "tbtRearInputsAvailable", False) and getattr(carstate, "tbtRightRearBlocked", False))
+    right_bsd = bool(
+      getattr(carstate, "rightBlindspot", False)
+      or getattr(carstate, "rightBlindspotOem", False)
+      or getattr(carstate, "rightBlindspotOnnx", False)
+      or right_tbt_blk
+    )
     if self.radar.sensors_healthy and not left_bsd and self._side_channels_clear_enter(lf, self.radar.left_front, lr, self.radar.left_rear):
       self.radar.left_side_clear_s = min(60.0, self.radar.left_side_clear_s + dt)
     else:
@@ -1262,17 +1424,15 @@ class OvertakeV2:
     self.radar.lead_right_decel.update(lr_status and lr_a <= TARGET_DECEL_ENTER_MS2, lr_status and lr_a <= TARGET_DECEL_EXIT_MS2, dt)
 
     # Far 100~150 m stopped-object debounce (prevents 1-frame guardrail false reset)
-    ll_stop_far = self._is_far_stopped(lead_left)
-    lr_stop_far = self._is_far_stopped(lead_right)
+    ll_stop_far = any(self._is_far_stopped(t) for t, _ in self._iter_adjacent_tracks(radarstate, "left"))
+    lr_stop_far = any(self._is_far_stopped(t) for t, _ in self._iter_adjacent_tracks(radarstate, "right"))
     self.radar.left_stop150_s = (self.radar.left_stop150_s + dt) if ll_stop_far else 0.0
     self.radar.right_stop150_s = (self.radar.right_stop150_s + dt) if lr_stop_far else 0.0
 
     # Lane line whitelist (stock camera == 10 continuous 1.0 s + vision prob >= 0.55 & avg >= 0.65)
     probs = list(getattr(modeldata, "laneLineProbs", ()))
-    p_l_outer = finite_float(probs[0], 0.0) if len(probs) > 0 else 0.0
     p_l_cur = finite_float(probs[1], 0.0) if len(probs) > 1 else 0.0
     p_r_cur = finite_float(probs[2], 0.0) if len(probs) > 2 else 0.0
-    p_r_outer = finite_float(probs[3], 0.0) if len(probs) > 3 else 0.0
     self.road.left_prob_hist.append(p_l_cur)
     self.road.right_prob_hist.append(p_r_cur)
     left_prob_avg = sum(self.road.left_prob_hist) / max(1, len(self.road.left_prob_hist))
@@ -1473,7 +1633,17 @@ class OvertakeV2:
     # lead_slow & preblink lead recovery tracking (uses section-capped eff_cruise_ms inside section control)
     if not road_env_ok:
       self.radar.lead_slow_s = 0.0
+      if not lead_one_status:
+        self.radar.lead_one_track_id = -1
     elif lead_one_status:
+      if hasattr(lead_one, "radarTrackId"):
+        tid = _opt_int(lead_one, "radarTrackId", -1)
+        if tid >= 0:
+          if self.radar.lead_one_track_id >= 0 and tid != self.radar.lead_one_track_id:
+            self.radar.lead_slow_s = 0.0
+          self.radar.lead_one_track_id = tid
+        else:
+          self.radar.lead_one_track_id = -1
       lead_v = finite_float(getattr(lead_one, "vLead", v_ego_ms), v_ego_ms)
       if lead_v <= (eff_cruise_ms - LEAD_SLOW_MARGIN_MS):
         self.radar.lead_slow_s = min(30.0, self.radar.lead_slow_s + dt)
@@ -1481,6 +1651,7 @@ class OvertakeV2:
         self.radar.lead_slow_s = 0.0
     else:
       self.radar.lead_slow_s = 0.0
+      self.radar.lead_one_track_id = -1
 
     if lead_one_status:
       self.radar.lead_missing_s = 0.0
@@ -1513,8 +1684,6 @@ class OvertakeV2:
       "y_left": y_left,
       "y_right": y_right,
       "center_reliable": center_reliable,
-      "p_l_outer": p_l_outer,
-      "p_r_outer": p_r_outer,
       "left_edge": left_edge,
       "right_edge": right_edge,
       "lane_count": lane_count,
@@ -1546,15 +1715,47 @@ class OvertakeV2:
       side_name = "left" if is_left else "right"
       direction = DIR_LEFT if is_left else DIR_RIGHT
 
-      # Opposite steering torque during preblink -> explicit driver cancel (25 s lock)
+      # Opposite steering torque during preblink (incl. 50 ms handoff) -> explicit driver cancel (25 s lock)
       if self._opposite_steering_torque(carstate, direction):
-        self._cancel_preblink(now, cooldown_s=COOLDOWN_DRIVER_CANCEL_S, discard_return=True)
-        return OvertakeOutput(reason="preblink_driver_opposite_torque")
+        can_abort = self._can_abort_active_lc(now, lane_change_state, enforce_time_limit=False, allow_after_cross=True)
+        if can_abort:
+          self._set_cooldown(now, COOLDOWN_DRIVER_CANCEL_S)
+          self.clear_all(
+            now,
+            discard_return=True,
+            keep_blinker_if_crossed=False,
+            keep_blinker_if_active=False,
+            reason="preblink_driver_opposite_torque",
+          )
+        else:
+          self._cancel_preblink(now, cooldown_s=COOLDOWN_DRIVER_CANCEL_S, discard_return=True)
+        return OvertakeOutput(
+          auto_turn_signal_dir=DIR_NONE,
+          abort_lane_change=can_abort,
+          boost_state=SIGNAL_STATE_OFF if can_abort else self.state.boost_state,
+          reason="preblink_driver_opposite_torque",
+        )
 
-      # Route fork 2.0 km lock cancels preblink immediately
+      # Route fork 2.0 km lock cancels preblink immediately (incl. 50 ms handoff)
       if mem["route_fork_2km"]:
-        self._cancel_preblink(now, cooldown_s=COOLDOWN_ABORT_S, discard_return=True)
-        return OvertakeOutput(reason="preblink_route_fork_2km")
+        can_abort = self._can_abort_active_lc(now, lane_change_state, enforce_time_limit=False, allow_after_cross=True)
+        if can_abort:
+          self._set_cooldown(now, COOLDOWN_ABORT_S)
+          self.clear_all(
+            now,
+            discard_return=True,
+            keep_blinker_if_crossed=False,
+            keep_blinker_if_active=False,
+            reason="preblink_route_fork_2km",
+          )
+        else:
+          self._cancel_preblink(now, cooldown_s=COOLDOWN_ABORT_S, discard_return=True)
+        return OvertakeOutput(
+          auto_turn_signal_dir=DIR_NONE,
+          abort_lane_change=can_abort,
+          boost_state=SIGNAL_STATE_OFF if can_abort else self.state.boost_state,
+          reason="preblink_route_fork_2km",
+        )
 
       # Check if DesireHelper actually entered laneChangeStarting after start request
       if self.preblink.start_requested_mono > 0.0:
@@ -1732,8 +1933,15 @@ class OvertakeV2:
             self.state.return_pending_mono = now
           else:
             self.state.return_pending = False
-          # If boost hasn't started yet (fast LC), start now if boost enabled, road env valid, and NOT in section control
-          if self.boost_kph > 0.0 and self.state.boost_state == SIGNAL_STATE_OFF and mem["road_env_ok"] and not mem["route_fork_2km"] and not mem["in_section_control"]:
+          # If boost hasn't started yet (fast LC), start now if boost enabled, road env valid, and NOT in section control / gasPressed
+          if (
+            self.boost_kph > 0.0
+            and self.state.boost_state == SIGNAL_STATE_OFF
+            and mem["road_env_ok"]
+            and not mem["route_fork_2km"]
+            and not mem["in_section_control"]
+            and not bool(getattr(carstate, "gasPressed", False))
+          ):
             self._start_boost_session(now)
           return OvertakeOutput(
             active=True,
@@ -1781,8 +1989,17 @@ class OvertakeV2:
             self.state.crossed_boundary = True
           self.state.change_prev_center_y = mem["center_y"]
 
-      # Start boost on LEFT overtake once car actually commits across boundary (never inside section control)
-      if is_left and self.state.crossed_boundary and not was_crossed and self.boost_kph > 0.0 and mem["road_env_ok"] and not mem["route_fork_2km"] and not mem["in_section_control"]:
+      # Start boost on LEFT overtake once car actually commits across boundary (never inside section control or gasPressed)
+      if (
+        is_left
+        and self.state.crossed_boundary
+        and not was_crossed
+        and self.boost_kph > 0.0
+        and mem["road_env_ok"]
+        and not mem["route_fork_2km"]
+        and not mem["in_section_control"]
+        and not bool(getattr(carstate, "gasPressed", False))
+      ):
         self._start_boost_session(now)
       if self.state.boost_state != SIGNAL_STATE_OFF and mem["in_section_control"]:
         self.state.boost_state = SIGNAL_STATE_OFF
@@ -1892,23 +2109,24 @@ class OvertakeV2:
     base_v_cruise_ms = mem["base_v_cruise_ms"]
 
     # 1) Physical F22 Pass-Confirm observation (starts ONLY after entering lane 1)
+    # Require OEM BSD or close right-front (<15 m) / close just-passed rear (<10 m) so a distant
+    # trailing vehicle at rr=15..24 m cannot prematurely latch seen_target_right before passing target.
     right_oem_bsd = bool(getattr(carstate, "rightBlindspotOem", False))
     rf = finite_float(getattr(carstate, "rightLongDist", 0.0), 0.0)
     rr = finite_float(getattr(carstate, "rightRearLongDist", 0.0), 0.0)
     if (
       right_oem_bsd
-      or (CORNER_INVALID_DIST_M < rf < 24.9)
-      or (not self.radar.right_rear.saturated and CORNER_INVALID_DIST_M < rr < REAR_SATURATED_ENTER_M)
+      or (CORNER_INVALID_DIST_M < rf < F22_RF_PASS_MAX_M)
+      or (not self.radar.right_rear.saturated and CORNER_INVALID_DIST_M < rr < F22_RR_PASS_MAX_M)
     ):
       self.state.seen_target_right = True
 
     # Guard against premature pass confirm if the overtaken slow vehicle is still ahead in lane 2
     lead_right = getattr(radarstate, "leadRight", None)
-    slow_target_still_ahead = (
-      lead_right is not None
-      and bool(getattr(lead_right, "status", False))
-      and 0.1 < finite_float(getattr(lead_right, "dRel", 999.0), 999.0) < 60.0
-      and finite_float(getattr(lead_right, "vLead", 99.0), 99.0) <= (self.state.overtake_target_v_ms + 10.0 * KPH_TO_MS)
+    slow_target_still_ahead = (CORNER_INVALID_DIST_M < rf < F22_RF_AHEAD_HOLD_M) or any(
+      0.1 < finite_float(getattr(trk, "dRel", 999.0), 999.0) < 60.0
+      and finite_float(getattr(trk, "vLead", 99.0), 99.0) <= (self.state.overtake_target_v_ms + 10.0 * KPH_TO_MS)
+      for trk, _ in self._iter_adjacent_tracks(radarstate, "right")
     )
     if self.state.seen_target_right and not self.state.passed_confirmed and not slow_target_still_ahead:
       if self.radar.right_side_clear_s >= SIDE_CLEAR_REQ_S:
@@ -2171,6 +2389,10 @@ class OvertakeV2:
 
     preemptive = d_rel > NORMAL_OVERTAKE_MAX_M
     if preemptive:
+      if hasattr(lead_one, "radar") and not bool(lead_one.radar):
+        return OvertakeOutput(reason="preempt_vision_only_lead")
+      if hasattr(lead_one, "radarTrackId") and _opt_int(lead_one, "radarTrackId", -1) < 0:
+        return OvertakeOutput(reason="preempt_no_radar_track_id")
       if not (v_ego_ms > lead_v + LEAD_PREEMPT_EGO_DIFF_MS or base_v_cruise_ms > lead_v + LEAD_PREEMPT_CRUISE_DIFF_MS):
         return OvertakeOutput(reason="preempt_speed_diff_low")
 
@@ -2258,10 +2480,20 @@ class OvertakeV2:
       return False, "lead_hard_decel"
 
     # Side BSD & 4-channel corner radar check (entry vs abort strictly separated)
+    right_tbt_blk = bool(getattr(carstate, "tbtRearInputsAvailable", False) and getattr(carstate, "tbtRightRearBlocked", False))
     bsd = (
-      bool(getattr(carstate, "leftBlindspot", False) or getattr(carstate, "leftBlindspotOem", False))
+      bool(
+        getattr(carstate, "leftBlindspot", False)
+        or getattr(carstate, "leftBlindspotOem", False)
+        or getattr(carstate, "leftBlindspotOnnx", False)
+      )
       if is_left
-      else bool(getattr(carstate, "rightBlindspot", False) or getattr(carstate, "rightBlindspotOem", False))
+      else bool(
+        getattr(carstate, "rightBlindspot", False)
+        or getattr(carstate, "rightBlindspotOem", False)
+        or getattr(carstate, "rightBlindspotOnnx", False)
+        or right_tbt_blk
+      )
     )
     if bsd:
       return False, "bsd_active"
@@ -2276,10 +2508,22 @@ class OvertakeV2:
         return False, "abort_side_close"
       if f_ch.sudden_close_abort or r_ch.sudden_close_abort:
         return False, "abort_sudden_close"
+      if r_ch.ttc_closing:
+        return False, "abort_rear_ttc_closing"
       if (f_ch.d_rate_valid and f_ch.approach_frames >= ABORT_APPROACH_FRAMES and f_dist <= FRONT_APPROACH_MAX_M):
         return False, "abort_front_approaching"
       if (not r_ch.saturated and r_ch.d_rate_valid and r_ch.approach_frames >= ABORT_APPROACH_FRAMES and r_dist <= REAR_CHECK_MAX_M):
         return False, "abort_rear_approaching"
+      # Immediate adjacent multi-track danger during uncrossed execution (close side-by-side / front / low TTC)
+      for trk, _ in self._iter_adjacent_tracks(radarstate, side):
+        d_rel = finite_float(getattr(trk, "dRel", 999.0), 999.0)
+        v_target = finite_float(getattr(trk, "vLead", v_ego_ms), v_ego_ms)
+        if ADJ_TRACK_SBS_MIN_M <= d_rel <= ABORT_SIDE_DIST_M:
+          return False, "abort_adj_track_close"
+        if d_rel > ABORT_SIDE_DIST_M:
+          closing = v_ego_ms - v_target
+          if closing > 0.5 and (d_rel / closing) < GATE_TTC_MIN_S:
+            return False, "abort_adj_track_ttc"
       # Geometry abort hysteresis
       lw = finite_float(getattr(side_obj, "lane_width", 0.0), 0.0)
       edge_d = mem["left_edge"] if is_left else mem["right_edge"]
@@ -2482,11 +2726,16 @@ class OvertakeV2:
 
   @staticmethod
   def _side_channels_clear_enter(f_dist: float, f_ch: CornerChannelState, r_dist: float, r_ch: CornerChannelState) -> bool:
-    # Rear corner radar (0..24.9 m; K8 saturates at 24.8..25.0 m with 24.4 m exit hysteresis)
+    # Rear corner radar (0..25.0 m): block far_approaching / OLS TTC holds; allow >=24.85 m ONLY if receded_out or far lane
+    if r_ch.far_hold_s > 0.0 or r_ch.ttc_hold_s > 0.0:
+      return False
     if r_dist > CORNER_INVALID_DIST_M:
       if r_dist < REAR_ABS_BLOCK_M:
         return False
-      if r_dist <= REAR_CHECK_MAX_M and not r_ch.saturated:
+      if r_ch.saturated:
+        if r_ch.far_approaching:
+          return False
+      elif r_dist <= REAR_CHECK_MAX_M:
         if not (r_ch.d_rate_valid and r_ch.d_rate > REAR_RECEDE_MIN_MS):
           return False
     # Front corner radar (0..79.6 m): only gate <= 45 m; > 45 m handled by _target_front_ok
@@ -2745,6 +2994,50 @@ class OvertakeV2:
 
     return True, "ok"
 
+  @staticmethod
+  def _iter_adjacent_tracks(radarstate: Any, side: str) -> list[tuple[Any, bool]]:
+    """Collect all active adjacent radar tracks across leads*/lead*/leadsCutIn (F03 list() safe)."""
+    if radarstate is None:
+      return []
+    is_left = (side == "left")
+    list_names = ("leadsLeft", "leadsLeft2") if is_left else ("leadsRight", "leadsRight2")
+    single_name = "leadLeft" if is_left else "leadRight"
+    raw: list[tuple[Any, bool]] = []
+    for lname in list_names:
+      seq = getattr(radarstate, lname, None)
+      if seq is not None:
+        for obj in list(seq):
+          raw.append((obj, False))
+    single = getattr(radarstate, single_name, None)
+    if single is not None:
+      raw.append((single, False))
+    cutins = getattr(radarstate, "leadsCutIn", None)
+    if cutins is not None:
+      for obj in list(cutins):
+        raw.append((obj, True))
+    cutin_risk = getattr(radarstate, "leadCutInRisk", None)
+    if cutin_risk is not None:
+      raw.append((cutin_risk, True))
+
+    tracks: list[tuple[Any, bool]] = []
+    for obj, is_cutin in raw:
+      if obj is None or not bool(getattr(obj, "status", False)):
+        continue
+      d_rel = finite_float(getattr(obj, "dRel", math.nan), math.nan)
+      if not math.isfinite(d_rel):
+        continue
+      d_path = finite_float(getattr(obj, "dPath", 0.0), 0.0)
+      y_rel = finite_float(getattr(obj, "yRel", d_path), d_path)
+      if is_cutin:
+        if is_left and not (d_path > 1.0 or y_rel > 1.0):
+          continue
+        if (not is_left) and not (d_path < -1.0 or y_rel < -1.0):
+          continue
+      if abs(d_path) > ADJ_TRACK_MAX_DPATH_M:
+        continue
+      tracks.append((obj, is_cutin))
+    return tracks
+
   def _target_front_ok(
     self,
     *,
@@ -2756,55 +3049,70 @@ class OvertakeV2:
     preemptive: bool,
   ) -> bool:
     is_left = (side == "left")
-    target = getattr(radarstate, "leadLeft" if is_left else "leadRight", None)
-    if target is None or not bool(getattr(target, "status", False)):
+    tracks = self._iter_adjacent_tracks(radarstate, side)
+    if not tracks:
       return True
 
-    d_rel = finite_float(getattr(target, "dRel", 999.0), 999.0)
-    v_target = finite_float(getattr(target, "vLead", v_ego_ms), v_ego_ms)
-    if d_rel <= 0.0:
-      return True
-
-    # 1) Far stopped/crawl block (<= 150 m, < 40 kph; <= 100 m immediate, 100..150 m 0.25 s debounced)
-    if v_target < STOPPED_FAR_SPEED_MS:
-      if d_rel <= 100.0:
-        return False
-      if d_rel <= STOPPED_FAR_DIST_M:
-        stop_s = self.radar.left_stop150_s if is_left else self.radar.right_stop150_s
-        if stop_s >= STOPPED_FAR_DEBOUNCE_S:
-          return False
-
-    # 2) Speed-proportional safe distance
+    lead_one = getattr(radarstate, "leadOne", None)
+    lead_one_v = (
+      finite_float(getattr(lead_one, "vLead", 0.0), 0.0)
+      if (lead_one is not None and getattr(lead_one, "status", False))
+      else 0.0
+    )
     min_gap = max(LEFT_GAP_MIN_M, v_ego_ms * LEFT_GAP_TIME_S) if is_left else max(RIGHT_GAP_MIN_M, v_ego_ms * RIGHT_GAP_TIME_S)
-    if d_rel < min_gap:
-      return False
 
-    # 3) TTC >= 5.0 s & target not decelerating (debounced aLeadK <= -0.8)
-    closing = v_ego_ms - v_target
-    if closing > 0.5 and (d_rel / closing) < TARGET_TTC_MIN_S:
-      return False
-    if (self.radar.lead_left_decel.active if is_left else self.radar.lead_right_decel.active):
-      return False
+    for target, is_cutin in tracks:
+      d_rel = finite_float(getattr(target, "dRel", 999.0), 999.0)
+      v_target = finite_float(getattr(target, "vLead", v_ego_ms), v_ego_ms)
+      v_rel = finite_float(getattr(target, "vRel", v_target - v_ego_ms), v_target - v_ego_ms)
 
-    # 4) Side-specific wasted-overtake / ping-pong guards
-    if is_left:
-      lead_one = getattr(radarstate, "leadOne", None)
-      lead_one_v = finite_float(getattr(lead_one, "vLead", 0.0), 0.0) if (lead_one is not None and getattr(lead_one, "status", False)) else 0.0
-      if d_rel <= LEFT_WASTED_CHECK_DIST_M:
-        if v_target < (lead_one_v + LEFT_SPEED_ADVANTAGE_MS):
-          return False
-        if preemptive and v_target < (base_v_cruise_ms * LEFT_PREEMPT_RATIO):
-          return False
-      # Domino wasted-overtake guard (<= 120 m and lane 1 itself is >= 10 kph below cruise)
-      if d_rel <= LEFT_DOMINO_DIST_M and v_target <= (base_v_cruise_ms - LEFT_DOMINO_SLOW_MARGIN_MS):
+      # 0) Side-by-side (-15..+5 m) and approaching close-rear (-25..-15 m) block
+      if ADJ_TRACK_SBS_MIN_M <= d_rel <= ADJ_TRACK_SBS_MAX_M:
         return False
-    else:
-      if d_rel <= RIGHT_SLOW_DIST_M and v_target < (base_v_cruise_ms - RIGHT_SLOW_MARGIN_MS):
+      if ADJ_TRACK_REAR_MIN_M <= d_rel < ADJ_TRACK_SBS_MIN_M and v_rel > ADJ_TRACK_REAR_MIN_VREL_MS:
         return False
-      if v_target < base_v_cruise_ms:
-        catchup_s = d_rel / max(0.1, base_v_cruise_ms - v_target)
-        if catchup_s < RIGHT_PINGPONG_CATCHUP_S:
+      if d_rel <= ADJ_TRACK_SBS_MAX_M:
+        continue
+
+      # 1) Far stopped/crawl block (<= 150 m, < 40 kph; <= 100 m immediate, 100..150 m 0.25 s debounced)
+      if v_target < STOPPED_FAR_SPEED_MS:
+        if d_rel <= 100.0:
           return False
+        if d_rel <= STOPPED_FAR_DIST_M:
+          stop_s = self.radar.left_stop150_s if is_left else self.radar.right_stop150_s
+          if stop_s >= STOPPED_FAR_DEBOUNCE_S:
+            return False
+
+      # 2) Speed-proportional safe distance
+      if d_rel < min_gap:
+        return False
+
+      # 3) TTC >= 5.0 s & target not decelerating (debounced aLeadK <= -0.8)
+      closing = v_ego_ms - v_target
+      if closing > 0.5 and (d_rel / closing) < TARGET_TTC_MIN_S:
+        return False
+      if (self.radar.lead_left_decel.active if is_left else self.radar.lead_right_decel.active):
+        return False
+
+      # 4) Side-specific wasted-overtake / ping-pong guards (non-cut-in tracks)
+      if is_cutin:
+        continue
+      if is_left:
+        if d_rel <= LEFT_WASTED_CHECK_DIST_M:
+          if v_target < (lead_one_v + LEFT_SPEED_ADVANTAGE_MS):
+            return False
+          if preemptive and v_target < (base_v_cruise_ms * LEFT_PREEMPT_RATIO):
+            return False
+        # Domino wasted-overtake guard (<= 120 m and lane 1 itself is >= 10 kph below cruise)
+        if d_rel <= LEFT_DOMINO_DIST_M and v_target <= (base_v_cruise_ms - LEFT_DOMINO_SLOW_MARGIN_MS):
+          return False
+      else:
+        if d_rel <= RIGHT_SLOW_DIST_M and v_target < (base_v_cruise_ms - RIGHT_SLOW_MARGIN_MS):
+          return False
+        if v_target < base_v_cruise_ms:
+          catchup_s = d_rel / max(0.1, base_v_cruise_ms - v_target)
+          if catchup_s < RIGHT_PINGPONG_CATCHUP_S:
+            return False
 
     return True
 

@@ -87,10 +87,26 @@ class FakeParams:
     self.store[key] = val
 
 
-def make_lead(status=False, dRel=50.0, vLead=22.0, aLeadK=0.0, yRel=0.0, vLat=0.0, fcw=False):
-  return SimpleNamespace(
-    status=status, dRel=dRel, vLead=vLead, aLead=aLeadK, aLeadK=aLeadK, yRel=yRel, vLat=vLat, fcw=fcw,
+def make_lead(
+  status=False,
+  dRel=50.0,
+  vLead=22.0,
+  aLeadK=0.0,
+  yRel=0.0,
+  vLat=0.0,
+  fcw=False,
+  radar=True,
+  radarTrackId=1,
+  dPath=0.0,
+  vRel=None,
+):
+  ns = SimpleNamespace(
+    status=status, dRel=dRel, vLead=vLead, aLead=aLeadK, aLeadK=aLeadK,
+    yRel=yRel, vLat=vLat, fcw=fcw, radar=radar, radarTrackId=radarTrackId, dPath=dPath,
   )
+  if vRel is not None:
+    ns.vRel = vRel
+  return ns
 
 
 def make_carstate(clock: FakeClock, **overrides):
@@ -141,13 +157,18 @@ def make_carstate(clock: FakeClock, **overrides):
     rightBlindspot=False,
     leftBlindspotOem=False,
     rightBlindspotOem=False,
+    leftBlindspotOnnx=False,
+    rightBlindspotOnnx=False,
     tbtRearInputsAvailable=True,
+    tbtRightRearBlocked=False,
     stockDisplayIconMonoTime=boot_ns - 20_000_000,
     stockDisplayIconAgeMs=20,
     leftLongDist=0.0,
     leftRearLongDist=0.0,
+    leftRearLatDist=0.0,
     rightLongDist=0.0,
     rightRearLongDist=0.0,
+    rightRearLatDist=0.0,
     leftLaneLine=10,
     rightLaneLine=10,
     laneLineInfoMonoTime=boot_ns - 50_000_000,
@@ -195,15 +216,33 @@ def make_model(y_left=-1.75, y_right=1.75, probs=(0.8, 0.85, 0.85, 0.8), edge_st
   )
 
 
-def make_radar(lead_one=None, lead_left=None, lead_right=None, cutin=None, errors=None):
+def make_radar(
+  lead_one=None,
+  lead_left=None,
+  lead_right=None,
+  cutin=None,
+  errors=None,
+  leads_left=None,
+  leads_left2=None,
+  leads_right=None,
+  leads_right2=None,
+  leads_cutin=None,
+  md_mono_time=0,
+):
   if errors is None:
     errors = SimpleNamespace(canError=False, radarFault=False, wrongConfig=False, radarUnavailableTemporary=False)
   return SimpleNamespace(
     leadOne=lead_one or make_lead(status=False),
     leadLeft=lead_left or make_lead(status=False),
     leadRight=lead_right or make_lead(status=False),
+    leadsLeft=list(leads_left or []),
+    leadsLeft2=list(leads_left2 or []),
+    leadsRight=list(leads_right or []),
+    leadsRight2=list(leads_right2 or []),
+    leadsCutIn=list(leads_cutin or []),
     leadCutInRisk=cutin or make_lead(status=False),
     radarErrors=errors,
+    mdMonoTime=int(md_mono_time),
   )
 
 
@@ -3966,34 +4005,56 @@ def test_apply_to_desire_helper_with_real_int_pycapnp_enums_full_lifecycle():
 
 
 def test_k8_rear_radar_saturation_24_8_24_4_hysteresis_and_real_approach():
-  """Repro 00000586/00000584: K8 24.8..25.0m rear saturation must not block; real <=24.4m approach MUST block."""
+  """Repro 00000586--11/--14 & 00000584--27: newly appearing 24.85..25.0m rear car MUST block (far_approaching);
+  receding past 24.85m (receded_out) MUST allow; F22 MUST NOT latch from saturated 24.85..25.0m."""
   clock, _, _, ov, _ = build_system(mode=1, right_return=True, kick=True)
   md = make_model()
   cm = make_carrot_man()
   rs = make_radar(lead_one=make_lead(status=True, dRel=40.0, vLead=75.0 * KPH_TO_MS))
   ls, rside = make_side(), make_side()
 
-  # 1) 25.0 / 24.9 / 24.8 m saturation jitter for 3 s -> left_side_clear_s builds & enters PREBLINK_LEFT
-  sat_seq = (25.0, 25.0, 24.9, 25.0, 24.8, 24.9)
+  # 1) Newly appearing 24.9..25.0m in adjacent lane (lrlat=2.9m) -> far_approaching MUST block overtake!
+  sat_seq = (25.0, 25.0, 24.9, 25.0, 24.9, 25.0)
   out = None
   for i in range(60):
     clock.step(0.05)
     out = ov.update(
-      carstate=make_carstate(clock, leftRearLongDist=sat_seq[i % len(sat_seq)]),
+      carstate=make_carstate(clock, leftRearLongDist=sat_seq[i % len(sat_seq)], leftRearLatDist=2.9),
+      modeldata=md, radarstate=rs, carrot_man=cm,
+      lateral_active=True, long_active=True, lane_change_state="off",
+      left_side=ls, right_side=rside, enabled=True, kick_supported=True,
+    )
+  assert out.phase == PHASE_IDLE, f"Newly appearing 25.0m approaching rear car must block: {out}"
+  assert ov.radar.left_rear.far_approaching is True
+  assert ov.radar.left_rear.receded_out is False
+
+  # 2) Vehicle receding out past 24.85m (18.5 -> 20.5 -> 22.5 -> 24.4 -> 25.0m) -> receded_out MUST allow!
+  for d in (18.5, 20.0, 21.5, 23.0, 24.4):
+    clock.step(0.05)
+    ov.update(
+      carstate=make_carstate(clock, leftRearLongDist=d, leftRearLatDist=2.9),
+      modeldata=md, radarstate=rs, carrot_man=cm,
+      lateral_active=True, long_active=True, lane_change_state="off",
+      left_side=ls, right_side=rside, enabled=True, kick_supported=True,
+    )
+  for i in range(60):
+    clock.step(0.05)
+    out = ov.update(
+      carstate=make_carstate(clock, leftRearLongDist=25.0, leftRearLatDist=2.9),
       modeldata=md, radarstate=rs, carrot_man=cm,
       lateral_active=True, long_active=True, lane_change_state="off",
       left_side=ls, right_side=rside, enabled=True, kick_supported=True,
     )
     if out.phase == PHASE_PREBLINK_LEFT:
       break
-  assert out.phase == PHASE_PREBLINK_LEFT, f"Saturated 24.8..25.0m blocked overtake: {out}"
-  assert ov.radar.left_rear.saturated is True
+  assert ov.radar.left_rear.receded_out is True
+  assert out.phase == PHASE_PREBLINK_LEFT, f"Receded-out 25.0m car should allow overtake: {out}"
 
-  # 2) Real approaching car leaving saturation (00000584--27: 25.0 -> 24.7 -> 24.4 -> 24.0 -> 23.6 m) MUST cancel & reset clear timer!
+  # 3) Real approaching car leaving saturation (00000584--27: 25.0 -> 24.7 -> 24.4 -> 24.0 -> 23.6 m) MUST cancel & reset clear timer!
   for d in (25.0, 24.7, 24.4, 24.0, 23.6):
     clock.step(0.05)
     out = ov.update(
-      carstate=make_carstate(clock, leftRearLongDist=d, blinkerLamp=DIR_LEFT),
+      carstate=make_carstate(clock, leftRearLongDist=d, leftRearLatDist=2.9, blinkerLamp=DIR_LEFT),
       modeldata=md, radarstate=rs, carrot_man=cm,
       lateral_active=True, long_active=True, lane_change_state="off",
       left_side=ls, right_side=rside, enabled=True, kick_supported=True,
@@ -4002,14 +4063,14 @@ def test_k8_rear_radar_saturation_24_8_24_4_hysteresis_and_real_approach():
   assert ov.radar.left_side_clear_s == 0.0
   assert out.phase == PHASE_IDLE
 
-  # 3) F22 pass-confirm must NOT latch seen_target_right from saturated 24.8..25.0 m guardrail
+  # 4) F22 pass-confirm must NOT latch seen_target_right from saturated 24.85..25.0 m
   ov.state.phase = PHASE_OVERTAKING
   ov.state.return_pending = True
   ov.state.seen_target_right = False
   ov.state.passed_confirmed = False
   ov.state.overtake_complete_mono = clock.now
   ov.state.return_pending_mono = clock.now
-  for d in (25.0, 24.9, 24.8, 24.9, 25.0):
+  for d in (25.0, 24.9, 24.85, 24.9, 25.0):
     clock.step(0.05)
     ov.update(
       carstate=make_carstate(clock, rightRearLongDist=d),
@@ -4316,4 +4377,441 @@ def test_external_lc_busy_discards_return_pending_zero_orphan_flags():
   assert ov.state.return_pending is False
 
 
+def test_adjacent_multi_tracks_side_by_side_and_abort_front_guard():
+  """Repro log 32/09: leadsLeft 2.8m@123kph, dRel=-0.1m side-by-side, leadsCutIn, OnnxBSD, tbtRightRearBlocked, and abort front check."""
+  clock, _, _, ov, _ = build_system(mode=1, right_return=True, kick=True)
+  md = make_model()
+  cm = make_carrot_man()
+  ls, rside = make_side(), make_side()
+  lead1 = make_lead(status=True, dRel=40.0, vLead=75.0 * KPH_TO_MS)
+
+  # 1) Fast passer in leadsLeft (dRel=2.8m, v=123.7 kph, dPath=3.4m) while leadLeft is empty -> MUST block!
+  rs_passer = make_radar(
+    lead_one=lead1,
+    leads_left=[make_lead(status=True, dRel=2.8, vLead=123.7 * KPH_TO_MS, vRel=39.6 * KPH_TO_MS, dPath=3.4, radarTrackId=1789)],
+  )
+  out = None
+  for _ in range(60):
+    clock.step(0.05)
+    out = ov.update(
+      carstate=make_carstate(clock), modeldata=md, radarstate=rs_passer, carrot_man=cm,
+      lateral_active=True, long_active=True, lane_change_state="off",
+      left_side=ls, right_side=rside, enabled=True, kick_supported=True,
+    )
+  assert out.phase == PHASE_IDLE
+  assert "target_front_unsafe" in out.reason
+
+  # 2) Side-by-side dRel=-0.1m on leadLeft -> MUST block (old code returned True for dRel <= 0)!
+  rs_sbs = make_radar(
+    lead_one=lead1,
+    lead_left=make_lead(status=True, dRel=-0.1, vLead=98.0 * KPH_TO_MS, vRel=-0.5, dPath=3.5, radarTrackId=1792),
+  )
+  clock.step(0.05)
+  out_sbs = ov.update(
+    carstate=make_carstate(clock), modeldata=md, radarstate=rs_sbs, carrot_man=cm,
+    lateral_active=True, long_active=True, lane_change_state="off",
+    left_side=ls, right_side=rside, enabled=True, kick_supported=True,
+  )
+  assert out_sbs.phase == PHASE_IDLE
+  assert "target_front_unsafe" in out_sbs.reason
+
+  # 3) leftBlindspotOnnx -> MUST block side clear timer & entry!
+  clock.step(0.05)
+  out_onnx = ov.update(
+    carstate=make_carstate(clock, leftBlindspotOnnx=True), modeldata=md, radarstate=make_radar(lead_one=lead1), carrot_man=cm,
+    lateral_active=True, long_active=True, lane_change_state="off",
+    left_side=ls, right_side=rside, enabled=True, kick_supported=True,
+  )
+  assert out_onnx.phase == PHASE_IDLE
+  assert ov.radar.left_side_clear_s == 0.0
+
+  # 4) During CHANGING_LEFT (before boundary cross, <= 1.0 s), a close vehicle appearing in leadsLeft at 12 m MUST abort!
+  clock2, _, _, ov2, _ = build_system(mode=1, right_return=True, kick=True)
+  warm_up_ready(clock2, ov2, duration_s=3.0, kick_supported=True)
+  rs_clean = make_radar(lead_one=lead1)
+  for i in range(50):
+    clock2.step(0.05)
+    lamp = DIR_LEFT if (i % 10) < 5 else DIR_NONE
+    o = ov2.update(
+      carstate=make_carstate(clock2, blinkerLamp=lamp), modeldata=md, radarstate=rs_clean, carrot_man=cm,
+      lateral_active=True, long_active=True, lane_change_state="off",
+      left_side=ls, right_side=rside, enabled=True, kick_supported=True,
+    )
+    if o.request_start_dir == DIR_LEFT:
+      break
+  clock2.step(0.05)
+  o_start = ov2.update(
+    carstate=make_carstate(clock2, blinkerLamp=DIR_LEFT), modeldata=md, radarstate=rs_clean, carrot_man=cm,
+    lateral_active=True, long_active=True, lane_change_state="laneChangeStarting",
+    left_side=ls, right_side=rside, enabled=True, kick_supported=True,
+  )
+  assert o_start.phase == PHASE_CHANGING_LEFT
+  assert ov2.state.crossed_boundary is False
+
+  rs_sudden = make_radar(
+    lead_one=lead1,
+    leads_left=[make_lead(status=True, dRel=12.0, vLead=80.0 * KPH_TO_MS, vRel=-5.5, dPath=3.2, radarTrackId=99)],
+  )
+  clock2.step(0.05)
+  o_abort = ov2.update(
+    carstate=make_carstate(clock2, blinkerLamp=DIR_LEFT), modeldata=md, radarstate=rs_sudden, carrot_man=cm,
+    lateral_active=True, long_active=True, lane_change_state="laneChangeStarting",
+    left_side=ls, right_side=rside, enabled=True, kick_supported=True,
+  )
+  assert o_abort.abort_lane_change is True
+  assert "abort_adj_track" in o_abort.reason
+
+  # 5) tbtRightRearBlocked=True -> MUST block right_side_clear_s!
+  clock2.step(0.05)
+  ov2.update(
+    carstate=make_carstate(clock2, tbtRearInputsAvailable=True, tbtRightRearBlocked=True),
+    modeldata=md, radarstate=make_radar(), carrot_man=cm,
+    lateral_active=True, long_active=True, lane_change_state="off",
+    left_side=ls, right_side=rside, enabled=True, kick_supported=True,
+  )
+  assert ov2.radar.right_side_clear_s == 0.0
+
+
+def test_rear_ols_ttc_and_far_lane_lateral_filter():
+  """OLS rear TTC blocks fast-closing car < 24.85m (5.5s @ >=95kph) and ignores far-lane lateral > 4.6m."""
+  clock, _, _, ov, _ = build_system(mode=1, right_return=True, kick=True)
+  md = make_model()
+  cm = make_carrot_man()
+  rs = make_radar(lead_one=make_lead(status=True, dRel=40.0, vLead=75.0 * KPH_TO_MS))
+  ls, rside = make_side(), make_side()
+
+  # 1) Far lane (lrlat=5.2m > 4.6m) at 25.0m must NOT trigger far_approaching false block
+  for _ in range(60):
+    clock.step(0.05)
+    out = ov.update(
+      carstate=make_carstate(clock, leftRearLongDist=25.0, leftRearLatDist=5.2),
+      modeldata=md, radarstate=rs, carrot_man=cm,
+      lateral_active=True, long_active=True, lane_change_state="off",
+      left_side=ls, right_side=rside, enabled=True, kick_supported=True,
+    )
+    if out.phase == PHASE_PREBLINK_LEFT:
+      break
+  assert out.phase == PHASE_PREBLINK_LEFT
+
+  # 2) Adjacent lane (lrlat=2.9m) fast-closing from 24.4m at -5 m/s (TTC ~4.4s < 5.5s @ 100kph) MUST block via OLS TTC!
+  clock2, _, _, ov2, _ = build_system(mode=1, right_return=True, kick=True)
+  d = 24.4
+  for _ in range(10):
+    clock2.step(0.05)
+    ov2.update(
+      carstate=make_carstate(clock2, vEgo=100.0 * KPH_TO_MS, leftRearLongDist=d, leftRearLatDist=2.9),
+      modeldata=md, radarstate=rs, carrot_man=cm,
+      lateral_active=True, long_active=True, lane_change_state="off",
+      left_side=ls, right_side=rside, enabled=True, kick_supported=True,
+    )
+    d -= 0.25  # -5.0 m/s
+  assert ov2.radar.left_rear.ttc_closing is True
+  assert ov2.radar.left_rear.ttc_hold_s > 0.0
+  assert ov2.radar.left_side_clear_s == 0.0
+
+
+def test_f22_rejects_distant_trailing_rr_and_checks_rf_ahead():
+  """Repro log 32 t=35.2s: trailing rr=15.8m while target rf=6.4m is still ahead MUST NOT confirm F22;
+  actual pass (rf -> 0, rr=0.1..5.6m + rightBlindspotOem -> clear 2.6s) MUST confirm F22."""
+  clock, _, _, ov, _ = build_system(mode=1, right_return=True, kick=True)
+  enter_overtaking_phase(clock, ov, kick_supported=True)
+  md = make_model()
+  cm = make_carrot_man()
+  ls, rside = make_side(), make_side()
+
+  # Step 1: Another trailing car at rr=15.8m while overtaken target is still ahead at rf=6.4m (leadRight dropped)
+  for _ in range(10):
+    clock.step(0.05)
+    ov.update(
+      carstate=make_carstate(clock, rightLongDist=6.4, rightRearLongDist=15.8, rightBlindspotOem=False),
+      modeldata=md, radarstate=make_radar(), carrot_man=cm,
+      lateral_active=True, long_active=True, lane_change_state="off",
+      left_side=ls, right_side=rside, enabled=True, kick_supported=True,
+    )
+  # Even if rr clears later while rf is still ahead (18m), passed_confirmed must stay False!
+  for _ in range(60):
+    clock.step(0.05)
+    ov.update(
+      carstate=make_carstate(clock, rightLongDist=18.0, rightRearLongDist=0.0, rightBlindspotOem=False),
+      modeldata=md, radarstate=make_radar(), carrot_man=cm,
+      lateral_active=True, long_active=True, lane_change_state="off",
+      left_side=ls, right_side=rside, enabled=True, kick_supported=True,
+    )
+  assert ov.state.passed_confirmed is False
+
+  # Step 2: Only distant trailing rr=15.8m (no rf, no OEM BSD) must NOT latch seen_target_right!
+  ov.state.seen_target_right = False
+  for _ in range(10):
+    clock.step(0.05)
+    ov.update(
+      carstate=make_carstate(clock, rightLongDist=0.0, rightRearLongDist=15.8, rightBlindspotOem=False),
+      modeldata=md, radarstate=make_radar(), carrot_man=cm,
+      lateral_active=True, long_active=True, lane_change_state="off",
+      left_side=ls, right_side=rside, enabled=True, kick_supported=True,
+    )
+  assert ov.state.seen_target_right is False
+
+  # Step 3: Actual K8 pass sequence (rf 6.4->1.6->0.0, then rr=0.1..5.6m + rightBlindspotOem=True, then clear 2.6s)
+  for rf_d in (6.4, 4.1, 2.6, 1.6):
+    clock.step(0.05)
+    ov.update(
+      carstate=make_carstate(clock, rightLongDist=rf_d, rightRearLongDist=0.0, rightBlindspotOem=False),
+      modeldata=md, radarstate=make_radar(), carrot_man=cm,
+      lateral_active=True, long_active=True, lane_change_state="off",
+      left_side=ls, right_side=rside, enabled=True, kick_supported=True,
+    )
+  for rr_d in (0.1, 1.5, 3.2, 5.6):
+    clock.step(0.05)
+    ov.update(
+      carstate=make_carstate(clock, rightLongDist=0.0, rightRearLongDist=rr_d, rightBlindspotOem=True),
+      modeldata=md, radarstate=make_radar(), carrot_man=cm,
+      lateral_active=True, long_active=True, lane_change_state="off",
+      left_side=ls, right_side=rside, enabled=True, kick_supported=True,
+    )
+  assert ov.state.seen_target_right is True
+  for _ in range(55):
+    clock.step(0.05)
+    ov.update(
+      carstate=make_carstate(clock, rightLongDist=0.0, rightRearLongDist=0.0, rightBlindspotOem=False),
+      modeldata=md, radarstate=make_radar(), carrot_man=cm,
+      lateral_active=True, long_active=True, lane_change_state="off",
+      left_side=ls, right_side=rside, enabled=True, kick_supported=True,
+    )
+  assert ov.state.passed_confirmed is True
+
+
+def test_preemptive_radar_track_id_md_stale_and_gas_cross_boost_guard():
+  """Preemptive 55..95m requires radar=True & trackId>=0; trackId flip resets lead_slow_s;
+  frozen mdMonoTime>0.30s fails closed; gasPressed on boundary cross / lc_complete never starts boost."""
+  clock, _, _, ov, _ = build_system(mode=1, right_return=True, boost_kph=12, kick=True)
+  md = make_model()
+  cm = make_carrot_man()
+  ls, rside = make_side(), make_side()
+
+  # 1) Vision-only preemptive lead at 75m (radar=False) MUST be rejected!
+  rs_vis = make_radar(lead_one=make_lead(status=True, dRel=75.0, vLead=75.0 * KPH_TO_MS, radar=False, radarTrackId=-1))
+  out = None
+  for _ in range(60):
+    clock.step(0.05)
+    out = ov.update(
+      carstate=make_carstate(clock), modeldata=md, radarstate=rs_vis, carrot_man=cm,
+      lateral_active=True, long_active=True, lane_change_state="off",
+      left_side=ls, right_side=rside, enabled=True, kick_supported=True,
+    )
+  assert out.phase == PHASE_IDLE
+  assert out.reason == "preempt_vision_only_lead"
+
+  # 2) radarTrackId flip resets lead_slow_s so a brand-new lead cannot inherit the old car's slow timer!
+  rs_id1 = make_radar(lead_one=make_lead(status=True, dRel=40.0, vLead=75.0 * KPH_TO_MS, radar=True, radarTrackId=10))
+  for _ in range(40):
+    clock.step(0.05)
+    ov.update(
+      carstate=make_carstate(clock), modeldata=md, radarstate=rs_id1, carrot_man=cm,
+      lateral_active=True, long_active=True, lane_change_state="off",
+      left_side=ls, right_side=rside, enabled=True, kick_supported=True,
+    )
+  assert ov.radar.lead_slow_s >= 1.5
+  rs_id2 = make_radar(lead_one=make_lead(status=True, dRel=40.0, vLead=75.0 * KPH_TO_MS, radar=True, radarTrackId=20))
+  clock.step(0.05)
+  ov.update(
+    carstate=make_carstate(clock), modeldata=md, radarstate=rs_id2, carrot_man=cm,
+    lateral_active=True, long_active=True, lane_change_state="off",
+    left_side=ls, right_side=rside, enabled=True, kick_supported=True,
+  )
+  assert ov.radar.lead_slow_s <= 0.1
+
+  # 3) Frozen radarState.mdMonoTime (> 0.30 s without advancing) MUST set sensors_healthy=False!
+  fixed_md_ns = 10_000_000_000
+  rs_frozen = make_radar(lead_one=make_lead(status=True, dRel=40.0, vLead=75.0 * KPH_TO_MS), md_mono_time=fixed_md_ns)
+  for _ in range(10):
+    clock.step(0.05)
+    ov.update(
+      carstate=make_carstate(clock), modeldata=md, radarstate=rs_frozen, carrot_man=cm,
+      lateral_active=True, long_active=True, lane_change_state="off",
+      left_side=ls, right_side=rside, enabled=True, kick_supported=True,
+    )
+  assert ov.radar.sensors_healthy is False
+
+  # 4) gasPressed=True on boundary-crossing tick inside CHANGING_LEFT must NOT start boost!
+  clock2, _, _, ov2, _ = build_system(mode=1, right_return=True, boost_kph=12, kick=True)
+  rs_ok = make_radar(lead_one=make_lead(status=True, dRel=40.0, vLead=75.0 * KPH_TO_MS))
+  warm_up_ready(clock2, ov2, duration_s=3.0, kick_supported=True)
+  for i in range(50):
+    clock2.step(0.05)
+    lamp = DIR_LEFT if (i % 10) < 5 else DIR_NONE
+    o = ov2.update(
+      carstate=make_carstate(clock2, blinkerLamp=lamp), modeldata=md, radarstate=rs_ok, carrot_man=cm,
+      lateral_active=True, long_active=True, lane_change_state="off",
+      left_side=ls, right_side=rside, enabled=True, kick_supported=True,
+    )
+    if o.request_start_dir == DIR_LEFT:
+      break
+  clock2.step(0.05)
+  o_ch = ov2.update(
+    carstate=make_carstate(clock2, blinkerLamp=DIR_LEFT), modeldata=md, radarstate=rs_ok, carrot_man=cm,
+    lateral_active=True, long_active=True, lane_change_state="laneChangeStarting",
+    left_side=ls, right_side=rside, enabled=True, kick_supported=True,
+  )
+  assert o_ch.phase == PHASE_CHANGING_LEFT and ov2.state.crossed_boundary is False
+
+  # Now cross boundary while driver holds gasPressed=True -> boost MUST stay OFF!
+  clock2.step(0.05)
+  o_cross = ov2.update(
+    carstate=make_carstate(clock2, gasPressed=True, blinkerLamp=DIR_LEFT),
+    modeldata=make_model(y_left=-0.9, y_right=2.6),
+    radarstate=rs_ok, carrot_man=cm,
+    lateral_active=True, long_active=True, lane_change_state="laneChangeFinishing",
+    left_side=ls, right_side=rside, enabled=True, kick_supported=True,
+  )
+  assert ov2.state.crossed_boundary is True
+  assert o_cross.boost_state == SIGNAL_STATE_OFF
+
+  # Complete LC while still gasPressed=True -> boost MUST still stay OFF!
+  clock2.step(0.05)
+  o_done = ov2.update(
+    carstate=make_carstate(clock2, gasPressed=True),
+    modeldata=md, radarstate=rs_ok, carrot_man=cm,
+    lateral_active=True, long_active=True, lane_change_state="off",
+    left_side=ls, right_side=rside, enabled=True, kick_supported=True,
+  )
+  assert o_done.phase == PHASE_OVERTAKING
+  assert o_done.boost_state == SIGNAL_STATE_OFF
+
+
+def test_audit_blocker1_rear_jitter_24_9_24_8_24_9_never_clears_far_approaching():
+  """Audit Blocker 1: 0.1m jitter (24.9->24.8->24.9m) MUST keep saturated=True & far_approaching=True;
+  single-tick dip to 24.3m and immediate bounce to 24.9m (zero recession gain) MUST NOT latch receded_out."""
+  clock, _, _, ov, _ = build_system(mode=1, right_return=True, kick=True)
+  md = make_model()
+  cm = make_carrot_man()
+  rs = make_radar(lead_one=make_lead(status=True, dRel=40.0, vLead=75.0 * KPH_TO_MS))
+  ls, rside = make_side(), make_side()
+
+  # 1) 24.9 -> 24.8 -> 24.9 m jitter (exact auditor repro) MUST stay saturated & blocked!
+  for d in (24.9, 24.8, 24.9, 24.8, 24.9, 24.5, 24.9):
+    clock.step(0.05)
+    ov.update(
+      carstate=make_carstate(clock, leftRearLongDist=d, leftRearLatDist=2.9),
+      modeldata=md, radarstate=rs, carrot_man=cm,
+      lateral_active=True, long_active=True, lane_change_state="off",
+      left_side=ls, right_side=rside, enabled=True, kick_supported=True,
+    )
+    assert ov.radar.left_rear.saturated is True, f"24.8/24.5 jitter dropped saturation at d={d}"
+    assert ov.radar.left_rear.far_approaching is True
+    assert ov.radar.left_rear.receded_out is False
+    assert ov.radar.left_side_clear_s == 0.0
+
+  # Continue holding 24.9m for 2.5 s -> MUST remain blocked (never clear!)
+  for _ in range(50):
+    clock.step(0.05)
+    out = ov.update(
+      carstate=make_carstate(clock, leftRearLongDist=24.9, leftRearLatDist=2.9),
+      modeldata=md, radarstate=rs, carrot_man=cm,
+      lateral_active=True, long_active=True, lane_change_state="off",
+      left_side=ls, right_side=rside, enabled=True, kick_supported=True,
+    )
+  assert out.phase == PHASE_IDLE
+  assert ov.radar.left_side_clear_s == 0.0
+
+  # 2) Single-tick dip below sat_exit_m (24.3 m) then bounce back to 24.9 m without >= +0.3 m recession gain -> STILL far_approaching!
+  for d in (24.3, 24.9, 24.9):
+    clock.step(0.05)
+    ov.update(
+      carstate=make_carstate(clock, leftRearLongDist=d, leftRearLatDist=2.9),
+      modeldata=md, radarstate=rs, carrot_man=cm,
+      lateral_active=True, long_active=True, lane_change_state="off",
+      left_side=ls, right_side=rside, enabled=True, kick_supported=True,
+    )
+  assert ov.radar.left_rear.receded_out is False
+  assert ov.radar.left_rear.far_approaching is True
+  assert ov.radar.left_side_clear_s == 0.0
+
+
+def test_audit_blocker2_handoff_50ms_opposite_torque_and_route_fork_propagate_abort():
+  """Audit Blocker 2: on the 50 ms PREBLINK->laneChangeStarting handoff tick, opposite steering torque
+  or 2 km route fork MUST propagate abort_lane_change=True to DesireHelper and release blinker & boost."""
+  md = make_model()
+  cm = make_carrot_man()
+  rs = make_radar(lead_one=make_lead(status=True, dRel=40.0, vLead=75.0 * KPH_TO_MS))
+  ls, rside = make_side(), make_side()
+
+  # Case A: Opposite steering torque on 50 ms handoff tick -> abort_lane_change=True + 25 s driver cancel cooldown!
+  clock, _, _, ov, _ = build_system(mode=1, right_return=True, boost_kph=10, kick=True)
+  warm_up_ready(clock, ov, duration_s=3.0, kick_supported=True)
+  for i in range(50):
+    clock.step(0.05)
+    lamp = DIR_LEFT if (i % 10) < 5 else DIR_NONE
+    o = ov.update(
+      carstate=make_carstate(clock, blinkerLamp=lamp), modeldata=md, radarstate=rs, carrot_man=cm,
+      lateral_active=True, long_active=True, lane_change_state="off",
+      left_side=ls, right_side=rside, enabled=True, kick_supported=True,
+    )
+    if o.request_start_dir == DIR_LEFT:
+      break
+  assert ov.state.phase == PHASE_PREBLINK_LEFT and ov.preblink.start_requested_mono > 0.0
+
+  clock.step(0.05)
+  out_opp = ov.update(
+    carstate=make_carstate(clock, steeringPressed=True, steeringTorque=-1.5, blinkerLamp=DIR_LEFT),
+    modeldata=md, radarstate=rs, carrot_man=cm,
+    lateral_active=True, long_active=True, lane_change_state="laneChangeStarting",
+    left_side=ls, right_side=rside, enabled=True, kick_supported=True,
+  )
+  assert out_opp.phase == PHASE_IDLE
+  assert out_opp.abort_lane_change is True
+  assert out_opp.auto_turn_signal_dir == DIR_NONE
+  assert out_opp.boost_state == SIGNAL_STATE_OFF
+  assert (ov.state.cooldown_until_mono - clock.now()) == pytest.approx(25.0, abs=0.2)
+
+  # Case B: 2 km route fork appearing on 50 ms handoff tick -> abort_lane_change=True!
+  clock2, _, _, ov2, _ = build_system(mode=1, right_return=True, boost_kph=10, kick=True)
+  warm_up_ready(clock2, ov2, duration_s=3.0, kick_supported=True)
+  for i in range(50):
+    clock2.step(0.05)
+    lamp = DIR_LEFT if (i % 10) < 5 else DIR_NONE
+    o = ov2.update(
+      carstate=make_carstate(clock2, blinkerLamp=lamp), modeldata=md, radarstate=rs, carrot_man=cm,
+      lateral_active=True, long_active=True, lane_change_state="off",
+      left_side=ls, right_side=rside, enabled=True, kick_supported=True,
+    )
+    if o.request_start_dir == DIR_LEFT:
+      break
+  assert ov2.state.phase == PHASE_PREBLINK_LEFT and ov2.preblink.start_requested_mono > 0.0
+
+  clock2.step(0.05)
+  out_fork = ov2.update(
+    carstate=make_carstate(clock2, blinkerLamp=DIR_LEFT),
+    modeldata=md, radarstate=rs,
+    carrot_man=make_carrot_man(xTurnInfo=4, xDistToTurn=1800.0),
+    lateral_active=True, long_active=True, lane_change_state="laneChangeStarting",
+    left_side=ls, right_side=rside, enabled=True, kick_supported=True,
+  )
+  assert out_fork.phase == PHASE_IDLE
+  assert out_fork.abort_lane_change is True
+  assert out_fork.auto_turn_signal_dir == DIR_NONE
+
+
+def test_audit_finding3_boost_145kph_ceiling_anti_windup_no_coast_deadband():
+  """Audit Finding 3: clamping base_kph(140) + boost(15) at V_CRUISE_MAX_KPH(145) MUST sync current_boost_kph=5.0
+  so COAST immediately reduces speed on the very first tick with zero deadband."""
+  clock, _, pm, _, boost = build_system(mode=1, right_return=True, boost_kph=15, kick=True)
+  writer = OvertakeSignalWriter(params_memory=pm, clock=clock)
+  carrot = SimpleNamespace(xState="cruise", trafficState="off", soft_hold_active=False,
+                           prepare_control_active=False, user_stop_distance=-1.0, v_cruise=140.0 * KPH_TO_MS)
+
+  # Ramp boost for 5 s at base=140 kph (desired=155, clamped at 145 -> current_boost_kph must stay synced at 5.0!)
+  for _ in range(100):
+    clock.step(0.05)
+    writer.publish(mode=1, state=SIGNAL_STATE_ACTIVE, session_id=1, session_start_mono=100.0, boost_kph=15.0, now=clock.now())
+    sm = make_sm(clock, cs=make_carstate(clock, vEgo=140.0 * KPH_TO_MS, vCruise=140.0))
+    vk, _ = boost.apply(sm, carrot, 140.0, 140.0, 140.0 * KPH_TO_MS, now=clock.now())
+  assert vk == pytest.approx(145.0, abs=0.05)
+  assert boost.current_boost_kph == pytest.approx(5.0, abs=0.05)
+
+  # Transition to COAST -> very next tick (after IPC poll) MUST drop below 145.0 immediately (zero 4 s deadband!)
+  clock.step(0.25)
+  writer.publish(mode=1, state=SIGNAL_STATE_COAST, session_id=1, session_start_mono=100.0, boost_kph=15.0, force=True, now=clock.now())
+  sm = make_sm(clock, cs=make_carstate(clock, vEgo=144.0 * KPH_TO_MS, vCruise=140.0))
+  vk_coast, _ = boost.apply(sm, carrot, 140.0, 140.0, 140.0 * KPH_TO_MS, now=clock.now())
+  assert vk_coast < 144.9, f"Deadband at 145 kph ceiling: vk_coast={vk_coast}, current_boost={boost.current_boost_kph}"
 

@@ -425,6 +425,8 @@ class OvertakeBoost:
       final_kph = min(prev_kph, final_kph)
 
     final_kph = clip_float(final_kph, 0.0, V_CRUISE_MAX_KPH)
+    # Anti-windup sync for V_CRUISE_MAX_KPH ceiling (prevents deadband when entering COAST)
+    self.current_boost_kph = clip_float(final_kph - base_kph, 0.0, BOOST_MAX_KPH)
     self._prev_target_kph = final_kph
 
     # Apply vCluRatio consistently and synchronize carrot.v_cruise for long_mpc.py:449
