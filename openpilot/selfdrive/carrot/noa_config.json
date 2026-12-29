@@ -1,0 +1,23 @@
+{
+  "actuation_enabled": false,
+  "use_noa_longitudinal": false,
+  "conf_enter": 0.85,
+  "conf_cancel": 0.78,
+  "speed_lc_enter_kph": 35.0,
+  "speed_lc_cancel_kph": 25.0,
+  "pre_blinker_sec": 2.5,
+  "taper_pre_blinker_sec": 1.4,
+  "taper_pre_blinker_dist_m": 65.0,
+  "bsm_yield_max_sec": 3.5,
+  "bsm_clear_settle_sec": 0.8,
+  "inter_lc_dwell_sec": 2.0,
+  "kinematic_d0_m": 6.0,
+  "kinematic_a_comf_mps2": 2.0,
+  "a_lat_main_mps2": 1.7,
+  "a_lat_ramp_mps2": 2.15,
+  "long_lag_sec": 1.0,
+  "max_v_decel_kph_per_s": 4.3,
+  "max_v_accel_kph_per_s": 5.0,
+  "watchdog_soft_ms": 300,
+  "watchdog_hard_ms": 600
+}
