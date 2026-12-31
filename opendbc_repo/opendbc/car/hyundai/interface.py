@@ -56,7 +56,8 @@ class CarInterface(CarInterfaceBase):
       # Publish last, after the original TBT, curve and lane data are final.
       # A dropped explicit TBT stream must never fall back to inferred guidance.
       if getattr(self.CS, "navi_fork_atc", False) and not self.CS.navi_turn.explicit_tbt_seen:
-        turn = observer.atc_turn(observation, ret, self.CS.vehicleNaviCurvePathIndex)
+        turn = observer.atc_turn(observation, ret, self.CS.vehicleNaviCurvePathIndex,
+                                 allow_display_exit=getattr(self.CS, "navi_fork_exit_atc", False))
         if turn is not None:
           ret.vehicleNaviTurnSource = 3
           ret.vehicleNaviTurnAngle = 0.

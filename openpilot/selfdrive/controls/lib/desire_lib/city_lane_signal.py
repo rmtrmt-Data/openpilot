@@ -1,6 +1,7 @@
 """Wait for the current stock-navigation city maneuver's native indicator."""
 import math
 
+from openpilot.selfdrive.carrot.k8_clock import boottime_ns_to_monotonic_s
 from openpilot.selfdrive.controls.lib.desire_lib.atc_lanes import AtcLanePolicy, CITY_PRE_LANE_MAX_DIST_M
 
 
@@ -100,7 +101,7 @@ class CityLaneSignal:
     outermost = 1 <= lane <= count < 15 and lane == (1 if direction == 1 else count)
     bsd = (cs.leftBlindspot or cs.leftBlindspotOem) if direction == 1 else (
       cs.rightBlindspot or cs.rightBlindspotOem or cs.tbtRightRearBlocked)
-    line_time = cs.laneLineInfoMonoTime * 1e-9
+    line_time = boottime_ns_to_monotonic_s(cs.laneLineInfoMonoTime, now)
     # Traffic alongside can obscure the far boundary. Only use it to announce intent near the turn,
     # with positive target-side geometry, a current white dashed boundary and corroborating traffic.
     traffic = side.object_detected_count > 0 or front_clear is False

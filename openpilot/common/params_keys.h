@@ -496,4 +496,6 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"OvertakeV2BlockLane1", {PERSISTENT, BOOL, "0"}},
     {"OvertakeV2Signal", {CLEAR_ON_MANAGER_START | DONT_LOG, STRING}},
     {"OvertakeV2Context", {CLEAR_ON_MANAGER_START | DONT_LOG, STRING}},
+    {"K8AtcRequireLongActive", {PERSISTENT, BOOL, "0"}},
+    {"K8ForkExitAtc", {PERSISTENT, BOOL, "0"}},
 };

@@ -8,6 +8,7 @@ from openpilot.common.params import Params
 from openpilot.common.tbt_signal import lane_request, bluetooth_lane_direction, navigation_allowed
 from openpilot.selfdrive.carrot.bluetooth.model import CommandReader, RUNTIME, read_json
 from openpilot.selfdrive.carrot.bluetooth.physical import HOLD_PATH
+from openpilot.selfdrive.carrot.k8_clock import boottime_ns_to_monotonic_s
 from openpilot.selfdrive.controls.lib.desire_lib.boundary_indicator import BoundaryIndicator
 from openpilot.selfdrive.controls.lib.desire_lib.boundary_lane import MANUAL_INDICATOR_MIN_SPEED
 from openpilot.selfdrive.controls.lib.desire_lib.indicator_observer import ModelIndicator
@@ -640,8 +641,8 @@ class DesireHelper(AtcLanePolicy):
     target_left = blinker_state == BLINKER_LEFT
     target_bsd = (getattr(carstate, 'leftBlindspot', True) if target_left else
                   getattr(carstate, 'rightBlindspot', True) or getattr(carstate, 'tbtRightRearBlocked', True))
-    line_stamp = getattr(carstate, 'laneLineInfoMonoTime', 0) * 1e-9
     atc_now = time.monotonic()
+    line_stamp = boottime_ns_to_monotonic_s(getattr(carstate, 'laneLineInfoMonoTime', 0), atc_now)
     atc_dashed_clear = (
       dashed_atc_lane_change and
       self.lane_change_state == LaneChangeState.preLaneChange and self.laneChangeNeedTorque == 0 and

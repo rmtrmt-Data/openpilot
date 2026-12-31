@@ -1,6 +1,7 @@
 """Shared highway and city ATC lane selection. Execution stays in DesireHelper."""
 import time
 
+from openpilot.selfdrive.carrot.k8_clock import boottime_ns_to_monotonic_s
 from openpilot.selfdrive.controls.lib.desire_lib.atc_gap import target_front_clear
 from openpilot.selfdrive.controls.lib.desire_lib.constants import BLINKER_LEFT, BLINKER_NONE, BLINKER_RIGHT
 
@@ -115,11 +116,12 @@ class AtcLanePolicy:
         not left and self.city_pre_lane_start > 0 and lane <= self.city_pre_lane_start):
       return BLINKER_NONE
     side = self._get_selected_side(direction)
-    line_time = cs.laneLineInfoMonoTime * 1e-9
+    now = time.monotonic()
+    line_time = boottime_ns_to_monotonic_s(cs.laneLineInfoMonoTime, now)
     blindspot = cs.leftBlindspot if left else (cs.rightBlindspot or cs.tbtRightRearBlocked)
     if (not cs.tbtRearInputsAvailable or blindspot or side.bsd_hold_counter or side.side_object_detected or
         not side.lane_available or not side.lane_change_available or side.lane_line_info_raw not in (10, 15) or
-        line_time <= 0 or not 0 <= time.monotonic() - line_time < .35 or not target_front_clear(radar, left=left) or
+        line_time <= 0 or not 0 <= now - line_time < .35 or not target_front_clear(radar, left=left) or
         cs.naviTunnel or cs.naviRoundabout or cs.steeringPressed or cs.cruiseCancelState or
         cs.steerFaultTemporary or cs.steerFaultPermanent or str(cs.gearShifter) != "drive"):
       return BLINKER_NONE

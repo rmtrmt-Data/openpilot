@@ -1,6 +1,8 @@
 """Directional model exclusions and independent manual lamp admission."""
 import math
 
+from openpilot.selfdrive.carrot.k8_clock import boottime_ns_to_monotonic_s
+
 # Minimum speed for the Ioniq 5 PE driver-initiated, lamp-only indications.
 MANUAL_INDICATOR_MIN_SPEED = 5 / 3.6
 
@@ -15,7 +17,7 @@ def adjacent_lane(cs, md, direction, now):
     if direction not in (1, 2):
       return False
     if direction == 1:
-      stamp = cs.laneLineInfoMonoTime / 1e9
+      stamp = boottime_ns_to_monotonic_s(cs.laneLineInfoMonoTime, now)
       # Only the left side uses OEM marking classification. Unknown/stale
       # classification cannot establish that this is not a centre line.
       return stamp > 0 and 0 <= now - stamp <= .25 and cs.leftLaneLine in (10, 11, 14, 15, 17)

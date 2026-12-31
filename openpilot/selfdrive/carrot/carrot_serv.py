@@ -19,6 +19,7 @@ from openpilot.selfdrive.navd.helpers import Coordinate
 from openpilot.common.constants import CV
 from openpilot.common.gps import get_gps_location_service
 from openpilot.selfdrive.carrot.gps_sources import GPSSources
+from openpilot.selfdrive.carrot.k8_clock import boottime_ns_to_monotonic_s
 from openpilot.selfdrive.carrot.signal_road_policy import ROAD_TIMEOUT, navi_motorway
 from openpilot.selfdrive.carrot.carrot_navi_control import CarrotNaviControl, parse_carrot_navi_control
 from openpilot.selfdrive.carrot.vehicle_navi_guidance import VehicleNaviGuidance
@@ -310,6 +311,7 @@ class CarrotServ(VehicleNaviGuidance, VehicleNaviAtc):
     self.vehicleNaviAtcSeparateSettings = self._get_bool_param("VehicleNaviAtcSeparateSettings", False)
     self.vehicleNaviAtcMode = self._get_int_param("VehicleNaviAtcMode", 0)
     self.vehicleNaviAtcRequireLongActive = self._get_bool_param("VehicleNaviAtcRequireLongActive", False)
+    self.k8AtcRequireLongActive = self._get_bool_param("K8AtcRequireLongActive", False)
     pre_lane_param = "VehicleNaviAtcPreLaneChange" if self.vehicleNaviAtcSeparateSettings else "AtcPreLaneChange"
     self.stock_city_pre_lane = self._get_bool_param(pre_lane_param, False)
     self.vehicleNaviAtcTurnSpeed = self._get_int_param("VehicleNaviAtcTurnSpeed", 20)
@@ -1304,7 +1306,8 @@ class CarrotServ(VehicleNaviGuidance, VehicleNaviAtc):
     ego_speed = v_ego if math.isfinite(v_ego) and 0 <= v_ego <= 90 else 0.
     if sm.alive['carState'] and sm.valid['carState'] and vehicle.valid:
       sources.put('vehicle', vehicle.latitude, vehicle.longitude,
-                  vehicle.headingDeg if vehicle.headingValid else None, ego_speed, vehicle.sampleMonoTime / 1e9)
+                  vehicle.headingDeg if vehicle.headingValid else None, ego_speed,
+                  boottime_ns_to_monotonic_s(vehicle.sampleMonoTime, now))
     else:
       sources.remove('vehicle')
     source, fix = sources.select(now)
@@ -1580,7 +1583,8 @@ class CarrotServ(VehicleNaviGuidance, VehicleNaviAtc):
     # Indicator holds can outlive the last TBT packet. Keep its source until another owner takes over.
     if self.vehicle_navi_tbt_active or self.xTurnInfo >= 0 or self.external_navigation_active:
       self.last_atc_from_stock = self.vehicle_navi_tbt_active
-    requires_long = self.vehicleNaviAtcRequireLongActive and self.last_atc_from_stock
+    requires_long = ((self.vehicleNaviAtcRequireLongActive and self.last_atc_from_stock) or
+                     getattr(self, "k8AtcRequireLongActive", False))
     now = time.monotonic()
     long_active = (requires_long and sm.valid.get('carControl', False) and sm.alive.get('carControl', False) and
                    0 <= now - sm.recv_time['carControl'] < .35 and sm['carControl'].longActive and

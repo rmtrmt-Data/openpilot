@@ -297,9 +297,10 @@ class ForkObserver:
     self._display_curves = tuple(profiles)
     return self._display_curves
 
-  def atc_turn(self, obs, state, route_path):
+  def atc_turn(self, obs, state, route_path, *, allow_display_exit=False):
     """Only fill an otherwise empty horizon instruction. No synthetic exit icon or lane index."""
-    if (obs is None or not obs.atc_eligible or route_path != self.p.path or not state.vehicleNaviCurveRoadAllowed or
+    admitted = obs is not None and (obs.atc_eligible or (allow_display_exit and obs.display_exit and state.vehicleNaviControlledAccessRoad))
+    if (not admitted or route_path != self.p.path or not state.vehicleNaviCurveRoadAllowed or
         not state.vehicleNaviCurveRouteActive or state.vehicleNaviCurveRouteState != 1 or
         state.vehicleNaviTurnSource != 2 or state.vehicleNaviTurnInfo != -1):
       return None

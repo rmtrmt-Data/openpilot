@@ -841,6 +841,24 @@
       ]
     },
     {
+      "id": "K8_NOA",
+      "ko": "K8 NOA",
+      "en": "K8 NOA",
+      "zh": "K8 NOA",
+      "groups": [
+        {
+          "id": "K8_NOA_MAIN",
+          "ko": "K8 고속도로 NOA",
+          "en": "K8 Highway NOA",
+          "zh": "K8 高速 NOA",
+          "params": [
+            "K8AtcRequireLongActive",
+            "K8ForkExitAtc"
+          ]
+        }
+      ]
+    },
+    {
       "id": "K8_OVERTAKE_V2",
       "ko": "자동 추월 V2",
       "en": "Auto Overtake V2",
@@ -5697,6 +5715,42 @@
           "Speed automatic"
         ]
       }
+    },
+    {
+      "group": "K8 고속도로 NOA",
+      "name": "K8AtcRequireLongActive",
+      "title": "크루즈 ON일 때만 자동 진출·차선변경",
+      "descr": "순정 내비와 외부 카카오내비(:7714) 모두 크루즈(종방향 제어)가 켜진 상태에서만 자동 차선변경·자동 진출·자동 깜빡이를 작동시킵니다. 크루즈를 끄고 조향만 쓰는 MADS 수동 주행 중에는 100% 개입하지 않습니다. 기본 꺼짐.",
+      "egroup": "K8 Highway NOA",
+      "etitle": "Require Cruise ON for All ATC",
+      "edescr": "Requires longitudinal cruise control (longActive) for both stock navigation and external Kakao (:7714) ATC lane changes, exits, and auto blinkers. Keeps MADS lateral-only driving 100% passive. Default off.",
+      "cgroup": "K8 高速 NOA",
+      "ctitle": "仅巡航开启时允许自动变道与下匝道",
+      "cdescr": "原车导航与外部导航(:7714)均仅在纵向巡航开启时允许自动变道、下匝道与自动转向灯；仅横向MADS手动驾驶时完全不介入。默认关闭。",
+      "min": 0,
+      "max": 1,
+      "default": 0,
+      "unit": 1,
+      "control": "toggle",
+      "risk": "medium"
+    },
+    {
+      "group": "K8 고속도로 NOA",
+      "name": "K8ForkExitAtc",
+      "title": "K8 고속도로 IC 분기 ATC 허용",
+      "descr": "고속도로·자동차전용도로에서 순정 내비가 화면 표시용으로만 분류하는 직진 본선 대비 IC 진출 분기(display_exit)도 자동 분기 안내(ATC)로 연결합니다. 순정 분기 ATC와 경로 주행이 켜져 있을 때만 동작합니다. 기본 꺼짐.",
+      "egroup": "K8 Highway NOA",
+      "etitle": "K8 Highway IC Exit Fork ATC",
+      "edescr": "Admits verified controlled-access highway exit forks (display_exit) into ATC guidance on K8 Legacy ADASIS when stock fork ATC and route drive are enabled. Default off.",
+      "cgroup": "K8 高速 NOA",
+      "ctitle": "K8 高速出口分叉接入 ATC",
+      "cdescr": "在高速/快速路上将原车仅用于显示的出口分叉(display_exit)接入ATC引导（需同时开启原车分叉ATC与路径驾驶）。默认关闭。",
+      "min": 0,
+      "max": 1,
+      "default": 0,
+      "unit": 1,
+      "control": "toggle",
+      "risk": "high"
     },
     {
       "group": "자동 추월 V2",
