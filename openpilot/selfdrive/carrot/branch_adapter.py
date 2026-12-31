@@ -321,10 +321,10 @@ class K8BranchAdapter:
         snap.edge_dist_l = round(max(0.0, (el_ys[0] if el_ys else 0.0) - path_y_0), 4)
         snap.edge_dist_r = round(max(0.0, path_y_0 - (er_ys[0] if er_ys else 0.0)), 4)
 
-        # Curve-corrected physical wall clearance average over x in [10m, 20m] (§5.3.1)
+        # Curve-corrected signed physical wall clearance average over x in [10m, 20m] (§5.3.1; Left+, Right-)
         sample_xs = (10.0, 15.0, 20.0)
-        wl_vals = [abs(_interp_1d(el_xs, el_ys, xq) - _interp_1d(path_xs, path_ys, xq)) for xq in sample_xs]
-        wr_vals = [abs(_interp_1d(er_xs, er_ys, xq) - _interp_1d(path_xs, path_ys, xq)) for xq in sample_xs]
+        wl_vals = [_interp_1d(el_xs, el_ys, xq) - _interp_1d(path_xs, path_ys, xq) for xq in sample_xs]
+        wr_vals = [_interp_1d(path_xs, path_ys, xq) - _interp_1d(er_xs, er_ys, xq) for xq in sample_xs]
         snap.wall_dist_l = round(sum(wl_vals) / len(wl_vals), 4)
         snap.wall_dist_r = round(sum(wr_vals) / len(wr_vals), 4)
       if len(road_edge_stds) >= 2:

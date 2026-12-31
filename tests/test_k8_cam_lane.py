@@ -171,11 +171,11 @@ def test_dbc_cam_0x362_signal_bit_layout_matches_decoder():
     # Undecided codes (2 / 6) -> fail-closed!
     (_pack_362(0, 2, 0, 1), 4, (0, 0)),
     (_pack_362(0, 0, 6, 1), 4, (0, 0)),
-    # Tunnel both-solid with outer barrier (8) distinguishes outermost L1/L3!
+    # Tunnel both-solid with outer barrier (8) distinguishes outermost L1/L2!
     (_pack_362(1, 1, 8, 1), 2, (1, 2)),
     (_pack_362(1, 1, 1, 8), 2, (2, 2)),
-    # Interior white solid (no barrier outside) does NOT falsely claim L1!
-    (_pack_362(1, 0, 1, 0), 4, (2, 4)),
+    # 4-lane L1 white solid + median solid (no barrier 8, right side dashed) MUST fail-closed (0, 0), never (2, 4)!
+    (_pack_362(1, 0, 1, 0), 4, (0, 0)),
   ],
 )
 def test_deterministic_2_to_6_lane_truth_table(raw_bytes: bytes, map_n: int, expected: tuple[int, int]):

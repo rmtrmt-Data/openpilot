@@ -49,6 +49,7 @@ GRAVITY_MPS2 = 9.81
 OEM_WHITE_DASHED_CODE = 10
 DEFAULT_UDP_PORT = 7701
 DEFAULT_LOG_DIR = "/data/media/0/noa_logs"
+MAX_CSV_LOG_BYTES = 50 * 1024 * 1024  # 50 MB hard cap per session (prevents /data fill)
 
 
 def _finite(val: Any, default: float = 0.0) -> float:
@@ -649,7 +650,7 @@ def run_bridge_logger(
   config_path: str | None = None,
 ) -> str:
   """Run 20Hz read-only C4 UDP bridge & Step 1 CSV logger on Comma 4."""
-  import cereal.messaging as messaging
+  import openpilot.cereal.messaging as messaging
   from openpilot.common.realtime import Ratekeeper
 
   cfg = NoaConfig.load(config_path)
@@ -691,6 +692,7 @@ def run_bridge_logger(
   end_s = start_s + max(0.1, float(duration_min)) * 60.0
   rk = Ratekeeper(20, print_delay_threshold=None)
   rows_since_flush = 0
+  csv_cap_reached = False
 
   with open(csv_path, "w", newline="", encoding="utf-8") as csv_file:
     writer = csv.writer(csv_file)
@@ -704,9 +706,17 @@ def run_bridge_logger(
         if sm.updated["can"]:
           adapter.ingest_can_messages(sm["can"])
 
-        gps_ext_ok = sm.valid["gpsLocationExternal"] and bool(sm["gpsLocationExternal"].hasFix)
-        gps_msg = sm["gpsLocationExternal"] if gps_ext_ok else sm["gpsLocation"]
-        gps_valid = gps_ext_ok or (sm.valid["gpsLocation"] and bool(sm["gpsLocation"].hasFix))
+        gps_ext_ok = (
+          sm.alive["gpsLocationExternal"]
+          and sm.valid["gpsLocationExternal"]
+          and bool(sm["gpsLocationExternal"].hasFix)
+        )
+        gps_msg = sm["gpsLocationExternal"] if gps_ext_ok else (sm["gpsLocation"] if sm.alive["gpsLocation"] else None)
+        gps_valid = gps_ext_ok or (
+          sm.alive["gpsLocation"]
+          and sm.valid["gpsLocation"]
+          and bool(sm["gpsLocation"].hasFix)
+        )
 
         snap = adapter.extract_snapshot(
           now_s=now_s,
@@ -753,7 +763,10 @@ def run_bridge_logger(
           if not isinstance(reply, dict):
             continue
           controller.on_app_packet(reply, now_s)
-          ack = int(reply.get("ack_c4_seq", 0) or 0)
+          try:
+            ack = int(reply.get("ack_c4_seq", 0) or 0)
+          except (TypeError, ValueError):
+            ack = 0
           if ack > last_acked_seq:
             if last_acked_seq > 0 and ack > last_acked_seq + 1:
               pkt_drop_cnt += ack - last_acked_seq - 1
@@ -791,11 +804,14 @@ def run_bridge_logger(
         )
         _ = adapter.apply_actuation_passthrough(decision)
 
-        writer.writerow(format_csv_row(snap, last_rtt_ms, pkt_drop_cnt))
-        rows_since_flush += 1
-        if rows_since_flush >= 20:
-          csv_file.flush()
-          rows_since_flush = 0
+        if not csv_cap_reached:
+          writer.writerow(format_csv_row(snap, last_rtt_ms, pkt_drop_cnt))
+          rows_since_flush += 1
+          if rows_since_flush >= 20:
+            csv_file.flush()
+            rows_since_flush = 0
+            if csv_file.tell() >= MAX_CSV_LOG_BYTES:
+              csv_cap_reached = True
 
         rk.keep_time()
       except Exception:

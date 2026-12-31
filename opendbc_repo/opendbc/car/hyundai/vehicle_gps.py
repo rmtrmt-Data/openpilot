@@ -1,6 +1,7 @@
 """DBC-selected receive-only position profile, not an OEM GNSS fix flag."""
 import math
 import struct
+from opendbc.car.hyundai.k8_cam_lane import k8_gps_freeze_check
 
 MESSAGE = 'VEHICLE_POSITION_374'
 CANFD_MESSAGE = 'CANFD_VEHICLE_POSITION_206'
@@ -55,10 +56,11 @@ def displacement(a, b):
 
 
 class VehicleGPS:
+  allow_single_repeat = False
   def __init__(self):
-    self.stamp = self.fix_stamp = self.tick = self.heading_stamp = 0
+    self.stamp = self.tick = self.heading_stamp = 0
     self.point = None
-    self.runs = self.frozen_repeats = 0
+    self.runs = 0
     self.travel = self.frozen_travel = 0.
     self.heading = 0.
     self.accepted = False
@@ -66,9 +68,9 @@ class VehicleGPS:
     self.active_message = None
 
   def _reset_tracking(self):
-    self.stamp = self.fix_stamp = self.heading_stamp = 0
+    self.stamp = self.heading_stamp = 0
     self.point = None
-    self.runs = self.frozen_repeats = 0
+    self.runs = 0
     self.travel = self.frozen_travel = 0.
     self.heading = 0.
     self.accepted = False
@@ -149,18 +151,9 @@ class VehicleGPS:
         self.runs = min(3, self.runs + 1) if consistent else 1
         if self.point != point:
           self.frozen_travel = 0.
-          self.frozen_repeats = 0
-          self.fix_stamp = stamp
-        elif self.frozen_travel <= 0.:
-          self.frozen_repeats = 0
-          self.fix_stamp = stamp
-        else:
-          self.frozen_repeats += 1
-          if message != MESSAGE or self.frozen_repeats >= 2:
-            self.fix_stamp = stamp
-        # Only >=2 consecutive repeated coordinates while moving prove a freeze.
-        # A single 1 Hz phase-slip repeat at highway speed keeps the prior fix_stamp for smooth DR.
-        self.frozen = self.frozen_travel > 15 and self.frozen_repeats >= 2
+        # Only a newly repeated coordinate proves a freeze. Normal travel
+        # between two 1 Hz samples must not invalidate highway-speed fixes.
+        self.frozen = k8_gps_freeze_check(self, point, stamp, message) if self.allow_single_repeat else (self.frozen_travel > 15)
         if native_heading is not None and not reverse:
           if consistent and self.runs >= 3:
             self.heading, self.heading_stamp = native_heading, stamp
@@ -174,8 +167,8 @@ class VehicleGPS:
         self.accepted = self.runs >= 3
       else:
         self.point = None
-        self.runs = self.frozen_repeats = 0
-        self.fix_stamp = self.heading_stamp = 0
+        self.runs = 0
+        self.heading_stamp = 0
         self.accepted = False
       self.travel = 0.
     valid = fresh and self.accepted and speed_ok and not self.frozen
@@ -186,5 +179,6 @@ class VehicleGPS:
     heading_valid = (valid and not reverse and self.heading_stamp > 0 and
                      0 <= (now - self.heading_stamp) / 1e9 <= (30 if speed < .5 else TIMEOUT))
     return dict(available=self.stamp > 0, valid=valid, latitude=self.point[0] if self.point else 0.,
-                longitude=self.point[1] if self.point else 0., sampleMonoTime=self.fix_stamp or self.stamp,
+                longitude=self.point[1] if self.point else 0.,
+                sampleMonoTime=(getattr(self, '_k8_fix_stamp', 0) or self.stamp) if (self.allow_single_repeat and self.point is not None) else self.stamp,
                 headingDeg=self.heading, headingValid=heading_valid)

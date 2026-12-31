@@ -111,7 +111,9 @@ def _make_real_dh_harness(
   monkeypatch.setattr(dh_mod, "read_json", lambda *a: {})
   now = [100.0]
   monkeypatch.setattr(dh_mod.time, "monotonic", lambda: now[0])
-  monkeypatch.setattr(dh_mod, "boottime_ns_to_monotonic_s", lambda ns, n: ns * 1e-9 if ns > 0 else 0.0)
+  import openpilot.selfdrive.controls.lib.k8_desire_hook as kdh_mod
+  monkeypatch.setattr(kdh_mod.time, "monotonic", lambda: now[0])
+  monkeypatch.setattr(kdh_mod, "boottime_ns_to_monotonic_s", lambda ns, n: ns * 1e-9 if ns > 0 else 0.0)
   import openpilot.selfdrive.controls.lib.k8_exit_edge_release as ker_mod
   monkeypatch.setattr(ker_mod, "boottime_ns_to_monotonic_s", lambda ns, n: ns * 1e-9 if ns > 0 else 0.0)
 
@@ -523,7 +525,7 @@ def test_mode2_real_compiled_db_matches_bokyong_and_rejects_random_street():
 def test_option_a_highway_pre_lane_blinker_fixed_and_calm_distance_and_5s_dwell(monkeypatch):
   d = _make_real_dh_harness(
     monkeypatch,
-    params_dict={"K8CamLaneIndex": True},
+    params_dict={"K8LaneEscape": True, "K8CamLaneIndex": True},
     controlled_access=True,
     v_kph=100.0,
     road_limit_kph=100,
@@ -577,8 +579,8 @@ def test_option_a_highway_pre_lane_blinker_fixed_and_calm_distance_and_5s_dwell(
   assert d.h.auto_turn_signal == LaneChangeDirection.right
 
 
-def test_option_a_calm_pre_lane_all_off_preserves_stock_2000m_and_fixes_blinker(monkeypatch):
-  # ALL K8 toggles OFF -> stock 2000m distance preserved (F16!), while upstream zero-blinker bug is fixed
+def test_option_a_calm_pre_lane_all_off_preserves_stock_2000m_and_f16_blinker(monkeypatch):
+  # ALL K8 toggles OFF -> stock 2000m distance AND stock auto_turn_signal (none) preserved 100% (F16!)
   d = _make_real_dh_harness(
     monkeypatch,
     params_dict={},
@@ -598,7 +600,7 @@ def test_option_a_calm_pre_lane_all_off_preserves_stock_2000m_and_fixes_blinker(
   d.md.meta.desireState = [0.0] * 8
 
   assert d.step(30) == LaneChangeState.laneChangeStarting
-  assert d.h.auto_turn_signal == LaneChangeDirection.right
+  assert d.h.auto_turn_signal == LaneChangeDirection.none
 
 
 # ---------------------------------------------------------------------------

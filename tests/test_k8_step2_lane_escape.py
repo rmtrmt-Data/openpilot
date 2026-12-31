@@ -508,10 +508,10 @@ def test_reinforcement3_carrot_serv_motorway_none_fallback_logic():
   atc_highway_city = (nm_city is True) if nm_city is not None else cs_hw.vehicleNaviControlledAccessRoad
   assert atc_highway_city is False
 
-  # Verify carrot_serv.py actually implements the exact None fallback pattern
+  # Verify carrot_serv.py actually implements the F16-gated None fallback pattern
   src = (REPO / "openpilot" / "selfdrive" / "carrot" / "carrot_serv.py").read_text(encoding="utf-8")
   assert "nm = navi_motorway(sm, now)" in src
-  assert "(nm is True) if nm is not None else" in src
+  assert "elif k8_any_enabled:" in src
 
 
 # ─────────────────────────────────────────────────────────────────

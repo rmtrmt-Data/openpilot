@@ -63,6 +63,9 @@ JUNCTION_CANCEL_DIST_M = 300.0
 TOLL_PRE_BLOCK_DIST_M = 500.0
 TOLL_SDI_TYPE = 26
 NATIONAL_LIMIT_MIN_KPH = 70.0
+ROUTE_FORK_TURN_INFOS = frozenset((1, 2, 3, 4, 5, 7))
+ROUTE_FORK_CANCEL_DIST_M = 2000.0
+CURVE_CAP_MAX_DIST_M = 450.0
 
 CB_MAX_CONSECUTIVE_ERRORS = 3
 CB_MAX_WINDOW_ERRORS = 5
@@ -72,7 +75,7 @@ CARROT_MAN_TIMEOUT_S = 1.0
 REAL_DECEL_SOURCES = frozenset((
   "cam", "section", "hda", "hda_section", "bump", "hda_bump",
   "school", "hda_curve", "hda_ramp", "vturn", "atc", "hda_atc", "atc2",
-  "police", "waze", "route",
+  "police", "waze", "route", "k8_gap",
 ))
 SPEED_CAM_SDI_TYPES = frozenset((0, 1, 2, 3, 4, 5, 6, 7, 8, 75, 76, 100, 101))
 TUNNEL_SDI_TYPES = frozenset((24, 65))
@@ -411,8 +414,8 @@ class OvertakeBoost:
     else:
       final_kph = desired_boosted_kph
 
-    # Apply hard cap from carrot raw limits (v_turn / real decel if any slipped through) & F26 monotonicity
-    decel_cap = self._raw_speed_cap_kph(cm)
+    # Apply hard cap from carrot raw limits (v_turn / real decel / navi curve or ramp even if masked by 'road') & F26 monotonicity
+    decel_cap = self._raw_speed_cap_kph(cm, cs)
     if decel_cap is not None and decel_cap < final_kph:
       final_kph = decel_cap
       if prev_kph is not None and math.isfinite(prev_kph) and 0.0 < prev_kph < V_CRUISE_UNSET_THRESH_KPH:
@@ -447,17 +450,37 @@ class OvertakeBoost:
     return None
 
   @staticmethod
-  def _raw_speed_cap_kph(cm: Any) -> float | None:
-    if cm is None:
-      return None
+  def _navi_curve_cap_kph(cm: Any, cs: Any = None) -> float | None:
     caps = []
-    v_turn = abs(finite_float(getattr(cm, "vTurnSpeed", 250.0), 250.0))
-    if 0.0 < v_turn < 200.0:
-      caps.append(v_turn)
-    desired_src = str(getattr(cm, "desiredSource", "") or "")
-    desired_spd = finite_float(getattr(cm, "desiredSpeed", 250.0), 250.0)
-    if desired_src in REAL_DECEL_SOURCES and 0.0 < desired_spd < 200.0:
-      caps.append(desired_spd)
+    if cm is not None:
+      cm_curve = finite_float(getattr(cm, "vehicleNaviCurveCurrentSpeed", 0.0), 0.0)
+      if 0.0 < cm_curve < 200.0:
+        caps.append(cm_curve)
+    if cs is not None:
+      curve_dist = finite_float(getattr(cs, "vehicleNaviCurveDistance", 0.0), 0.0)
+      is_ramp = bool(getattr(cs, "vehicleNaviCurveIsRamp", False))
+      if is_ramp or (0.0 <= curve_dist <= CURVE_CAP_MAX_DIST_M):
+        cs_target = finite_float(getattr(cs, "vehicleNaviCurveTargetSpeed", 0.0), 0.0)
+        cs_ref = finite_float(getattr(cs, "vehicleNaviCurveSpeed", 0.0), 0.0)
+        cs_curve = cs_target if (0.0 < cs_target < 200.0) else (cs_ref if (0.0 < cs_ref < 200.0) else 0.0)
+        if 0.0 < cs_curve < 200.0:
+          caps.append(cs_curve)
+    return min(caps) if caps else None
+
+  @classmethod
+  def _raw_speed_cap_kph(cls, cm: Any, cs: Any = None) -> float | None:
+    caps = []
+    if cm is not None:
+      v_turn = abs(finite_float(getattr(cm, "vTurnSpeed", 250.0), 250.0))
+      if 0.0 < v_turn < 200.0:
+        caps.append(v_turn)
+      desired_src = str(getattr(cm, "desiredSource", "") or "")
+      desired_spd = finite_float(getattr(cm, "desiredSpeed", 250.0), 250.0)
+      if desired_src in REAL_DECEL_SOURCES and 0.0 < desired_spd < 200.0:
+        caps.append(desired_spd)
+    curve_cap = cls._navi_curve_cap_kph(cm, cs)
+    if curve_cap is not None:
+      caps.append(curve_cap)
     return min(caps) if caps else None
 
   def _local_cancel_reason(
@@ -594,6 +617,8 @@ class OvertakeBoost:
       x_dist_turn = finite_float(getattr(cm, "xDistToTurn", 0.0), 0.0)
       if x_turn_info == 6 and 0.0 < x_dist_turn <= TOLL_PRE_BLOCK_DIST_M:
         return "tollgate_turn"
+      if x_turn_info in ROUTE_FORK_TURN_INFOS and 0.0 < x_dist_turn <= ROUTE_FORK_CANCEL_DIST_M:
+        return "route_fork_2km"
       if x_spd_type == TOLL_SDI_TYPE and 0.0 < x_spd_dist <= TOLL_PRE_BLOCK_DIST_M:
         return "tollgate_sdi"
       desired_src = str(getattr(cm, "desiredSource", "") or "")
@@ -603,5 +628,8 @@ class OvertakeBoost:
       v_turn = abs(finite_float(getattr(cm, "vTurnSpeed", 250.0), 250.0))
       if 0.0 < v_turn < (base_kph - 0.5):
         return "v_turn_decel"
+    curve_cap = self._navi_curve_cap_kph(cm, cs)
+    if curve_cap is not None and curve_cap < (base_kph - 0.5):
+      return "navi_curve_decel"
 
     return None

@@ -310,7 +310,7 @@ class CarState(NaviHorizon, NaviTbt, CarStateBase):
     self.navi_profile = profile_for(CP.carFingerprint)
     self.navi_fork = None
     self.navi_profile.configure(self)
-    self.navi_fork_log = self.navi_fork_atc = self.navi_fork_display = self.navi_fork_exit_atc = False
+    self.navi_fork_log = self.navi_fork_atc = self.navi_fork_display = False
     self.navi_turn = NaviTurn(self.navi_profile.wrapped)
     self.navi_lane = NaviLaneEstimator(wrapped=self.navi_profile.wrapped, ev4_trusted=self.canfd_wrapped_navi_full)
     self.k8_cam_lane = K8CamLaneEstimator(wrapped=self.navi_profile.wrapped)
@@ -1080,15 +1080,13 @@ class CarState(NaviHorizon, NaviTbt, CarStateBase):
       self.navi_fork_log = self._read_op_bool("VehicleNaviForkShadow", False)
       self.navi_fork_display = self._read_op_int("ClusterHudScreenMode", 0) == 8
       active = self._read_op_bool("VehicleNaviForkAtc", False) and self._read_op_bool("VehicleNaviRouteDrive", False)
-      exit_atc = self._read_op_bool("K8ForkExitAtc", False)
       # Enabling control must not inherit a candidate collected while only logging.
       if not (active or self.navi_fork_log or self.navi_fork_display):
         self.navi_fork = None
-      elif self.navi_fork is None or (active and (not self.navi_fork_atc or (exit_atc and not self.navi_fork_exit_atc))):
+      elif self.navi_fork is None or (active and not self.navi_fork_atc):
         self.navi_fork = ForkObserver(profile.fork)
       self.navi_fork_atc = active
-      self.navi_fork_exit_atc = exit_atc
-    if getattr(self, "k8_cam_lane", None) is not None: self.k8_cam_lane.set_enabled(self._read_op_bool("K8CamLaneIndex", False))
+    if getattr(self, "k8_cam_lane", None) is not None: self.k8_cam_lane.configure_carstate(self)
 
   def _read_speedcam_params(self):
     # AutoNaviSpeedCtrlMode 3 (+mobile cameras) also decelerates for stock mobile zones (0x4BE kind 3).
@@ -2978,7 +2976,7 @@ class CarState(NaviHorizon, NaviTbt, CarStateBase):
         v_ego=ret.vEgo, left_lane_line=ret.leftLaneLine, right_lane_line=ret.rightLaneLine,
       )
       ret.stockMapLaneCount = lane_estimator.display_count
-      if ret.vehicleNaviCurrentLane == 0 and getattr(self, "k8_cam_lane", None) is not None and self.k8_cam_lane.enabled: ret.vehicleNaviCurrentLane, ret.vehicleNaviLaneCount = self.k8_cam_lane.update(cp, cp_cam, self.cp_alt, now, blinker_dir=blinker_dir, steering_angle_deg=ret.steeringAngleDeg, v_ego=ret.vEgo)
+      if getattr(self, "k8_cam_lane", None) is not None: self.k8_cam_lane.apply_to_carstate(ret, cp, cp_cam, cp_alt, now, blinker_dir)
     elif self.canfd_wrapped_navi_full:
       ret.vehicleNaviCurrentLane, ret.vehicleNaviLaneCount = ev4_lane_position(cp_cam, now)
 

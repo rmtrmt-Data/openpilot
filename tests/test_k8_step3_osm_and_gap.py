@@ -212,8 +212,9 @@ def test_audit_fix3_kakao_7714_keeps_stock_0x4ba_mainline_curves_when_enabled():
 def test_k8_gap_yield_f25_f26_mads_cooldown_hysteresis_and_audit_fix4():
   ctrl = K8GapYieldController()
 
-  def _cs(v_kph: float = 80.0, *, r_line: int = 10, r_bsd: bool = True, gas: bool = False,
-          brake: bool = False, steer: bool = False, cur_lane: int = 0, lane_cnt: int = 0):
+  def _cs(v_kph: float = 80.0, *, now_s: float = 30.0, r_line: int = 10, r_bsd: bool = True, gas: bool = False,
+          brake: bool = False, steer: bool = False, cur_lane: int = 0, lane_cnt: int = 0,
+          rear_avail: bool = True):
     return SimpleNamespace(
       vEgo=v_kph / 3.6,
       canValid=True,
@@ -224,8 +225,10 @@ def test_k8_gap_yield_f25_f26_mads_cooldown_hysteresis_and_audit_fix4():
       gearShifter="drive",
       leftLaneLine=10,
       rightLaneLine=r_line,
+      laneLineInfoMonoTime=int((now_s - 0.05) * 1e9),
       leftBlindspot=False,
       rightBlindspot=r_bsd,
+      tbtRearInputsAvailable=rear_avail,
       tbtRightRearBlocked=False,
       vehicleNaviCurrentLane=cur_lane,
       vehicleNaviLaneCount=lane_cnt,
@@ -257,16 +260,17 @@ def test_k8_gap_yield_f25_f26_mads_cooldown_hysteresis_and_audit_fix4():
   # 4) Real middle lane (L3/4), blocked continuously for 2.0s -> F25 bumpless from 80 kph down to 72 kph!
   t = 30.0
   for i in range(20):  # 0.0..1.9s (<2.0s) -> still 250.0
+    now = t + i * 0.1
     s = ctrl.update(
-      now=t + i * 0.1, enabled=True, long_active=True, controlled_access=True, atc_paused=False,
-      x_turn_info=4, x_dist_to_turn_m=600.0, carstate=_cs(80.0, cur_lane=3, lane_cnt=4), radar_state=empty_radar,
+      now=now, enabled=True, long_active=True, controlled_access=True, atc_paused=False,
+      x_turn_info=4, x_dist_to_turn_m=600.0, carstate=_cs(80.0, now_s=now, cur_lane=3, lane_cnt=4), radar_state=empty_radar,
     )
     assert s == SENTINEL_SPEED_KPH
 
   # At +2.0s -> arms bumplessly near 80 kph (NEVER jumps to 72 instantly, NEVER from 250!)
   s_first = ctrl.update(
     now=t + 2.0, enabled=True, long_active=True, controlled_access=True, atc_paused=False,
-    x_turn_info=4, x_dist_to_turn_m=600.0, carstate=_cs(80.0, cur_lane=3, lane_cnt=4), radar_state=empty_radar,
+    x_turn_info=4, x_dist_to_turn_m=600.0, carstate=_cs(80.0, now_s=t + 2.0, cur_lane=3, lane_cnt=4), radar_state=empty_radar,
   )
   assert 79.0 <= s_first <= 80.0
 
@@ -276,7 +280,7 @@ def test_k8_gap_yield_f25_f26_mads_cooldown_hysteresis_and_audit_fix4():
     now = t + 2.0 + i * 0.1
     s = ctrl.update(
       now=now, enabled=True, long_active=True, controlled_access=True, atc_paused=False,
-      x_turn_info=4, x_dist_to_turn_m=550.0, carstate=_cs(prev, cur_lane=3, lane_cnt=4), radar_state=empty_radar,
+      x_turn_info=4, x_dist_to_turn_m=550.0, carstate=_cs(prev, now_s=now, cur_lane=3, lane_cnt=4), radar_state=empty_radar,
     )
     assert 72.0 - 1e-6 <= s <= prev + 1e-6
     prev = s
@@ -290,7 +294,7 @@ def test_k8_gap_yield_f25_f26_mads_cooldown_hysteresis_and_audit_fix4():
     now = t_rel + i * 0.1
     s = ctrl.update(
       now=now, enabled=True, long_active=True, controlled_access=True, atc_paused=False,
-      x_turn_info=4, x_dist_to_turn_m=500.0, carstate=_cs(prev_up, r_bsd=False, cur_lane=3, lane_cnt=4),
+      x_turn_info=4, x_dist_to_turn_m=500.0, carstate=_cs(prev_up, now_s=now, r_bsd=False, cur_lane=3, lane_cnt=4),
       radar_state=empty_radar,
     )
     if s == SENTINEL_SPEED_KPH:
@@ -303,34 +307,37 @@ def test_k8_gap_yield_f25_f26_mads_cooldown_hysteresis_and_audit_fix4():
 
   # 6) Cooldown blocks re-entry for 15s even if blocked again!
   for i in range(30):
+    now = released_at + 2.0 + i * 0.1
     assert ctrl.update(
-      now=released_at + 2.0 + i * 0.1, enabled=True, long_active=True, controlled_access=True,
+      now=now, enabled=True, long_active=True, controlled_access=True,
       atc_paused=False, x_turn_info=4, x_dist_to_turn_m=450.0,
-      carstate=_cs(80.0, cur_lane=3, lane_cnt=4), radar_state=empty_radar,
+      carstate=_cs(80.0, now_s=now, cur_lane=3, lane_cnt=4), radar_state=empty_radar,
     ) == SENTINEL_SPEED_KPH
 
   # 7) After cooldown: re-arm and verify immediate gasPressed abort + 50/46 kph hysteresis floor!
   t2 = released_at + GAP_COOLDOWN_S + 1.0
   for i in range(22):
+    now = t2 + i * 0.1
     ctrl.update(
-      now=t2 + i * 0.1, enabled=True, long_active=True, controlled_access=True,
+      now=now, enabled=True, long_active=True, controlled_access=True,
       atc_paused=False, x_turn_info=4, x_dist_to_turn_m=450.0,
-      carstate=_cs(52.0, cur_lane=3, lane_cnt=4), radar_state=empty_radar,
+      carstate=_cs(52.0, now_s=now, cur_lane=3, lane_cnt=4), radar_state=empty_radar,
     )
   # Gas press -> instant 250.0!
   assert ctrl.update(
     now=t2 + 2.3, enabled=True, long_active=True, controlled_access=True,
     atc_paused=False, x_turn_info=4, x_dist_to_turn_m=450.0,
-    carstate=_cs(51.0, gas=True, cur_lane=3, lane_cnt=4), radar_state=empty_radar,
+    carstate=_cs(51.0, now_s=t2 + 2.3, gas=True, cur_lane=3, lane_cnt=4), radar_state=empty_radar,
   ) == SENTINEL_SPEED_KPH
 
   # Below 50 kph (48 kph) cannot enter!
   t3 = t2 + 2.3 + GAP_COOLDOWN_S + 1.0
   for i in range(25):
+    now = t3 + i * 0.1
     assert ctrl.update(
-      now=t3 + i * 0.1, enabled=True, long_active=True, controlled_access=True,
+      now=now, enabled=True, long_active=True, controlled_access=True,
       atc_paused=False, x_turn_info=4, x_dist_to_turn_m=450.0,
-      carstate=_cs(48.0, cur_lane=3, lane_cnt=4), radar_state=empty_radar,
+      carstate=_cs(48.0, now_s=now, cur_lane=3, lane_cnt=4), radar_state=empty_radar,
     ) == SENTINEL_SPEED_KPH
   assert FLOOR_SPEED_KPH == 46.0
 

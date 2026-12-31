@@ -48,7 +48,8 @@ MIN_SPEED_MPS = 2.0               # ~7.2 kph minimum motion
 LOOKAHEAD_MAX_DIST_M = 500.0      # m: max distance to start pre-gore ramp lookahead
 LOOKAHEAD_DIST_TOL_M = 130.0      # m: tolerance around xDistToTurn for start node match
 LOOKAHEAD_MAX_CROSS_M = 70.0      # m: corridor width on curved highway approach
-LOOKAHEAD_WRONG_SIDE_M = 28.0     # m: reject ramps on opposite side of fork direction
+LOOKAHEAD_WRONG_SIDE_M = 8.0      # m: reject ramps branching to opposite side of fork direction
+LOOKAHEAD_WRONG_HDG_DEG = 12.0    # deg: signed divergence guard (prevents keep-left latching right ramp!)
 LOOKAHEAD_MAX_HDG_DEG = 45.0      # deg: exit gore divergence angle tolerance
 ON_RAMP_MAX_CROSS_M = 22.0        # m: lateral lock to matched ramp anchor
 ON_RAMP_MIN_ALONG_M = -35.0       # m: behind anchor tolerance
@@ -56,9 +57,20 @@ ON_RAMP_MAX_ALONG_M = 75.0        # m: ahead of anchor tolerance
 ON_RAMP_MAX_HDG_DEG = 30.0        # deg: tight heading lock on ramp (anti-parallel-road)
 MAX_ON_RAMP_TRACE_M = 350.0       # m: trace curve apexes up to 350m past gore
 APEX_PASSED_MARGIN_M = 15.0       # m: keep apex target briefly while clearing apex
+TBT_DROPOUT_HOLD_S = 5.0          # s: bridge K8_CAN_SPEC 3.8 pre-fork TBT dropout (2.9..4.6s @ 40..80m)
 DR_MAX_S = 4.0                    # s: max wheel-speed dead reckoning during tunnel GPS loss
 MAX_DT_S = 0.5                    # s: dt clamp against process pauses
+MIN_PV_RAMP_KPH_S = 5.0           # kph/s: F25 bumpless initial ramp floor
 SENTINEL_SPEED_KPH = 250.0
+
+# Shared /dev/shm/params IPC for Step 4 Mode 2 (zero OSM DB load in 20Hz modeld!)
+K8_OSM_EXIT_HINT_KEY = "K8OsmExitHint"
+OSM_EXIT_HINT_TTL_S = 1.0
+OSM_EXIT_HINT_PUBLISH_INTERVAL_S = 0.2
+OSM_EXIT_HINT_CLOCK_TOL_S = 0.05
+RIGHT_EXIT_MIN_CROSS_M = -6.0     # m: allow centered/rightward decel lane, reject left-side ramps
+RIGHT_EXIT_MIN_SIGNED_HDG_DEG = -10.0  # deg: reject leftward merging ramps
+RIGHT_EXIT_MAX_SIGNED_HDG_DEG = 35.0   # deg: allow rightward exit divergence
 
 _DB_CACHE: dict[Path, "K8OsmRampDB | None"] = {}
 
@@ -103,9 +115,42 @@ def calculate_approach_speed_kph(
   return max(target_kph, min(SENTINEL_SPEED_KPH, spd_kph))
 
 
+def _signed_angle_diff_deg(origin_deg: float, target_deg: float) -> float:
+  """Signed bearing change `target - origin` in `(-180, +180]` deg (`+` = right/CW, `-` = left/CCW)."""
+  return ((target_deg - origin_deg + 180.0) % 360.0) - 180.0
+
+
 def _angle_diff_deg(a: float, b: float) -> float:
-  d = abs((a - b) % 360.0)
-  return 360.0 - d if d > 180.0 else d
+  return abs(_signed_angle_diff_deg(a, b))
+
+
+def encode_osm_exit_hint(ts_mono: float, hit: bool) -> str:
+  return f"{ts_mono:.3f}|{1 if hit else 0}"
+
+
+def decode_osm_exit_hint(raw: object) -> tuple[float, bool] | None:
+  if raw is None:
+    return None
+  if isinstance(raw, bytes):
+    try:
+      text = raw.decode("ascii")
+    except UnicodeDecodeError:
+      return None
+  elif isinstance(raw, str):
+    text = raw
+  else:
+    return None
+  parts = text.strip().split("|")
+  if len(parts) != 2:
+    return None
+  try:
+    ts_mono = float(parts[0])
+    flag = int(parts[1])
+  except (TypeError, ValueError):
+    return None
+  if not math.isfinite(ts_mono) or ts_mono <= 0.0 or flag not in (0, 1):
+    return None
+  return ts_mono, bool(flag)
 
 
 def _project_along_cross_m(
@@ -185,12 +230,14 @@ class K8OsmRampDB:
     max_cross_m: float = 22.0,
     max_hdg_diff_deg: float = 30.0,
     max_anchor_s_m: float = 0.0,
+    require_right_exit: bool = False,
   ) -> tuple[float, float, int] | None:
     """Find nearest bifurcation link start/entry anchor (shared with Step 4 Mode 2 Anti-Bus-Bay Lock A).
 
     Returns `(along_m, cross_right_m, kind)` or `None`.
     When `max_anchor_s_m > 0`, also inspects 80 m `anchor_grid` nodes with `s_m <= max_anchor_s_m`
     (handles stitched OSM bridges/decel lanes tagged `trunk_link` upstream of the physical opening).
+    When `require_right_exit=True`, enforces rightward/parallel divergence and rejects left-side ramps.
     """
     if not (math.isfinite(lat) and math.isfinite(lon) and math.isfinite(heading_deg)):
       return None
@@ -205,10 +252,15 @@ class K8OsmRampDB:
         if kind_filter is not None and kind not in kind_filter:
           continue
         s_lat, s_lon, s_hdg, _ = anchors[0]
-        if _angle_diff_deg(heading_deg, s_hdg) > max_hdg_diff_deg:
+        sd = _signed_angle_diff_deg(heading_deg, s_hdg)
+        if abs(sd) > max_hdg_diff_deg:
+          continue
+        if require_right_exit and not (RIGHT_EXIT_MIN_SIGNED_HDG_DEG <= sd <= RIGHT_EXIT_MAX_SIGNED_HDG_DEG):
           continue
         along, cross = _project_along_cross_m(lat, lon, heading_deg, s_lat, s_lon)
         if not (min_along_m <= along <= max_along_m and abs(cross) <= max_cross_m):
+          continue
+        if require_right_exit and cross < RIGHT_EXIT_MIN_CROSS_M:
           continue
         score = math.hypot(along, cross)
         if best is None or score < best[0]:
@@ -223,10 +275,15 @@ class K8OsmRampDB:
           a_lat, a_lon, a_hdg, s_m = anchors[ai]
           if s_m > max_anchor_s_m:
             continue
-          if _angle_diff_deg(heading_deg, a_hdg) > max_hdg_diff_deg:
+          sd = _signed_angle_diff_deg(heading_deg, a_hdg)
+          if abs(sd) > max_hdg_diff_deg:
+            continue
+          if require_right_exit and not (RIGHT_EXIT_MIN_SIGNED_HDG_DEG <= sd <= RIGHT_EXIT_MAX_SIGNED_HDG_DEG):
             continue
           along, cross = _project_along_cross_m(lat, lon, heading_deg, a_lat, a_lon)
           if not (-45.0 <= along <= 55.0 and abs(cross) <= max_cross_m):
+            continue
+          if require_right_exit and cross < RIGHT_EXIT_MIN_CROSS_M:
             continue
           score = math.hypot(along, cross)
           if best is None or score < best[0]:
@@ -258,6 +315,8 @@ class K8OsmRampController:
     self._prev_now: float | None = None
     self._odo_m = 0.0
     self._dr_elapsed_s = 0.0
+    self._tbt_lost_s = 0.0
+    self._ramped_kph = SENTINEL_SPEED_KPH
     # Active latch: (link_idx, odo_at_s0, latched_from_lookahead)
     self._latch: tuple[int, float, bool] | None = None
     self.last_match_kind: int = -1
@@ -267,6 +326,8 @@ class K8OsmRampController:
   def reset(self) -> None:
     self._latch = None
     self._dr_elapsed_s = 0.0
+    self._tbt_lost_s = 0.0
+    self._ramped_kph = SENTINEL_SPEED_KPH
     self.last_match_kind = -1
     self.last_s_cur_m = 0.0
     self.last_target_kph = SENTINEL_SPEED_KPH
@@ -283,10 +344,14 @@ class K8OsmRampController:
     lat: float,
     lon: float,
     heading_deg: float,
+    *,
+    only_link_idx: int | None = None,
   ) -> tuple[int, float] | None:
     best: tuple[float, int, float] | None = None
     for cell in db._grid_cells(lat, lon, radius_cells=1):
       for li, ai in db.anchor_grid.get(cell, ()):
+        if only_link_idx is not None and li != only_link_idx:
+          continue
         _, total_len_m, anchors, apexes = db.links[li]
         if not apexes:
           continue
@@ -335,15 +400,26 @@ class K8OsmRampController:
         if not apexes:
           continue
         s_lat, s_lon, s_hdg, _ = anchors[0]
-        if _angle_diff_deg(heading_deg, s_hdg) > LOOKAHEAD_MAX_HDG_DEG:
+        sd0 = _signed_angle_diff_deg(heading_deg, s_hdg)
+        if abs(sd0) > LOOKAHEAD_MAX_HDG_DEG:
           continue
+        # Inspect ramp departure direction (signed heading change & lateral side)
+        dep_sd = sd0
+        if len(anchors) >= 2:
+          a1_lat, a1_lon, a1_hdg, _ = anchors[1]
+          sd1 = _signed_angle_diff_deg(heading_deg, a1_hdg)
+          if abs(sd1) > abs(dep_sd):
+            dep_sd = sd1
+          _, dep_cross = _project_along_cross_m(s_lat, s_lon, heading_deg, a1_lat, a1_lon)
+        else:
+          dep_cross = 0.0
         along, cross = _project_along_cross_m(lat, lon, heading_deg, s_lat, s_lon)
         if not (min_along <= along <= max_along and abs(cross) <= LOOKAHEAD_MAX_CROSS_M):
           continue
-        # Reject ramp on strictly wrong side of fork direction
-        if x_turn_info == 4 and cross < -LOOKAHEAD_WRONG_SIDE_M:
+        # Strictly reject ramps diverging to the OPPOSITE side of fork direction!
+        if x_turn_info == 4 and (cross < -LOOKAHEAD_WRONG_SIDE_M or dep_sd < -LOOKAHEAD_WRONG_HDG_DEG or dep_cross < -6.0):
           continue
-        if x_turn_info == 3 and cross > LOOKAHEAD_WRONG_SIDE_M:
+        if x_turn_info == 3 and (cross > LOOKAHEAD_WRONG_SIDE_M or dep_sd > LOOKAHEAD_WRONG_HDG_DEG or dep_cross > 6.0):
           continue
         score = abs(along - x_dist_m) + 0.5 * abs(cross)
         if best is None or score < best[0]:
@@ -408,16 +484,38 @@ class K8OsmRampController:
       self._dr_elapsed_s = 0.0
       matched = False
 
-      # 1) On-ramp anchor tracking (ONLY when already latched, CAN says on-ramp, or right at fork gore)
-      if self._latch is not None or on_ramp_can or near_fork:
+      # 1) On-ramp anchor tracking:
+      #    While latched from pre-gore lookahead on mainline (`from_la=True` & not `on_ramp_can`),
+      #    ONLY refine against the SAME latched link ID so parallel links/merge ramps never hijack!
+      if on_ramp_can:
         anc_hit = self._match_on_ramp_anchor(db, lat, lon, heading_deg)
         if anc_hit is not None:
           li, s_cur = anc_hit
           self._latch = (li, self._odo_m - s_cur, False)
+          self._tbt_lost_s = 0.0
           matched = True
+      elif self._latch is not None:
+        latched_li, _, from_la = self._latch
+        anc_hit = self._match_on_ramp_anchor(db, lat, lon, heading_deg, only_link_idx=latched_li)
+        if anc_hit is not None:
+          li, s_cur = anc_hit
+          self._latch = (li, self._odo_m - s_cur, from_la and s_cur < 0.0)
+          matched = True
+      elif near_fork:
+        anc_hit = self._match_on_ramp_anchor(db, lat, lon, heading_deg)
+        if anc_hit is not None:
+          li, s_cur = anc_hit
+          # Verify directional side before latching near_fork without on_ramp_can
+          _, _, ancs, _ = db.links[li]
+          sd0 = _signed_angle_diff_deg(heading_deg, ancs[0][2])
+          side_ok = (x_turn_info == 4 and sd0 >= -LOOKAHEAD_WRONG_HDG_DEG) or (x_turn_info == 3 and sd0 <= LOOKAHEAD_WRONG_HDG_DEG)
+          if side_ok:
+            self._latch = (li, self._odo_m - s_cur, False)
+            matched = True
 
       # 2) Pre-gore lookahead along active fork guidance (<= 500m)
       if not matched and has_fork:
+        self._tbt_lost_s = 0.0
         la_hit = self._match_lookahead_start(db, lat, lon, heading_deg, x_turn_info, x_dist_to_turn_m)
         if la_hit is not None:
           li, along_to_start = la_hit
@@ -425,14 +523,22 @@ class K8OsmRampController:
           self._latch = (li, self._odo_m + along_to_start, True)
           matched = True
 
-      # Clear stale lookahead latch if fork guidance vanished before entering the ramp!
+      # Handle pre-gore TBT dropout (K8_CAN_SPEC 3.8: 2.9..4.6s dropout at 40..80m before fork!)
       if not matched and self._latch is not None:
         _, odo_s0, from_la = self._latch
         s_cur = self._odo_m - odo_s0
-        if from_la and not has_fork and s_cur < -20.0:
-          self.reset()
-          return SENTINEL_SPEED_KPH
-        if not from_la and not on_ramp_can and not near_fork and s_cur > 60.0:
+        if has_fork:
+          self._tbt_lost_s = 0.0
+        elif from_la:
+          if -120.0 <= s_cur <= 25.0:
+            self._tbt_lost_s += dt
+            if self._tbt_lost_s > TBT_DROPOUT_HOLD_S:
+              self.reset()
+              return SENTINEL_SPEED_KPH
+          elif s_cur < -120.0 or (s_cur > 40.0 and not on_ramp_can):
+            self.reset()
+            return SENTINEL_SPEED_KPH
+        elif not on_ramp_can and not near_fork and s_cur > 60.0:
           # Left the matched ramp cleanly
           self.reset()
           return SENTINEL_SPEED_KPH
@@ -470,7 +576,102 @@ class K8OsmRampController:
       if spd < best_kph:
         best_kph = spd
 
+    # F25 Bumpless Transfer: start ramp from physical vEgo (PV), never 1-tick step drop from 250.0,
+    # and never lag above physical vEgo when the vehicle slows naturally!
+    if best_kph < SENTINEL_SPEED_KPH:
+      v_kph = v_ego_mps * 3.6
+      pv_floor = max(best_kph, v_kph)
+      max_step = max(MIN_PV_RAMP_KPH_S, max(0.5, decel_rate_mps2) * 3.6) * dt
+      if self._ramped_kph >= SENTINEL_SPEED_KPH - 0.1:
+        self._ramped_kph = pv_floor
+      else:
+        if self._ramped_kph > pv_floor:
+          self._ramped_kph = pv_floor
+        if best_kph < self._ramped_kph:
+          self._ramped_kph = max(best_kph, self._ramped_kph - max_step)
+        else:
+          self._ramped_kph = best_kph
+      out_kph = self._ramped_kph
+    else:
+      self._ramped_kph = SENTINEL_SPEED_KPH
+      out_kph = SENTINEL_SPEED_KPH
+
     self.last_match_kind = kind
     self.last_s_cur_m = s_cur
-    self.last_target_kph = best_kph
-    return best_kph
+    self.last_target_kph = out_kph
+    return out_kph
+
+
+class K8OsmExitHintPublisher:
+  """Single-writer in `carrot_serv.py` publishing Mode-2 OSM right-exit match to `/dev/shm/params`.
+
+  Eliminates 1.1 MB OSM DB loading inside 20Hz `modeld` (zero freeze / zero 35 MB RAM duplication).
+  When `K8ExitEdgeRelease < 2` or no match, writes zero idle heartbeats (`F16`).
+  """
+
+  def __init__(self, params_mem: object = None, *, db_path: Path = DEFAULT_DB_PATH, db: K8OsmRampDB | None = None) -> None:
+    self._params_mem = params_mem
+    self._db_path = db_path
+    self._db: K8OsmRampDB | None = db
+    self._db_loaded = db is not None
+    self._last_pub_mono = -1e9
+    self._last_hit = False
+
+  def _ensure_db(self) -> K8OsmRampDB | None:
+    if not self._db_loaded:
+      self._db_loaded = True
+      self._db = get_k8_osm_db(self._db_path)
+    return self._db
+
+  def _write(self, payload: str, now: float, hit: bool) -> None:
+    if self._params_mem is None:
+      return
+    try:
+      self._params_mem.put(K8_OSM_EXIT_HINT_KEY, payload)  # k8:100hz-ok (5Hz rate-limited /dev/shm)
+      self._last_pub_mono = now
+      self._last_hit = hit
+    except Exception:
+      pass
+
+  def update(
+    self,
+    *,
+    now: float,
+    enabled_mode: int,
+    controlled_access: bool,
+    x_turn_info: int,
+    x_dist_to_turn_m: float,
+    lat: float,
+    lon: float,
+    heading_deg: float,
+    gps_fresh: bool,
+  ) -> bool:
+    if enabled_mode < 2:
+      if self._last_hit:
+        self._write(encode_osm_exit_hint(now, False), now, False)
+      return False
+    if controlled_access or x_turn_info != 4 or not math.isfinite(x_dist_to_turn_m) or not (0.0 < x_dist_to_turn_m <= 150.0):
+      if self._last_hit:
+        self._write(encode_osm_exit_hint(now, False), now, False)
+      return False
+    if not gps_fresh:
+      if self._last_hit:
+        self._write(encode_osm_exit_hint(now, False), now, False)
+      return False
+    db = self._ensure_db()
+    if db is None:
+      return False
+    hit = db.find_nearby_link_start(
+      lat, lon, heading_deg,
+      min_along_m=-15.0,
+      max_along_m=45.0,
+      max_cross_m=22.0,
+      max_hdg_diff_deg=30.0,
+      max_anchor_s_m=250.0,
+      require_right_exit=True,
+    ) is not None
+    if hit and ((now - self._last_pub_mono) >= OSM_EXIT_HINT_PUBLISH_INTERVAL_S or now < self._last_pub_mono or not self._last_hit):
+      self._write(encode_osm_exit_hint(now, True), now, True)
+    elif not hit and self._last_hit:
+      self._write(encode_osm_exit_hint(now, False), now, False)
+    return hit

@@ -50,7 +50,7 @@ class Observation:
     # during reroutes or use it to decorate an existing turn instruction.
     return (self.display_exit and state.vehicleNaviControlledAccessRoad and
             state.vehicleNaviCurveRouteActive and state.vehicleNaviCurveRouteState == 1 and
-            state.vehicleNaviTurnSource == 2 and state.vehicleNaviTurnInfo == -1)
+            ((state.vehicleNaviTurnSource == 2 and state.vehicleNaviTurnInfo == -1) or state.vehicleNaviTurnSource == 3))
 
 
 class _ForkPoint(NamedTuple):

@@ -15,8 +15,12 @@ from __future__ import annotations
 import math
 from typing import Any
 
+from openpilot.selfdrive.carrot.k8_clock import boottime_ns_to_monotonic_s
+
 SENTINEL_SPEED_KPH = 250.0
 WHITE_DASHED = 10
+LINE_STAMP_MAX_AGE_S = 0.35
+LINE_FLICKER_GRACE_S = 0.25       # tolerate brief 1-4 frame camera flicker during ACTIVE before smooth release
 
 # Physical thresholds & hysteresis (explicit units)
 MIN_DIST_M = 250.0            # m: stop yielding inside 250m (too close to fork)
@@ -64,11 +68,13 @@ class K8GapYieldController:
     self._entry_kph: float = 0.0
     self._floor_kph: float = FLOOR_SPEED_KPH
     self._target_kph: float = SENTINEL_SPEED_KPH
+    self._line_lost_since: float | None = None
     self.cooldown_until: float = -1e9
 
   def _hard_reset(self, now: float, *, cooldown: bool) -> float:
     self._state = "IDLE"
     self._blocked_since = None
+    self._line_lost_since = None
     self._entry_kph = 0.0
     self._floor_kph = FLOOR_SPEED_KPH
     self._target_kph = SENTINEL_SPEED_KPH
@@ -88,6 +94,8 @@ class K8GapYieldController:
     x_dist_to_turn_m: float,
     carstate: Any,
     radar_state: Any,
+    atc_active: bool = True,
+    radar_fresh: bool = True,
   ) -> float:
     """Return gap-yield speed target in kph, or `250.0` (no intervention)."""
     if not enabled:
@@ -113,8 +121,6 @@ class K8GapYieldController:
       long_active
       and controlled_access
       and not atc_paused
-      and x_turn_info in (3, 4)
-      and MIN_DIST_M <= x_dist_to_turn_m <= MAX_DIST_M
       and bool(getattr(carstate, "canValid", False))
       and not bool(getattr(carstate, "vehicleSensorsInvalid", True))
       and not bool(getattr(carstate, "gasPressed", False))
@@ -126,46 +132,72 @@ class K8GapYieldController:
     if not hard_ok:
       return self._hard_reset(now, cooldown=(self._state != "IDLE"))
 
-    target_left = x_turn_info == 3
-    # Target lane boundary must be white dashed (10) -> confirms not already against solid outer edge
+    # Sensor freshness & rear input availability (prevents empty-highway BSD-dropout phantom decel!)
+    rear_inputs_ok = bool(getattr(carstate, "tbtRearInputsAvailable", False))
+    line_ns = int(getattr(carstate, "laneLineInfoMonoTime", 0) or 0)
+    line_stamp = boottime_ns_to_monotonic_s(line_ns, now) if line_ns > 0 else 0.0
+    line_fresh = (line_stamp > 0.0 and 0.0 <= now - line_stamp < LINE_STAMP_MAX_AGE_S)
+
+    in_window = atc_active and x_turn_info in (3, 4) and (MIN_DIST_M <= x_dist_to_turn_m <= MAX_DIST_M)
+    target_left = (x_turn_info == 3)
     target_line = int(getattr(carstate, "leftLaneLine" if target_left else "rightLaneLine", 0) or 0)
-    if target_line != WHITE_DASHED:
-      return self._hard_reset(now, cooldown=(self._state != "IDLE"))
+    line_ok = line_fresh and (target_line == WHITE_DASHED)
 
     # Audit Fix #4: Cross-check K8CamLaneIndex (if confirmed already outermost, never yield!)
     cur_lane = int(getattr(carstate, "vehicleNaviCurrentLane", 0) or 0)
     lane_cnt = int(getattr(carstate, "vehicleNaviLaneCount", 0) or 0)
-    if 1 <= cur_lane <= lane_cnt < 15:
-      if (target_left and cur_lane <= 1) or (not target_left and cur_lane >= lane_cnt):
-        return self._hard_reset(now, cooldown=(self._state != "IDLE"))
+    already_outermost = (
+      1 <= cur_lane <= lane_cnt < 15
+      and ((target_left and cur_lane <= 1) or (not target_left and cur_lane >= lane_cnt))
+    )
 
+    sensors_ok = rear_inputs_ok and radar_fresh
     target_bsd = (
       bool(getattr(carstate, "leftBlindspot", False))
       if target_left else
       (bool(getattr(carstate, "rightBlindspot", False)) or bool(getattr(carstate, "tbtRightRearBlocked", False)))
-    )
-    side_blocked = target_bsd or _side_radar_blocked(radar_state, left=target_left)
+    ) if rear_inputs_ok else False
+    side_blocked = sensors_ok and (target_bsd or _side_radar_blocked(radar_state, left=target_left))
 
-    # State 1: ACTIVE gentle -8 kph yield
+    # State 1: ACTIVE gentle -8 kph yield (smoothly transitions to RELEASING on 250m boundary or sustained line loss!)
     if self._state == "ACTIVE":
-      if not side_blocked or (now - self._active_since) >= MAX_ACTIVE_S:
+      if line_ok:
+        self._line_lost_since = None
+      elif self._line_lost_since is None:
+        self._line_lost_since = now
+      line_sustained_lost = (self._line_lost_since is not None and (now - self._line_lost_since) >= LINE_FLICKER_GRACE_S)
+      if (
+        not in_window
+        or already_outermost
+        or not sensors_ok
+        or line_sustained_lost
+        or not side_blocked
+        or (now - self._active_since) >= MAX_ACTIVE_S
+      ):
         self._state = "RELEASING"
-        # Sync target to at least current physical speed ceiling on release transition (anti-windup)
+        self._line_lost_since = None
         self._target_kph = min(self._entry_kph, max(self._floor_kph, self._target_kph))
       else:
         # F25/F26 monotonic ramp down from physical v_entry at -2.0 kph/s
         self._target_kph = max(self._floor_kph, self._target_kph - RAMP_DOWN_KPH_S * dt)
         return self._target_kph
 
-    # State 2: RELEASING smoothly at +3.0 kph/s
+    # State 2: RELEASING smoothly at +3.0 kph/s (never 1-frame jump to 250.0 kph at 250m boundary!)
     if self._state == "RELEASING":
       self._target_kph = min(SENTINEL_SPEED_KPH, self._target_kph + RAMP_UP_KPH_S * dt)
       if self._target_kph >= self._entry_kph - 0.1:
         return self._hard_reset(now, cooldown=True)
       return self._target_kph
 
-    # State 0: IDLE -> enforce cooldown on EVERY entry path
-    if now < self.cooldown_until or v_kph < MIN_ENTRY_SPEED_KPH:
+    # State 0: IDLE -> require all entry conditions + cooldown on EVERY entry path
+    if (
+      not in_window
+      or already_outermost
+      or not line_ok
+      or not sensors_ok
+      or now < self.cooldown_until
+      or v_kph < MIN_ENTRY_SPEED_KPH
+    ):
       self._blocked_since = None
       return SENTINEL_SPEED_KPH
 

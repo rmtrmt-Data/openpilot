@@ -463,9 +463,18 @@ class PlannerContextWriter:
 
     sig = (navi_motorway, bool(e2e_stop), bool(traffic_red), bool(selfdrive_enabled), bool(planner_fcw))
     changed = (sig != self._last_signature)
+    prev = self._last_signature
+    urgent_rise = (
+      prev is not None
+      and (
+        (sig[1] and not prev[1])  # e2e_stop rising edge
+        or (sig[2] and not prev[2])  # traffic_red rising edge
+        or (sig[4] and not prev[4])  # planner_fcw rising edge
+      )
+    )
     due = (t_now - self._last_write_mono) >= IPC_POLL_INTERVAL_S
     heartbeat = (t_now - self._last_write_mono) >= IPC_HEARTBEAT_S
-    if not ((changed and due) or heartbeat or self._last_signature is None):
+    if not (urgent_rise or (changed and due) or heartbeat or self._last_signature is None):
       return False
 
     payload = {

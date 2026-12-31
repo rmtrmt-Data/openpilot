@@ -1059,19 +1059,33 @@ def test_lane_drop_and_outermost_lane_permanently_discard_return_pending():
   )
   assert ov.state.return_pending is False
 
-  # Case B: Outermost lane ONLY (lane count stays 3 -> 3, cur_lane=3 >= 3, NO lane drop) -> discards return_pending!
+  # Case B: Outermost lane ONLY (lane count stays 3 -> 3, cur_lane=3 >= 3, NO lane drop):
+  # Holds during 1.5 s post-overtake grace (prevents K8CamLaneIndex 0.8 s hold false cancel),
+  # then discards return_pending cleanly after 1.5 s grace + 0.5 s continuous debounce!
   clock2, _, _, ov2, _ = build_system(mode=1, right_return=True, kick=True)
   _enter_overtaking_phase(clock2, ov2)
   assert ov2.state.return_pending is True
-  clock2.step(0.05)
-  ov2.update(
-    carstate=make_carstate(clock2, vehicleNaviLaneCount=3, stockMapLaneCount=3, vehicleNaviCurrentLane=3),
-    modeldata=make_model(),
-    radarstate=make_radar(),
-    carrot_man=make_carrot_man(),
-    lateral_active=True, long_active=True, lane_change_state="off",
-    left_side=make_side(), right_side=make_side(), kick_supported=True,
-  )
+  for _ in range(18):  # 0.90 s (< 1.5 s grace) -> must NOT cancel prematurely
+    clock2.step(0.05)
+    ov2.update(
+      carstate=make_carstate(clock2, vehicleNaviLaneCount=3, stockMapLaneCount=3, vehicleNaviCurrentLane=3),
+      modeldata=make_model(),
+      radarstate=make_radar(),
+      carrot_man=make_carrot_man(),
+      lateral_active=True, long_active=True, lane_change_state="off",
+      left_side=make_side(), right_side=make_side(), kick_supported=True,
+    )
+  assert ov2.state.return_pending is True
+  for _ in range(30):  # advance past 1.5 s grace + 0.5 s debounce -> permanently discards!
+    clock2.step(0.05)
+    ov2.update(
+      carstate=make_carstate(clock2, vehicleNaviLaneCount=3, stockMapLaneCount=3, vehicleNaviCurrentLane=3),
+      modeldata=make_model(),
+      radarstate=make_radar(),
+      carrot_man=make_carrot_man(),
+      lateral_active=True, long_active=True, lane_change_state="off",
+      left_side=make_side(), right_side=make_side(), kick_supported=True,
+    )
   assert ov2.state.return_pending is False
 
 
@@ -1968,10 +1982,13 @@ def test_audit_blocker1_auto_blinker_2_and_kick_required_plus_lane_change_flag()
   assert ov2.state.phase == PHASE_IDLE
   assert owned_calls == []  # Never masks driver's manual left turn signal!
 
-  # 4) desire_helper.py sets BOTH auto_turn_signal AND auto_turn_signal_lane_change = True
+  # 4) desire_helper.py -> k8_desire_hook.py sets BOTH auto_turn_signal AND auto_turn_signal_lane_change = True
   root = Path(__file__).resolve().parents[1]
   dh_src = (root / "openpilot" / "selfdrive" / "controls" / "lib" / "desire_helper.py").read_text(encoding="utf-8")
-  assert "self.auto_turn_signal, self.auto_turn_signal_lane_change = ov_signal, True" in dh_src
+  hook_src = (root / "openpilot" / "selfdrive" / "controls" / "lib" / "k8_desire_hook.py").read_text(encoding="utf-8")
+  assert "self.k8_hook.after_signal(" in dh_src
+  assert "dh.auto_turn_signal = self._ov_signal" in hook_src
+  assert "dh.auto_turn_signal_lane_change = True" in hook_src
 
 
 def test_audit_blocker2_lane_line_boottime_after_1h_sleep_offset():
@@ -3103,16 +3120,22 @@ def test_real_boundary_indicator_and_desire_helper_adapter_mads_brake_abort():
   from pathlib import Path
   from openpilot.selfdrive.controls.lib.desire_lib.boundary_indicator import BoundaryIndicator
 
-  # 0) AST wiring audit for BOTH upstream thin-hooks (desire_helper.py & longitudinal_planner.py)
+  # 0) AST wiring audit for BOTH upstream thin-hooks (desire_helper.py -> k8_desire_hook.py & longitudinal_planner.py)
   repo = Path(__file__).resolve().parents[1]
   dh_tree = ast.parse((repo / "openpilot" / "selfdrive" / "controls" / "lib" / "desire_helper.py").read_text(encoding="utf-8"))
-  dh_ov_calls = [
+  dh_hook_calls = [
     n for n in ast.walk(dh_tree)
+    if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "after_fsm"
+  ]
+  assert len(dh_hook_calls) == 1
+  hook_tree = ast.parse((repo / "openpilot" / "selfdrive" / "controls" / "lib" / "k8_desire_hook.py").read_text(encoding="utf-8"))
+  dh_ov_calls = [
+    n for n in ast.walk(hook_tree)
     if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "apply_to_desire_helper"
   ]
   assert len(dh_ov_calls) == 1
   dh_kw_names = {kw.arg for kw in dh_ov_calls[0].keywords}
-  assert {"sensors_valid", "lateral_active", "long_active", "physical_stalk_press"} <= dh_kw_names
+  assert {"sensors_valid", "core_sensors_valid", "lateral_active", "long_active", "physical_stalk_press"} <= dh_kw_names
 
   lp_tree = ast.parse((repo / "openpilot" / "selfdrive" / "controls" / "lib" / "longitudinal_planner.py").read_text(encoding="utf-8"))
   lp_boost_calls = [

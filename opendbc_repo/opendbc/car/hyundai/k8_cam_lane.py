@@ -81,8 +81,8 @@ def decode_cam_362_fields(
   probs_ok = (l_prob >= MIN_LANE_PROB) and (r_prob >= MIN_LANE_PROB)
   el_ok = el_q >= MIN_QUAL
   er_ok = er_q >= MIN_QUAL
-  ol_ok = ol_q >= MIN_QUAL
-  or_ok = or_q >= MIN_QUAL
+  ol_ok = MIN_QUAL <= ol_q <= 3
+  or_ok = MIN_QUAL <= or_q <= 3
 
   el_yellow = el_ok and el_c == COLOR_YELLOW and el_t in (1, 4, 5)
   er_yellow = er_ok and er_c == COLOR_YELLOW and er_t in (1, 4, 5)
@@ -95,8 +95,6 @@ def decode_cam_362_fields(
       if ol_ok:
         if ol_t in BARRIER_TYPES:
           kL = 0
-        elif ol_t in SOLID_TYPES:
-          kL = 1
         elif ol_t in DASH_TYPES:
           kL = 2
     elif el_t in DASH_TYPES and el_c != COLOR_YELLOW:
@@ -117,8 +115,6 @@ def decode_cam_362_fields(
       if or_ok:
         if or_t in BARRIER_TYPES:
           kR = 0
-        elif or_t in SOLID_TYPES:
-          kR = 1
         elif or_t in DASH_TYPES:
           kR = 2
     elif er_t in DASH_TYPES and er_c != COLOR_YELLOW:
@@ -127,6 +123,16 @@ def decode_cam_362_fields(
           kR = 1
         elif or_t in DASH_TYPES:
           kR = 2
+
+  # Tunnel both-solid disambiguation: ONLY when BOTH immediate ego lines are solid AND
+  # one outer side confirms a physical road barrier (k==0), allow the opposite solid+solid
+  # side to report k=1 (so 2-lane tunnels resolve L1/L2 cleanly while 4-lane L1 solid+solid
+  # with dashed right side stays fail-closed -1!).
+  if el_ok and er_ok and el_t in SOLID_TYPES and er_t in SOLID_TYPES:
+    if kL == 0 and kR == -1 and or_ok and or_t in SOLID_TYPES:
+      kR = 1
+    elif kR == 0 and kL == -1 and ol_ok and ol_t in SOLID_TYPES:
+      kL = 1
 
   return kL, kR, probs_ok
 
@@ -369,3 +375,83 @@ class K8CamLaneEstimator:
       steering_angle_deg=steering_angle_deg,
       v_ego=v_ego,
     )
+
+  def configure_carstate(self, cs: Any) -> None:
+    """Safely read K8 Params keys (catching `UnknownKeyName`) and wire K8 CarState features."""
+    def _safe_bool(key: str) -> bool:
+      try:
+        return bool(cs.op_params.get_bool(key))  # k8:100hz-ok (called from 1s periodic param refresh)
+      except Exception:
+        return False
+
+    def _safe_int(key: str) -> int:
+      try:
+        return int(cs.op_params.get_int(key))  # k8:100hz-ok (called from 1s periodic param refresh)
+      except Exception:
+        return 0
+
+    cam_en = _safe_bool("K8CamLaneIndex")
+    self.set_enabled(cam_en)
+
+    # K8ForkExitAtc: safely rebuild ForkObserver when newly enabled
+    profile = getattr(cs, "navi_profile", None)
+    exit_atc = _safe_bool("K8ForkExitAtc")
+    prev_exit_atc = bool(getattr(cs, "navi_fork_exit_atc", False))
+    if profile is not None and profile.fork is not None:
+      if getattr(cs, "navi_fork_atc", False) and exit_atc and not prev_exit_atc:
+        from opendbc.car.hyundai.navi_fork import ForkObserver
+        cs.navi_fork = ForkObserver(profile.fork)
+    cs.navi_fork_exit_atc = exit_atc
+
+    # VehicleGPS 0x374 single-repeat grace: gated strictly on K8 NOA toggles (F16 ALL-OFF = stock!)
+    gps_grace = exit_atc or _safe_bool("K8OsmRampSpeed") or (_safe_int("K8ExitEdgeRelease") > 0)
+    vgps = getattr(cs, "vehicle_gps", None)
+    if vgps is not None and hasattr(vgps, "allow_single_repeat"):
+      vgps.allow_single_repeat = bool(gps_grace)
+
+  def apply_to_carstate(
+    self,
+    ret: Any,
+    cp: Any,
+    cp_cam: Any,
+    cp_alt: Any,
+    now: int,
+    blinker_dir: int,
+  ) -> None:
+    """Populate `vehicleNaviCurrentLane/Count` when stock estimator returns 0, else reset cleanly."""
+    if not self.enabled:
+      return
+    if ret.vehicleNaviCurrentLane != 0:
+      self.reset()
+      return
+    ret.vehicleNaviCurrentLane, ret.vehicleNaviLaneCount = self.update(
+      cp,
+      cp_cam,
+      cp_alt,
+      now,
+      blinker_dir=blinker_dir,
+      steering_angle_deg=ret.steeringAngleDeg,
+      v_ego=ret.vEgo,
+    )
+
+
+def k8_gps_freeze_check(gps: Any, point: tuple[float, float], stamp: int, message: str) -> bool:
+  """K8 0x374 1 Hz single phase-slip repeat grace (only called when `allow_single_repeat=True`).
+
+  Keeps `vehicle_gps.py` diff strictly <= 10 lines while holding the prior `fix_stamp` on
+  a single repeated coordinate at highway speed and freezing on the 2nd repeat (>15 m).
+  """
+  if gps.point != point or gps.frozen_travel <= 0.0:
+    gps._k8_frozen_repeats = 0
+    gps._k8_fix_stamp = stamp
+    return False
+  if message != "VEHICLE_POSITION_374":
+    gps._k8_frozen_repeats = 0
+    gps._k8_fix_stamp = stamp
+    return bool(gps.frozen_travel > 15.0)
+  repeats = int(getattr(gps, "_k8_frozen_repeats", 0)) + 1
+  gps._k8_frozen_repeats = repeats
+  if repeats >= 2:
+    gps._k8_fix_stamp = stamp
+    return bool(gps.frozen_travel > 15.0)
+  return False

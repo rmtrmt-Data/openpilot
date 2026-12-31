@@ -18,8 +18,19 @@ from collections import deque
 import math
 from typing import Any
 
+try:
+  from openpilot.common.params import Params
+except Exception:
+  Params = None  # type: ignore[assignment]
+
 from openpilot.selfdrive.carrot.k8_clock import boottime_ns_to_monotonic_s
-from openpilot.selfdrive.carrot.k8_osm_ramp import K8OsmRampDB, get_k8_osm_db
+from openpilot.selfdrive.carrot.k8_osm_ramp import (
+  K8_OSM_EXIT_HINT_KEY,
+  K8OsmRampDB,
+  OSM_EXIT_HINT_CLOCK_TOL_S,
+  OSM_EXIT_HINT_TTL_S,
+  decode_osm_exit_hint,
+)
 from openpilot.selfdrive.controls.lib.desire_lib.atc_gap import target_front_clear
 
 BLINKER_NONE = 0
@@ -48,10 +59,11 @@ def _lc_state_name(state: Any) -> str:
 
 # Params keys
 K8_EXIT_EDGE_PARAM = "K8ExitEdgeRelease"
-K8_CALM_PRELANE_PARAMS = ("K8CamLaneIndex", "K8LaneEscape", "K8ExitEdgeRelease")
+K8_CALM_PRELANE_PARAMS = ("K8LaneEscape", "K8ExitEdgeRelease")
 
 # Cadence & freshness constants (units: seconds)
 PARAM_REFRESH_S = 1.0
+OSM_HINT_READ_INTERVAL_S = 0.2
 LINE_STAMP_MAX_AGE_S = 0.35
 GPS_MAX_AGE_S = 2.0
 GAP_HIST_WINDOW_S = 3.0
@@ -102,10 +114,10 @@ _W_T1 = (1.0 - 0.9765625) / (1.181640625 - 0.9765625)
 _W_T2 = (2.0 - 1.9140625) / (2.197265625 - 1.9140625)
 _W_T4 = (4.0 - 3.90625) / (4.306640625 - 3.90625)
 
-# K8 Calm Highway Pre-Lane constants
+# K8 Calm Highway Pre-Lane constants (monotonic: unknown <= 1-lane < 2+-lane!)
 PRELANE_DIST_1_LANE_M = 1000.0
 PRELANE_DIST_2PLUS_LANES_M = 1500.0
-PRELANE_DIST_UNKNOWN_LANE_M = 1200.0
+PRELANE_DIST_UNKNOWN_LANE_M = 1000.0
 PRELANE_CONSECUTIVE_DWELL_S = 5.0
 HW_PREPARE_ATC_TYPES = (
   "fork left prepare",
@@ -180,19 +192,34 @@ def _extract_fresh_gps(now: float, carstate: Any, carrot_man: Any, v_ego_mps: fl
 
 
 class K8ExitEdgeReleaseController:
-  """20Hz-lightweight 5-lock solid-line exit opening controller for `DesireHelper`."""
+  """20Hz-lightweight 5-lock solid-line exit opening controller for `DesireHelper`.
 
-  def __init__(self, params: Any, *, osm_db: K8OsmRampDB | None = None) -> None:
+  ZERO disk/zlib OSM DB loading in 20Hz `modeld`: Mode 2 Lock A reads `/dev/shm/params`
+  `K8OsmExitHint` (1.0s TTL fail-closed, written by `carrot_serv.py`). An optional
+  pre-loaded `osm_db` may be injected ONLY by offline tests/replay harnesses.
+  """
+
+  def __init__(self, params: Any, *, params_mem: Any = None, osm_db: K8OsmRampDB | None = None) -> None:
     self._params = params
+    if params_mem is not None:
+      self._params_mem = params_mem
+    elif Params is not None:
+      try:
+        self._params_mem = Params("/dev/shm/params")
+      except Exception:
+        self._params_mem = None
+    else:
+      self._params_mem = None
     self._osm_db: K8OsmRampDB | None = osm_db
     self._osm_db_loaded = osm_db is not None
     self._mode = 0
     self._last_param_check = -1e9
+    self._last_hint_read = -1e9
+    self._cached_osm_hint: tuple[float, bool] | None = None
     self._prev_now: float | None = None
     self._prev_lc_state = "off"
     self._gap_hist: deque[tuple[float, float]] = deque(maxlen=80)
     self._open_frames = 0
-    self._last_released = False
     self._active_owned = False
     self._active_since = -1e9
     self.cooldown_until = -1e9
@@ -209,22 +236,40 @@ class K8ExitEdgeReleaseController:
         self._mode = 0
     return self._mode
 
-  def _ensure_osm_db(self) -> K8OsmRampDB | None:
-    if not self._osm_db_loaded:
-      self._osm_db_loaded = True
-      self._osm_db = get_k8_osm_db()
-    return self._osm_db
+  def _read_osm_exit_hint(self, now: float) -> bool:
+    if self._params_mem is None:
+      return False
+    if (now - self._last_hint_read) >= OSM_HINT_READ_INTERVAL_S or now < self._last_hint_read:
+      self._last_hint_read = now
+      try:
+        raw = self._params_mem.get(K8_OSM_EXIT_HINT_KEY)  # k8:100hz-ok (5Hz rate-limited /dev/shm)
+      except Exception:
+        raw = None
+      self._cached_osm_hint = decode_osm_exit_hint(raw)
+    hint = self._cached_osm_hint
+    if hint is None:
+      return False
+    ts_mono, hit = hint
+    if not (-OSM_EXIT_HINT_CLOCK_TOL_S <= now - ts_mono <= OSM_EXIT_HINT_TTL_S):
+      self._cached_osm_hint = None
+      return False
+    return hit
+
+  def confirm_started(self, now: float) -> None:
+    """Called synchronously by `K8DesireHook.after_fsm` when THIS controller starts the LC."""
+    self._active_owned = True
+    self._active_since = now
+    self._open_frames = 0
 
   def _reset_transient(self) -> None:
     self._open_frames = 0
-    self._last_released = False
 
   def _reset_all(self, *, clear_cooldown: bool = False) -> None:
     self._gap_hist.clear()
     self._open_frames = 0
-    self._last_released = False
     self._active_owned = False
     self._active_since = -1e9
+    self._cached_osm_hint = None
     if clear_cooldown:
       self.cooldown_until = -1e9
 
@@ -243,6 +288,7 @@ class K8ExitEdgeReleaseController:
     earlier_exit: bool,
     controlled_access: bool,
     lane_change_state: Any,
+    prev_lane_change_state: Any = None,
     crossing_since: float,
     lateral_active: bool,
     long_active: bool,
@@ -262,10 +308,10 @@ class K8ExitEdgeReleaseController:
     """Return `(release_solid_exit, abort_active_exit)`.
 
     When `K8ExitEdgeRelease == 0` (OFF), immediately returns `(False, False)` with
-    zero OSM DB load and zero model/geometry overhead (`F16` stock parity).
+    zero RAM IPC reads and zero model/geometry overhead (`F16` stock parity).
     """
     lc_state = _lc_state_name(lane_change_state)
-    prev_state = self._prev_lc_state
+    prev_state = _lc_state_name(prev_lane_change_state) if prev_lane_change_state is not None else self._prev_lc_state
     self._prev_lc_state = lc_state
 
     mode = self._refresh_mode(now)
@@ -279,12 +325,6 @@ class K8ExitEdgeReleaseController:
       self._gap_hist.clear()
       self._open_frames = 0
     self._prev_now = now
-
-    # Latch ownership when DesireHelper actually starts the maneuver we released
-    if prev_state == "preLaneChange" and lc_state == "laneChangeStarting" and self._last_released:
-      self._active_owned = True
-      self._active_since = now
-      self._last_released = False
 
     # Update rolling 3.0s gap history continuously while enabled
     metrics = extract_right_edge_metrics(modeldata)
@@ -358,7 +398,6 @@ class K8ExitEdgeReleaseController:
         if not still_safe:
           self._active_owned = False
           self._open_frames = 0
-          self._last_released = False
           self.cooldown_until = max(self.cooldown_until, now + ABORT_COOLDOWN_S)
           return False, True
       return False, False
@@ -425,11 +464,10 @@ class K8ExitEdgeReleaseController:
         self._reset_transient()
         return False, False
       v_kph = v_ego * 3.6
-      road_lim = max(
-        float(getattr(carrot_man, "nRoadLimitSpeed", 0) or 0),
-        float(getattr(carstate, "speedLimit", 0) or 0),
-      )
-      if not ((road_lim >= NAT_MIN_ROAD_LIMIT_KPH or v_kph >= NAT_MIN_ROAD_LIMIT_KPH) and v_kph >= NAT_MIN_SPEED_KPH):
+      # Prefer navi nRoadLimitSpeed (avoids K8 0x1FA false ramp sign latch); never allow speeding in <70 kph urban zones!
+      nav_lim = float(getattr(carrot_man, "nRoadLimitSpeed", 0) or 0) if carrot_man is not None else 0.0
+      road_lim = nav_lim if nav_lim > 0.0 else float(getattr(carstate, "speedLimit", 0) or 0)
+      if not (road_lim >= NAT_MIN_ROAD_LIMIT_KPH and v_kph >= NAT_MIN_SPEED_KPH):
         self._reset_transient()
         return False, False
       is_mode2 = True
@@ -471,35 +509,34 @@ class K8ExitEdgeReleaseController:
       self._open_frames = 0
 
     if self._open_frames < OPEN_CONFIRM_FRAMES or widen < min_widen:
-      self._last_released = False
       return False, False
 
-    # Mode 2 Lock A: Nationwide OSM bifurcation start-node GPS match (fail-closed!)
+    # Mode 2 Lock A: Nationwide OSM right-exit match (production reads /dev/shm/params K8OsmExitHint from carrot_serv!)
     if is_mode2:
-      db = self._ensure_osm_db()
-      gps = _extract_fresh_gps(now, carstate, carrot_man, v_ego)
-      if db is None or gps is None:
-        self._last_released = False
-        return False, False
-      lat, lon, hdg = gps
-      hit = db.find_nearby_link_start(
-        lat, lon, hdg,
-        min_along_m=OSM_MIN_ALONG_M,
-        max_along_m=OSM_MAX_ALONG_M,
-        max_cross_m=OSM_MAX_CROSS_M,
-        max_hdg_diff_deg=OSM_MAX_HDG_DIFF_DEG,
-        max_anchor_s_m=OSM_MAX_ENTRY_ANCHOR_S_M,
-      )
-      if hit is None:
-        self._last_released = False
+      if self._osm_db is not None:
+        # Offline replay / test injection path ONLY
+        gps = _extract_fresh_gps(now, carstate, carrot_man, v_ego)
+        if gps is None:
+          return False, False
+        lat, lon, hdg = gps
+        hit = self._osm_db.find_nearby_link_start(
+          lat, lon, hdg,
+          min_along_m=OSM_MIN_ALONG_M,
+          max_along_m=OSM_MAX_ALONG_M,
+          max_cross_m=OSM_MAX_CROSS_M,
+          max_hdg_diff_deg=OSM_MAX_HDG_DIFF_DEG,
+          max_anchor_s_m=OSM_MAX_ENTRY_ANCHOR_S_M,
+          require_right_exit=True,
+        )
+        if hit is None:
+          return False, False
+      elif not self._read_osm_exit_hint(now):
         return False, False
 
     # Only emit release when FSM is in preLaneChange ready to start
     if lc_state == "preLaneChange":
-      self._last_released = True
       return True, False
 
-    self._last_released = False
     return False, False
 
 
@@ -518,6 +555,10 @@ class K8CalmPreLaneHelper:
     self._prev_lc_state = "off"
     self._prev_was_hw_pre_lane = False
     self.dwell_until = -1e9
+
+  @property
+  def enabled(self) -> bool:
+    return self._enabled
 
   def _refresh_enabled(self, now: float) -> bool:
     if self._params is None:
@@ -568,6 +609,9 @@ class K8CalmPreLaneHelper:
     # Detect completion of a highway pre-lane move -> arm 5.0s stabilization dwell (anti-double-sweep!)
     if prev_state == "laneChangeFinishing" and lc_state in ("off", "preLaneChange") and self._prev_was_hw_pre_lane:
       self.dwell_until = max(self.dwell_until, now + PRELANE_CONSECUTIVE_DWELL_S)
+      self._prev_was_hw_pre_lane = False
+    elif lc_state == "off":
+      # Clear orphan flag after any aborted maneuver (e.g. laneChangeStarting -> off)
       self._prev_was_hw_pre_lane = False
 
     if lc_state in ("laneChangeStarting", "laneChangeFinishing"):

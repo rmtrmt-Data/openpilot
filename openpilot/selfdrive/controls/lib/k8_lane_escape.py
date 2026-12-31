@@ -52,6 +52,7 @@ LANE_SOURCE_MAX_AGE_S = 5.0
 HINT_PUBLISH_MIN_INTERVAL_S = 0.5
 HINT_READ_INTERVAL_S = 0.2
 HINT_TTL_S = 3.0
+HINT_CLOCK_TOL_S = 0.05           # tolerates :.3f rounding (+0.5ms) & minor cross-process skew
 PARAM_REFRESH_S = 1.0
 LINE_STAMP_MAX_AGE_S = 0.35
 
@@ -246,6 +247,12 @@ def _geom_matches_cur_lane(
     max_w = lane_count * ROAD_WIDTH_MAX_PER_LANE_M + ROAD_WIDTH_MAX_OFFSET_M
     if not (min_w <= tot_w <= max_w):
       return False
+  elif l_yellow and exp_l == 0 and not r_bsd and lane_count >= 2:
+    # Even against a yellow center line, verify unobstructed right width against expected right lanes
+    min_r = min(exp_r * ROAD_WIDTH_MIN_PER_LANE_M - ROAD_WIDTH_MIN_OFFSET_M, ROAD_WIDTH_MIN_CAP_M - NOMINAL_EGO_LANE_WIDTH_M)
+    max_r = exp_r * ROAD_WIDTH_MAX_PER_LANE_M + ROAD_WIDTH_MAX_OFFSET_M
+    if not (min_r <= dR <= max_r):
+      return False
   return True
 
 
@@ -403,7 +410,7 @@ class K8LaneEscapeController:
     if self._params is None:
       self._enabled = False
       return False
-    if (now - self._last_param_mono) >= PARAM_REFRESH_S:
+    if (now - self._last_param_mono) >= PARAM_REFRESH_S or now < self._last_param_mono:
       self._last_param_mono = now
       try:
         self._enabled = bool(self._params.get_bool(K8_LANE_ESCAPE_PARAM))  # k8:100hz-ok (1s cached)
@@ -414,7 +421,7 @@ class K8LaneEscapeController:
   def _read_hint(self, now: float):
     if self._params_mem is None:
       return None
-    if (now - self._last_read_mono) >= HINT_READ_INTERVAL_S:
+    if (now - self._last_read_mono) >= HINT_READ_INTERVAL_S or now < self._last_read_mono:
       self._last_read_mono = now
       try:
         raw = self._params_mem.get(K8_LANE_HINT_KEY)  # k8:100hz-ok (5Hz rate-limited /dev/shm)
@@ -425,7 +432,7 @@ class K8LaneEscapeController:
     if hint is None:
       return None
     ts_mono = hint[0]
-    if not (0.0 <= now - ts_mono <= HINT_TTL_S):
+    if not (-HINT_CLOCK_TOL_S <= now - ts_mono <= HINT_TTL_S):
       self._cached_hint = None
       return None
     return hint
@@ -452,6 +459,7 @@ class K8LaneEscapeController:
     right_side: Any,
     atc_type: str,
     lane_change_state: Any,
+    crossing_since: float = -1.0,
     lateral_active: bool,
     long_active: bool,
     atc_valid: bool,
@@ -510,8 +518,12 @@ class K8LaneEscapeController:
       if lc_state in ("laneChangeStarting", "laneChangeFinishing"):
         self._saw_starting = True
 
-      # Normal completion (laneChangeFinishing -> off, or off after starting): calm 7.0s dwell
-      if lc_state == "off" and (prev_state == "laneChangeFinishing" or self._saw_starting):
+      # Normal completion: DesireHelper transitions laneChangeFinishing -> preLaneChange (when desire_enabled)
+      # or -> off! Must catch BOTH to enforce calm 7.0s dwell and prevent 0.25s 2-lane double sweeps!
+      if (
+        (lc_state == "off" and (prev_state == "laneChangeFinishing" or self._saw_starting))
+        or (lc_state == "preLaneChange" and prev_state == "laneChangeFinishing")
+      ):
         self._disarm(now, cooldown=True, cooldown_s=COMPLETE_COOLDOWN_S)
         return BLINKER_NONE, False
 
@@ -521,6 +533,14 @@ class K8LaneEscapeController:
       target_bsd = (
         bool(getattr(carstate, "leftBlindspot", True)) if target_left
         else bool(getattr(carstate, "rightBlindspot", True)) or bool(getattr(carstate, "tbtRightRearBlocked", True))
+      )
+      driver_override = (
+        driver_enabled
+        or stalk_press != BLINKER_NONE
+        or bool(remote)
+        or bool(getattr(carstate, "steeringPressed", True))
+        or bool(getattr(carstate, "brakePressed", True))
+        or bool(getattr(carstate, "cruiseCancelState", False))
       )
       bsd_abort = (
         lc_state in ("preLaneChange", "laneChangeStarting")
@@ -533,9 +553,14 @@ class K8LaneEscapeController:
       timed_out = (now - self._active_since) > ACTIVE_MAX_HOLD_S
       atc_conflict = not _atc_type_allows_escape(atc_type, carstate)
       if (not common_ok) or bsd_abort or line_abort or timed_out or atc_conflict:
-        in_motion = lc_state in ("preLaneChange", "laneChangeStarting")
+        # Never counter-steer abort mid-crossing after the vehicle crossed the dashed line (except explicit driver override)
+        uncrossed = (crossing_since < 0.0)
+        can_abort_motion = (
+          lc_state == "preLaneChange"
+          or (lc_state == "laneChangeStarting" and (uncrossed or driver_override))
+        )
         self._disarm(now, cooldown=True)
-        return BLINKER_NONE, in_motion
+        return BLINKER_NONE, can_abort_motion
 
       # Hold escape direction through preLaneChange -> laneChangeStarting -> laneChangeFinishing
       if lc_state in ("laneChangeStarting", "laneChangeFinishing"):

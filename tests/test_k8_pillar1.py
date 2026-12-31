@@ -437,8 +437,21 @@ def test_vehicle_gps_single_repeat_highway_survives_and_double_repeat_freezes():
       self.dat[0x374] = _frame(lat, lon)
       self.ts_nanos[vg.MESSAGE]["LATITUDE"] = ns
 
+  # A) F16 ALL-OFF stock default (allow_single_repeat=False): freezes immediately on 1st >15m repeat
+  cp_stock = _FakeCP()
+  gps_stock = vg.VehicleGPS()
+  assert gps_stock.allow_single_repeat is False
+  for i in range(4):
+    cp_stock.push(10.0 + i, 35.140 + i * 0.000275, 126.830)
+    st_s = gps_stock.update(cp_stock, speed=30.5)
+  assert st_s["valid"] and st_s["headingValid"]
+  cp_stock.push(14.0, 35.140 + 3 * 0.000275, 126.830)
+  assert gps_stock.update(cp_stock, speed=30.5)["valid"] is False
+
+  # B) K8 NOA enabled (allow_single_repeat=True): survives 1st phase-slip repeat and freezes on 2nd!
   cp = _FakeCP()
   gps = vg.VehicleGPS()
+  gps.allow_single_repeat = True
   # Acquire at 110 km/h (~30.5 m/s -> ~0.000275 deg lat per second)
   for i in range(4):
     cp.push(10.0 + i, 35.140 + i * 0.000275, 126.830)

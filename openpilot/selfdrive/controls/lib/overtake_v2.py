@@ -275,6 +275,8 @@ COOLDOWN_COMPLETE_S = 12.0
 COOLDOWN_ABORT_S = 6.0
 COOLDOWN_ESP_ACTIVE_S = 30.0
 MANUAL_STEER_DISCARD_S = 0.5
+CAM_LANE_DROP_GRACE_S = 1.5
+CAM_LANE_DROP_DEBOUNCE_S = 0.5
 
 # Circuit breaker
 CB_MAX_CONSECUTIVE_ERRORS = 3
@@ -285,7 +287,7 @@ CB_WINDOW_S = 60.0
 REAL_DECEL_SOURCES = frozenset((
   "cam", "section", "hda", "hda_section", "bump", "hda_bump",
   "school", "hda_curve", "hda_ramp", "vturn", "atc", "hda_atc", "atc2",
-  "police", "waze", "route",
+  "police", "waze", "route", "k8_gap",
 ))
 SECTION_DECEL_SOURCES = frozenset(("section", "hda_section"))
 NON_SECTION_DECEL_SOURCES = REAL_DECEL_SOURCES - SECTION_DECEL_SOURCES
@@ -676,6 +678,7 @@ class RoadMem:
   was_manual_lc: bool = False
   prev_center_y: float | None = None
   steering_pressed_s: float = 0.0
+  lane_drop_since_mono: float = -1e9
 
 
 @dataclass
@@ -878,6 +881,7 @@ class OvertakeV2:
       self.state.change_min_line_dist = None
       self.state.lane1_blocked_s = 0.0
       self.state.right_clear_after_overtake_s = 0.0
+      self.road.lane_drop_since_mono = -1e9
       if discard_return:
         self.state.return_pending = False
         self.state.return_pending_mono = 0.0
@@ -1017,6 +1021,7 @@ class OvertakeV2:
     lane_change_need_torque: int = 0,
     kick_supported: bool = False,
     sensors_valid: bool = True,
+    core_sensors_valid: bool = True,
     enabled: bool | None = None,
     now: float | None = None,
   ) -> OvertakeOutput:
@@ -1069,6 +1074,7 @@ class OvertakeV2:
         lane_change_need_torque=int(lane_change_need_torque),
         kick_supported=bool(kick_supported),
         sensors_valid=bool(sensors_valid),
+        core_sensors_valid=bool(core_sensors_valid),
         enabled=enabled,
       )
       self._consecutive_errors = 0
@@ -1114,6 +1120,7 @@ class OvertakeV2:
     lane_change_need_torque: int,
     kick_supported: bool,
     sensors_valid: bool,
+    core_sensors_valid: bool,
     enabled: bool | None,
   ) -> OvertakeOutput:
     dt = 0.05 if self._last_mono is None else clip_float(now - self._last_mono, 0.0, 0.25)
@@ -1162,12 +1169,12 @@ class OvertakeV2:
       self.road.esp_active_hold_until = now + COOLDOWN_ESP_ACTIVE_S
 
     gear_ok = _state_name(getattr(carstate, "gearShifter", "drive")) == "drive"
-    sys_ok = (
+    core_sys_ok = (
       is_enabled
       and lateral_active
       and long_active
       and gear_ok
-      and sensors_valid
+      and core_sensors_valid
       and bool(getattr(carstate, "canValid", True))
       and not bool(getattr(carstate, "canTimeout", False))
       and not bool(getattr(carstate, "vehicleSensorsInvalid", False))
@@ -1178,10 +1185,25 @@ class OvertakeV2:
       and not bool(getattr(carstate, "brakePressed", False))
       and not bool(getattr(carstate, "carFaultedNonCritical", False))
     )
+    sys_ok = core_sys_ok and sensors_valid
 
     if not sys_ok or emergency or esp_active:
-      # Driver brake/MADS, emergency (FCW/AEB/ESP), or stale sensors MUST ALWAYS yield/abort immediately (Desire.none)
-      can_abort = self._can_abort_active_lc(now, lane_change_state, enforce_time_limit=False, allow_after_cross=True)
+      # Driver brake/MADS, emergency (FCW/AEB/ESP), or stale carState MUST ALWAYS abort immediately.
+      # If ONLY auxiliary sensors (carrotMan/radarState) jittered for 0.35 s AFTER crossing the lane boundary,
+      # cancel boost & return immediately without yanking steering back mid-crossing.
+      aux_jitter_after_cross = (
+        core_sys_ok
+        and not emergency
+        and not esp_active
+        and not sensors_valid
+        and self.state.crossed_boundary
+      )
+      can_abort = self._can_abort_active_lc(
+        now,
+        lane_change_state,
+        enforce_time_limit=False,
+        allow_after_cross=not aux_jitter_after_cross,
+      )
       if emergency:
         self._set_cooldown(now, COOLDOWN_MANUAL_OP_S)
       elif esp_active:
@@ -1189,12 +1211,12 @@ class OvertakeV2:
       self.clear_all(
         now,
         discard_return=True,
-        keep_blinker_if_crossed=False,
-        keep_blinker_if_active=False,
-        reason="sys_or_emergency",
+        keep_blinker_if_crossed=aux_jitter_after_cross,
+        keep_blinker_if_active=aux_jitter_after_cross,
+        reason="aux_jitter_after_cross" if aux_jitter_after_cross else "sys_or_emergency",
       )
       return OvertakeOutput(
-        auto_turn_signal_dir=DIR_NONE,
+        auto_turn_signal_dir=self.state.keep_ext_blinker_dir if aux_jitter_after_cross else DIR_NONE,
         abort_lane_change=can_abort,
         reason="emergency" if emergency else ("esp_active" if esp_active else ("sensors_stale" if not sensors_valid else "sys_inactive")),
       )
@@ -1927,6 +1949,7 @@ class OvertakeV2:
             is_left
             and self.state.crossed_boundary
             and boost_commit_ok
+            and now >= self.state.cooldown_until_mono
             and not self._left_lc_remained_behind_target(radarstate, mem)
             and self.boost_kph > 0.0
             and mem["road_env_ok"]
@@ -2128,6 +2151,7 @@ class OvertakeV2:
           self.state.seen_target_right = False
           self.state.passed_confirmed = False
           self.state.passed_confirmed_mono = 0.0
+          self.road.lane_drop_since_mono = -1e9
           if self.right_return:
             # Multi-lane chain: refresh return_pending to return only 1 lane
             self.state.return_pending = True
@@ -2235,6 +2259,7 @@ class OvertakeV2:
         is_left
         and self.state.crossed_boundary
         and not self.state.boost_started_this_lc
+        and now >= self.state.cooldown_until_mono
         and self.state.boost_state == SIGNAL_STATE_OFF
         and boost_commit_ok
         and self.boost_kph > 0.0
@@ -2443,7 +2468,7 @@ class OvertakeV2:
     cur_lane = int(getattr(carstate, "vehicleNaviCurrentLane", 0) or 0)
     lane_dropped = (
       (self.state.overtake_start_lane_count > 0 and lane_cnt > 0 and lane_cnt < self.state.overtake_start_lane_count)
-      or (1 <= cur_lane <= lane_cnt < 15 and cur_lane >= lane_cnt)
+      or self._cur_lane_at_outermost_debounced(now, cur_lane, lane_cnt)
     )
     if mem["route_fork_2km"] or lane_dropped:
       if self.state.boost_state == SIGNAL_STATE_ACTIVE:
@@ -2496,8 +2521,13 @@ class OvertakeV2:
     if now < self.state.cooldown_until_mono or now < self.road.esp_active_hold_until:
       return OvertakeOutput(active=True, phase=PHASE_OVERTAKING, boost_state=self.state.boost_state, reason="return_cooldown")
 
-    if gas_pressed or mem["route_fork_2km"] or lane_change_need_torque != 0:
-      return OvertakeOutput(active=True, phase=PHASE_OVERTAKING, boost_state=self.state.boost_state, reason="return_hold_driver_or_route")
+    if gas_pressed or bool(getattr(carstate, "steeringPressed", False)) or mem["route_fork_2km"] or lane_change_need_torque != 0:
+      return OvertakeOutput(
+        active=True,
+        phase=PHASE_OVERTAKING,
+        boost_state=self.state.boost_state,
+        reason="driver_steering" if bool(getattr(carstate, "steeringPressed", False)) else "return_hold_driver_or_route",
+      )
 
     if not self.state.passed_confirmed:
       return OvertakeOutput(active=True, phase=PHASE_OVERTAKING, boost_state=self.state.boost_state, reason="waiting_f22_pass_confirm")
@@ -2566,6 +2596,8 @@ class OvertakeV2:
   ) -> OvertakeOutput:
     if gas_pressed:
       return OvertakeOutput(reason="gas_pressed")
+    if bool(getattr(carstate, "steeringPressed", False)):
+      return OvertakeOutput(reason="driver_steering")
     if now < self.state.cooldown_until_mono or now < self.road.esp_active_hold_until:
       return OvertakeOutput(reason="cooldown")
     if lane_change_need_torque != 0:
@@ -3399,6 +3431,23 @@ class OvertakeV2:
       and v_lead <= (mem["eff_cruise_ms"] - LEAD_SLOW_MARGIN_MS)
     )
 
+  def _cur_lane_at_outermost_debounced(self, now: float, cur_lane: int, lane_cnt: int) -> bool:
+    """Require >=1.5 s post-overtake grace + >=0.5 s continuous debounce on cur_lane >= lane_cnt.
+
+    Prevents K8CamLaneIndex's 0.80 s dropout hold from spuriously cancelling PHASE_OVERTAKING
+    right after a 2-lane left overtake while still cancelling genuine outermost-lane traps.
+    """
+    if not (1 <= cur_lane <= lane_cnt < 15 and cur_lane >= lane_cnt):
+      self.road.lane_drop_since_mono = -1e9
+      return False
+    if self.state.overtake_complete_mono > 0.0 and (now - self.state.overtake_complete_mono) < CAM_LANE_DROP_GRACE_S:
+      self.road.lane_drop_since_mono = -1e9
+      return False
+    if self.road.lane_drop_since_mono < 0.0 or now < self.road.lane_drop_since_mono:
+      self.road.lane_drop_since_mono = now
+      return False
+    return (now - self.road.lane_drop_since_mono) >= CAM_LANE_DROP_DEBOUNCE_S
+
   def _check_return_invalidation(self, now: float, carstate: Any, mem: dict[str, Any]) -> None:
     if not self.state.return_pending:
       return
@@ -3417,13 +3466,13 @@ class OvertakeV2:
     if self.mode == 2 and (not mem["is_highway"]) and (mem["road_limit_kph"] < NATIONAL_LIMIT_MIN_KPH or mem["traffic_red"]):
       self.state.return_pending = False
       return
-    # Lane drop (e.g., 3 -> 2 climbing-lane end) or already in outermost lane
+    # Lane drop (e.g., 3 -> 2 climbing-lane end) or sustained outermost lane after post-LC grace
     lane_cnt = mem["lane_count"]
     cur_lane = int(getattr(carstate, "vehicleNaviCurrentLane", 0) or 0)
     if self.state.overtake_start_lane_count > 0 and lane_cnt > 0 and lane_cnt < self.state.overtake_start_lane_count:
       self.state.return_pending = False
       return
-    if 1 <= cur_lane <= lane_cnt < 15 and cur_lane >= lane_cnt:
+    if self._cur_lane_at_outermost_debounced(now, cur_lane, lane_cnt):
       self.state.return_pending = False
       return
 
@@ -3443,6 +3492,7 @@ class OvertakeV2:
     driver_enabled: bool,
     below_lane_change_speed: bool,
     sensors_valid: bool = True,
+    core_sensors_valid: bool = True,
     lane_change_state_cls: Any,
     lane_change_dir_cls: Any,
   ) -> Any:
@@ -3479,6 +3529,7 @@ class OvertakeV2:
       lane_change_need_torque=int(getattr(dh, "laneChangeNeedTorque", 0) or 0),
       kick_supported=bool(getattr(dh, "kick_supported", False)),
       sensors_valid=bool(sensors_valid),
+      core_sensors_valid=bool(core_sensors_valid),
     )
     if out.own_indicator_dir != DIR_NONE and hasattr(dh, "boundary_indicator"):
       dh.boundary_indicator.own(self._clock(), out.own_indicator_dir)
