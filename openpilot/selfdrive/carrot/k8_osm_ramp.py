@@ -60,7 +60,7 @@ APEX_PASSED_MARGIN_M = 15.0       # m: keep apex target briefly while clearing a
 TBT_DROPOUT_HOLD_S = 5.0          # s: bridge K8_CAN_SPEC 3.8 pre-fork TBT dropout (2.9..4.6s @ 40..80m)
 DR_MAX_S = 4.0                    # s: max wheel-speed dead reckoning during tunnel GPS loss
 MAX_DT_S = 0.5                    # s: dt clamp against process pauses
-MIN_PV_RAMP_KPH_S = 5.0           # kph/s: F25 bumpless initial ramp floor
+MIN_PV_RAMP_KPH_S = 10.8          # kph/s (3.0 m/s^2): F25 bumpless start without starving late-detected sharp ramps
 SENTINEL_SPEED_KPH = 250.0
 
 # Shared /dev/shm/params IPC for Step 4 Mode 2 (zero OSM DB load in 20Hz modeld!)
@@ -530,7 +530,7 @@ class K8OsmRampController:
         if has_fork:
           self._tbt_lost_s = 0.0
         elif from_la:
-          if -120.0 <= s_cur <= 25.0:
+          if -120.0 <= s_cur <= 40.0:
             self._tbt_lost_s += dt
             if self._tbt_lost_s > TBT_DROPOUT_HOLD_S:
               self.reset()

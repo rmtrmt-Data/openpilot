@@ -984,3 +984,279 @@ def test_section3_overtake_phase_overtaking_does_not_block_k8_lane_escape_and_le
   dh.k8_hook.after_signal(atc_enabled=False, driver_enabled=True, nav_allowed=True)
   assert dh.auto_turn_signal == LaneChangeDirection.none
   assert dh.auto_turn_signal_lane_change is False
+
+
+# ---------------------------------------------------------------------------
+# ROUND-2 BLOCKER #1 & CATASTROPHIC-SAFETY GUARDS
+# ---------------------------------------------------------------------------
+
+def test_round2_blocker1_non_driver_exit_abort_recovers_stock_atc_while_driver_abort_stays_off(monkeypatch):
+  """Real DesireHelper regression for Round-2 Blocker #1:
+  - Non-driver BSD abort resets prev_desire_enabled=False so stock fork-right ATC recovers cleanly
+    once BSD clears and white dashed (10) appears, while K8ExitEdgeRelease stays locked by 15s cooldown.
+  - Driver brake abort leaves prev_desire_enabled=True so ATC does NOT immediately re-arm against driver.
+  """
+  dh, now, _, _ = _make_dh(monkeypatch, {"K8ExitEdgeRelease": 1})
+  dh.laneLineCheck = 2
+  cs = car.CarState.new_message(
+    canValid=True, vehicleSensorsInvalid=False, gearShifter="drive", vEgo=85.0 / 3.6,
+    tbtRearInputsAvailable=True, tbtRightRearBlocked=False,
+    leftBlindspot=False, rightBlindspot=False, leftBlindspotOem=False, rightBlindspotOem=False,
+    leftLaneLine=10, rightLaneLine=11, vehicleNaviControlledAccessRoad=True,
+    speedLimit=100, vehicleNaviJunctionType=1,
+    brakePressed=False, steeringPressed=False, cruiseCancelState=False,
+    steerFaultTemporary=False, steerFaultPermanent=False, naviTunnel=False, naviRoundabout=False,
+  )
+  radar = log.RadarState.new_message()
+  nav = NS(
+    atcType="fork right", xTurnInfo=4, xDistToTurn=140.0, nRoadLimitSpeed=100,
+    xPosLat=35.15, xPosLon=126.82, xPosAngle=90.0, positionFixMonoTime=int(now[0] * 1e9),
+    positionHeadingValid=True, carrotCmdIndex=0, carrotCmd="", carrotArg="",
+    vehicleNaviAtcBlocked=False, vehicleNaviAtcRequiresLong=True,
+  )
+  md_narrow = _make_exit_model(1.5, 1.5, 1.5, p3=0.05)
+  md_open = _make_exit_model(3.2, 3.3, 3.8, p3=0.90)
+
+  for _ in range(10):
+    now[0] += 0.05
+    cs.laneLineInfoMonoTime = int((now[0] - 0.01) * 1e9)
+    dh.update(cs, md_narrow, True, 0.5, nav, radar, atc_valid=True, indicator_valid=True, long_active=True)
+  for _ in range(5):
+    now[0] += 0.05
+    cs.laneLineInfoMonoTime = int((now[0] - 0.01) * 1e9)
+    dh.update(cs, md_open, True, 0.5, nav, radar, atc_valid=True, indicator_valid=True, long_active=True)
+  assert dh.lane_change_state == LaneChangeState.laneChangeStarting
+
+  # 1-tick BSD abort (non-driver) -> aborts to off AND resets prev_desire_enabled=False!
+  cs.rightBlindspot = True
+  now[0] += 0.05
+  cs.laneLineInfoMonoTime = int((now[0] - 0.01) * 1e9)
+  dh.update(cs, md_open, True, 0.5, nav, radar, atc_valid=True, indicator_valid=True, long_active=True)
+  assert dh.lane_change_state == LaneChangeState.off
+  assert dh.prev_desire_enabled is False
+
+  # BSD clears on STILL-SOLID (11): DesireHelper re-enters preLaneChange (NOT stuck in off!),
+  # while K8ExitEdgeRelease 15s cooldown blocks re-opening the solid line!
+  cs.rightBlindspot = False
+  for _ in range(50):  # 2.5 s (> 2.0 s BSD hold)
+    now[0] += 0.05
+    cs.laneLineInfoMonoTime = int((now[0] - 0.01) * 1e9)
+    dh.update(cs, md_open, True, 0.5, nav, radar, atc_valid=True, indicator_valid=True, long_active=True)
+  assert dh.lane_change_state == LaneChangeState.preLaneChange
+
+  # Line becomes white dashed (10) -> stock fork-right ATC cleanly recovers after ATC_SOLID_HOLD_S (1.0 s)!
+  cs.rightLaneLine = 10
+  recovered = False
+  for _ in range(25):
+    now[0] += 0.05
+    cs.laneLineInfoMonoTime = int((now[0] - 0.01) * 1e9)
+    dh.update(cs, md_open, True, 0.5, nav, radar, atc_valid=True, indicator_valid=True, long_active=True)
+    if dh.lane_change_state == LaneChangeState.laneChangeStarting:
+      recovered = True
+      break
+  assert recovered is True, f"Stock fork-right ATC stayed deadlocked in {dh.lane_change_state}!"
+
+  # Driver override (steeringPressed) abort MUST NOT clear prev_desire_enabled (stays off, no immediate re-arm!)
+  dh2, now2, _, _ = _make_dh(monkeypatch, {"K8ExitEdgeRelease": 1})
+  dh2.laneLineCheck = 2
+  cs2 = car.CarState.new_message(
+    canValid=True, vehicleSensorsInvalid=False, gearShifter="drive", vEgo=85.0 / 3.6,
+    tbtRearInputsAvailable=True, tbtRightRearBlocked=False,
+    leftBlindspot=False, rightBlindspot=False, leftBlindspotOem=False, rightBlindspotOem=False,
+    leftLaneLine=10, rightLaneLine=11, vehicleNaviControlledAccessRoad=True,
+    speedLimit=100, vehicleNaviJunctionType=1,
+    brakePressed=False, steeringPressed=False, steeringTorque=0.0, cruiseCancelState=False,
+    steerFaultTemporary=False, steerFaultPermanent=False, naviTunnel=False, naviRoundabout=False,
+  )
+  for _ in range(10):
+    now2[0] += 0.05
+    cs2.laneLineInfoMonoTime = int((now2[0] - 0.01) * 1e9)
+    dh2.update(cs2, md_narrow, True, 0.5, nav, radar, atc_valid=True, indicator_valid=True, long_active=True)
+  for _ in range(5):
+    now2[0] += 0.05
+    cs2.laneLineInfoMonoTime = int((now2[0] - 0.01) * 1e9)
+    dh2.update(cs2, md_open, True, 0.5, nav, radar, atc_valid=True, indicator_valid=True, long_active=True)
+  assert dh2.lane_change_state == LaneChangeState.laneChangeStarting
+
+  cs2.steeringPressed = True
+  now2[0] += 0.05
+  cs2.laneLineInfoMonoTime = int((now2[0] - 0.01) * 1e9)
+  dh2.update(cs2, md_open, True, 0.5, nav, radar, atc_valid=True, indicator_valid=True, long_active=True)
+  assert dh2.lane_change_state == LaneChangeState.off
+  assert dh2.prev_desire_enabled is True
+  # Even after releasing wheel on white dashed (10), ATC stays off because driver overrode!
+  cs2.steeringPressed = False
+  cs2.rightLaneLine = 10
+  for _ in range(25):
+    now2[0] += 0.05
+    cs2.laneLineInfoMonoTime = int((now2[0] - 0.01) * 1e9)
+    dh2.update(cs2, md_open, True, 0.5, nav, radar, atc_valid=True, indicator_valid=True, long_active=True)
+  assert dh2.lane_change_state == LaneChangeState.off
+
+
+def test_catastrophic_guards_highway_pullout_front_abort_oem_bsd_midcross_toggle_and_stock_cam(monkeypatch):
+  # 1) Mode 1 Highway emergency pullout (g1=2.9, g2=2.8, g4=1.7 < 2.40m) MUST be blocked!
+  dh, now, p, _ = _make_dh(monkeypatch, {"K8ExitEdgeRelease": 1})
+  dh.laneLineCheck = 2
+  cs = car.CarState.new_message(
+    canValid=True, vehicleSensorsInvalid=False, gearShifter="drive", vEgo=90.0 / 3.6,
+    tbtRearInputsAvailable=True, tbtRightRearBlocked=False,
+    leftBlindspot=False, rightBlindspot=False, leftBlindspotOem=False, rightBlindspotOem=False,
+    leftLaneLine=10, rightLaneLine=11, vehicleNaviControlledAccessRoad=True,
+    speedLimit=100, vehicleNaviJunctionType=1,
+    brakePressed=False, steeringPressed=False, cruiseCancelState=False,
+    steerFaultTemporary=False, steerFaultPermanent=False, naviTunnel=False, naviRoundabout=False,
+  )
+  radar = log.RadarState.new_message()
+  nav = NS(
+    atcType="fork right", xTurnInfo=4, xDistToTurn=140.0, nRoadLimitSpeed=100,
+    xPosLat=35.15, xPosLon=126.82, xPosAngle=90.0, positionFixMonoTime=int(now[0] * 1e9),
+    positionHeadingValid=True, carrotCmdIndex=0, carrotCmd="", carrotArg="",
+    vehicleNaviAtcBlocked=False, vehicleNaviAtcRequiresLong=True,
+  )
+  md_narrow = _make_exit_model(1.5, 1.5, 1.5)
+  md_pullout = _make_exit_model(2.9, 2.8, 1.7)
+  md_real_ic = _make_exit_model(2.9, 2.8, 2.6)
+  for _ in range(10):
+    now[0] += 0.05
+    cs.laneLineInfoMonoTime = int((now[0] - 0.01) * 1e9)
+    dh.update(cs, md_narrow, True, 0.5, nav, radar, atc_valid=True, indicator_valid=True, long_active=True)
+  for _ in range(10):
+    now[0] += 0.05
+    cs.laneLineInfoMonoTime = int((now[0] - 0.01) * 1e9)
+    dh.update(cs, md_pullout, True, 0.5, nav, radar, atc_valid=True, indicator_valid=True, long_active=True)
+  assert dh.lane_change_state == LaneChangeState.preLaneChange
+
+  # Real highway IC (g4=2.6 >= 2.40m) opens cleanly, then front-right cut-in before crossing aborts in 1 tick!
+  for _ in range(5):
+    now[0] += 0.05
+    cs.laneLineInfoMonoTime = int((now[0] - 0.01) * 1e9)
+    dh.update(cs, md_real_ic, True, 0.5, nav, radar, atc_valid=True, indicator_valid=True, long_active=True)
+  assert dh.lane_change_state == LaneChangeState.laneChangeStarting
+
+  radar_cutin = log.RadarState.new_message()
+  radar_cutin.leadsRight = [{"status": True, "dRel": 4.0, "vRel": 0.0}]
+  now[0] += 0.05
+  cs.laneLineInfoMonoTime = int((now[0] - 0.01) * 1e9)
+  dh.update(cs, md_real_ic, True, 0.5, nav, radar_cutin, atc_valid=True, indicator_valid=True, long_active=True)
+  assert dh.lane_change_state == LaneChangeState.off
+
+  # 2) Mid-crossing (crossing_since >= 0) live toggle OFF MUST NOT counter-steer abort!
+  ctrl_exit = K8ExitEdgeReleaseController(_MemParams({"K8ExitEdgeRelease": 0}))
+  ctrl_exit._active_owned = True
+  rel_off, ab_off = ctrl_exit.update(
+    now=200.0, carstate=cs, modeldata=md_real_ic, radar_state=radar, carrot_man=nav,
+    right_side=NS(lane_line_info_raw=11, bsd_hold_counter=0, side_object_detected=False),
+    atc_type="fork right", blinker_state=BLINKER_RIGHT, atc_lane_change_only=True, earlier_exit=False,
+    controlled_access=True, lane_change_state=LaneChangeState.laneChangeStarting, crossing_since=199.8,
+    lateral_active=True, long_active=True, atc_valid=True, indicator_valid=True, nav_allowed=True,
+    lane_change_need_torque=0, driver_enabled=False, stalk_press=0, remote=0,
+    next_lane_change=False, atc_repeat_crossed=False, desire_disable_count=0,
+    trailer_maneuver_blocked=False, overtake_busy=False,
+  )
+  assert rel_off is False and ab_off is False
+
+  # 3) K8LaneEscape blocks when leftBlindspotOem=True even if leftBlindspot=False, and skips post-cross toggle-OFF abort!
+  pm = _MemParams()
+  ctrl_esc = K8LaneEscapeController(params=_MemParams({K8_LANE_ESCAPE_PARAM: True}), params_memory=pm)
+  l_side = NS(lane_line_info_raw=10, lane_available=True, lane_change_available=True, bsd_hold_counter=0, side_object_detected=False, dist_to_edge=6.0)
+  r_side = NS(lane_line_info_raw=11, lane_available=False, lane_change_available=False, bsd_hold_counter=0, side_object_detected=False, dist_to_edge=1.2)
+  cs_oem = NS(
+    vEgo=22.0, canValid=True, vehicleSensorsInvalid=False, steeringPressed=False, brakePressed=False,
+    cruiseCancelState=False, steerFaultTemporary=False, steerFaultPermanent=False, gearShifter="drive",
+    naviTunnel=False, naviRoundabout=False, leftBlindspot=False, leftBlindspotOem=True,
+    rightBlindspot=False, rightBlindspotOem=False, tbtRightRearBlocked=False, tbtRearInputsAvailable=True,
+    laneLineInfoMonoTime=int(300.0 * 1e9), vehicleNaviCurrentLane=0, vehicleNaviLaneCount=0,
+  )
+  for i in range(15):
+    t_now = 300.0 + i * 0.05
+    pm.put_nonblocking(K8_LANE_HINT_KEY, encode_lane_hint(t_now, 400, 3, [1, 2, 0], [0, 0, 0]))
+    cs_oem.laneLineInfoMonoTime = int(t_now * 1e9)
+    d_esc, _ = ctrl_esc.update(
+      now=t_now, carstate=cs_oem, radar_state=radar, left_side=l_side, right_side=r_side,
+      atc_type="none", lane_change_state="off", crossing_since=-1.0,
+      lateral_active=True, long_active=True, atc_valid=True, nav_allowed=True,
+      lane_change_need_torque=0, driver_enabled=False, stalk_press=0, remote=0,
+      next_lane_change=False, desire_disable_count=0, trailer_maneuver_blocked=False,
+    )
+    assert d_esc == BLINKER_NONE
+
+  ctrl_esc_off = K8LaneEscapeController(params=_MemParams({K8_LANE_ESCAPE_PARAM: False}), params_memory=pm)
+  ctrl_esc_off.active_escape_dir = BLINKER_LEFT
+  d_off, ab_esc_off = ctrl_esc_off.update(
+    now=310.0, carstate=cs_oem, radar_state=radar, left_side=l_side, right_side=r_side,
+    atc_type="none", lane_change_state="laneChangeStarting", crossing_since=309.8,
+    lateral_active=True, long_active=True, atc_valid=True, nav_allowed=True,
+    lane_change_need_torque=0, driver_enabled=False, stalk_press=0, remote=0,
+    next_lane_change=False, desire_disable_count=0, trailer_maneuver_blocked=False,
+  )
+  assert d_off == BLINKER_NONE and ab_esc_off is False
+
+  # 4) OvertakeBoost cancels on stock HDA speed camera (cs.speedLimitDistance <= 450m) even when "road" masks "hda"!
+  pm_b = _MemParams()
+  p_b = _MemParams({"OvertakeV2Mode": 1, "OvertakeV2BoostKph": 20})
+  t_b = 500.0
+  boost = OvertakeBoost(params=p_b, params_memory=pm_b, clock=lambda: t_b)
+  writer = OvertakeSignalWriter(params_memory=pm_b, clock=lambda: t_b)
+  writer.publish(mode=1, state=SIGNAL_STATE_ACTIVE, session_id=5, session_start_mono=499.0, boost_kph=20.0, force=True, now=t_b)
+  data = {
+    "carState": NS(
+      vEgo=100.0 / 3.6, vCluRatio=1.0, canValid=True, canTimeout=False,
+      vehicleSensorsInvalid=False, trailerConnected=False, cruiseCancelState=False,
+      paddleStopActive=False, standstill=False, brakePressed=False, gasPressed=False,
+      espActive=False, carFaultedNonCritical=False, gearShifter="drive",
+      fcw=False, stockFcw=False, stockAeb=False,
+      naviMotorway=True, vehicleNaviControlledAccessRoad=True,
+      speedLimit=100.0, speedLimitDistance=300.0,
+    ),
+    "carControl": NS(longActive=True, latActive=True),
+    "selfdriveState": NS(enabled=True),
+    "radarState": NS(leadOne=NS(status=False, dRel=255.0, vLead=30.0, aLeadK=0.0)),
+    "modelV2": NS(meta=NS(laneChangeState="off")),
+    "carrotMan": NS(
+      desiredSource="road", desiredSpeed=100.0, vTurnSpeed=250.0,
+      nRoadLimitSpeed=100, xSpdType=-1, xSpdDist=0.0, xTurnInfo=-1, xDistToTurn=0.0,
+      vehicleNaviSectionActive=False, trafficState=0, vehicleNaviCurveCurrentSpeed=0.0,
+    ),
+  }
+
+  class _SM:
+    def __init__(self):
+      self.alive = {k: True for k in data}
+      self.valid = {k: True for k in data}
+      self.recv_time = {k: t_b for k in data}
+
+    def __getitem__(self, k):
+      return data[k]
+
+  out_cam, _ = boost.apply(
+    sm=_SM(), carrot=NS(xState="cruise", trafficState="none", v_cruise=100.0 * KPH_TO_MS),
+    raw_base_v_cruise_kph=100.0, carrot_v_cruise_kph=100.0, v_cruise_ms=100.0 * KPH_TO_MS, now=t_b,
+  )
+  assert out_cam == pytest.approx(100.0)
+  assert boost.last_reason == "local_cancel:stock_speed_camera_450m"
+
+  # 5) OvertakeV2 preserves keep_ext_blinker_dir across 2 consecutive post-cross auxiliary jitter ticks!
+  clock, _, _, ov, _ = build_system(mode=1, auto_blinker=2, kick=True)
+  warm_up_ready(clock, ov, duration_s=3.5, kick_supported=True)
+  ov.state.phase = PHASE_CHANGING_LEFT
+  ov.state.crossed_boundary = True
+  for _ in range(2):
+    clock.step(0.05)
+    out_j = ov.update(
+      carstate=make_carstate(clock), modeldata=make_model(), radarstate=make_radar(),
+      carrot_man=make_carrot_man(), lateral_active=True, long_active=True,
+      lane_change_state="laneChangeStarting", left_side=make_side(), right_side=make_side(),
+      kick_supported=True, sensors_valid=False, core_sensors_valid=True,
+    )
+    assert out_j.abort_lane_change is False
+    assert out_j.auto_turn_signal_dir == DIR_LEFT
+
+  # 6) K8CamLaneEstimator.configure_carstate clears _k8_fix_stamp / _k8_frozen_repeats on OFF!
+  est = K8CamLaneEstimator(wrapped=False)
+  vgps_obj = NS(allow_single_repeat=True, _k8_fix_stamp=123456, _k8_frozen_repeats=1)
+  est.configure_carstate(NS(op_params=_MemParams({}), navi_profile=None, navi_fork_atc=False, vehicle_gps=vgps_obj))
+  assert vgps_obj.allow_single_repeat is False
+  assert vgps_obj._k8_fix_stamp == 0
+  assert vgps_obj._k8_frozen_repeats == 0
+

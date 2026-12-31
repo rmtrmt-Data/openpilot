@@ -6,9 +6,9 @@
      bypassing both `LaneLineCheck=1 & 2` and `1.0s ATC_SOLID_HOLD_S` delay with
      0.05s immediate abort propagation on MADS/brake/steer/BSD.
   2. K8CalmPreLaneHelper: Highway `AtcPreLaneChange` lane-aware start distance
-     (`1 lane = 1000m`, `2+ lanes = 1500m`, unknown `1200m`) + `5.0s` stabilization
-     dwell between consecutive highway pre-lane moves (active ONLY when a K8 NOA
-     toggle is ON -> F16 100% stock parity when OFF).
+     (`1 lane = 1000m`, `2+ lanes = 1500m`, unknown `1000m`) + `5.0s` stabilization
+     dwell between consecutive highway pre-lane moves (active ONLY when
+     `K8LaneEscape` or `K8ExitEdgeRelease` is ON -> F16 100% stock parity when OFF).
 
 Pure Python, zero NumPy, zero per-tick file/JSON/Params I/O, single monotonic clock domain.
 """
@@ -83,6 +83,7 @@ FORK_RIGHT_TURN_INFO = 4
 HW_MAX_DIST_M = 180.0
 HW_MIN_G1_M = 2.5
 HW_MIN_G2_M = 2.5
+HW_MIN_G4_M = 2.40                # Non-closing far 4s guard (blocks short highway emergency pullouts!)
 HW_MIN_WIDEN_M = 1.0
 
 # Mode 2: Grade-Separated National Fork (controlled_access == False)
@@ -316,10 +317,11 @@ class K8ExitEdgeReleaseController:
 
     mode = self._refresh_mode(now)
     if mode == 0:
-      was_owned = self._active_owned
+      # Never counter-steer abort if vehicle already crossed the boundary (crossing_since >= 0.0)
+      was_owned_uncrossed = self._active_owned and (crossing_since < 0.0)
       self._reset_all(clear_cooldown=False)
       self._prev_now = now
-      return False, was_owned
+      return False, was_owned_uncrossed
 
     if self._prev_now is None or now < self._prev_now or (now - self._prev_now) > GAP_HIST_RESET_DT_S:
       self._gap_hist.clear()
@@ -390,6 +392,7 @@ class K8ExitEdgeReleaseController:
           and indicator_valid
           and not driver_override
           and not right_bsd_any
+          and bool(target_front_clear(radar_state, left=False))
           and not trailer_maneuver_blocked
           and not overtake_busy
           and desire_disable_count == 0
@@ -502,6 +505,9 @@ class K8ExitEdgeReleaseController:
     if is_mode2:
       # Mode 2 Lock B: Non-closing 3~4s far road edge (rejects short bus bays & pullouts!)
       geom_ok = geom_ok and (g4 >= g1 - NAT_G4_CLOSING_TOL_M) and (g4 >= NAT_MIN_G4_M)
+    else:
+      # Mode 1 non-closing guard: rejects short 30-50 m highway emergency pullouts (all 11 real IC exits have g4 >= 2.50 m)
+      geom_ok = geom_ok and (g4 >= HW_MIN_G4_M)
 
     if geom_ok:
       self._open_frames = min(self._open_frames + 1, 20)
@@ -543,9 +549,8 @@ class K8ExitEdgeReleaseController:
 class K8CalmPreLaneHelper:
   """Option A: Highway `AtcPreLaneChange` lane-aware distance & 5.0s consecutive dwell.
 
-  Active ONLY when any K8 NOA feature toggle (`K8CamLaneIndex` / `K8LaneEscape` /
-  `K8ExitEdgeRelease`) is enabled. When ALL K8 toggles are OFF, returns `pre_lane_direction`
-  unmodified (`F16` 100% stock parity).
+  Active ONLY when `K8LaneEscape` or `K8ExitEdgeRelease` is enabled. When ALL K8 toggles
+  are OFF, returns `pre_lane_direction` unmodified (`F16` 100% stock parity).
   """
 
   def __init__(self, params: Any) -> None:
@@ -630,7 +635,7 @@ class K8CalmPreLaneHelper:
     if now < self.dwell_until:
       return BLINKER_NONE
 
-    # Rule 1: Lane-aware highway start distance (1 lane = 1000m, 2+ lanes = 1500m, unknown = 1200m)
+    # Rule 1: Lane-aware highway start distance (1 lane = 1000m, 2+ lanes = 1500m, unknown = 1000m)
     x_dist = float(getattr(carrot_man, "xDistToTurn", 0.0) if carrot_man is not None else 0.0)
     if not math.isfinite(x_dist) or x_dist <= 0.0:
       return BLINKER_NONE

@@ -557,6 +557,10 @@ class OvertakeBoost:
         return "school_zone"
       if bool(getattr(cs, "vehicleNaviSectionActive", False)):
         return "section_control"
+      cam_d = finite_float(getattr(cs, "speedLimitDistance", 0.0), 0.0)
+      cam_lim = finite_float(getattr(cs, "speedLimit", 0.0), 0.0)
+      if cam_lim > 0.0 and 0.0 < cam_d <= SPEED_CAM_CANCEL_DIST_M:
+        return "stock_speed_camera_450m"
       bump_d = finite_float(getattr(cs, "speedBumpDistance", 0.0), 0.0)
       if 0.0 < bump_d <= SPEED_BUMP_CANCEL_DIST_M:
         return "speed_bump"

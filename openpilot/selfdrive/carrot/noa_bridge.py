@@ -748,8 +748,8 @@ def run_bridge_logger(
           except OSError:
             pass
 
-        # Drain non-blocking UDP replies from Android
-        while True:
+        # Drain non-blocking UDP replies from Android (bounded per 20Hz tick to prevent UDP flood stall)
+        for _ in range(32):
           try:
             data, _addr = sock.recvfrom(4096)
           except BlockingIOError:

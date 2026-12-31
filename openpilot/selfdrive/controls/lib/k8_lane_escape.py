@@ -259,9 +259,13 @@ def _geom_matches_cur_lane(
 def _target_side_clear(direction: int, side: Any, carstate: Any, radar_state: Any) -> bool:
   left = direction == BLINKER_LEFT
   bsd = (
-    bool(getattr(carstate, "leftBlindspot", True))
+    (bool(getattr(carstate, "leftBlindspot", True)) or bool(getattr(carstate, "leftBlindspotOem", False)))
     if left else
-    (bool(getattr(carstate, "rightBlindspot", True)) or bool(getattr(carstate, "tbtRightRearBlocked", True)))
+    (
+      bool(getattr(carstate, "rightBlindspot", True))
+      or bool(getattr(carstate, "rightBlindspotOem", False))
+      or bool(getattr(carstate, "tbtRightRearBlocked", True))
+    )
   )
   return (
     side.lane_line_info_raw == WHITE_DASHED  # Strictly white dashed == 10 ONLY
@@ -482,10 +486,11 @@ class K8LaneEscapeController:
     self._prev_lc_state = lc_state
 
     if not self._refresh_enabled(now):
-      was_active = self.active_escape_dir != BLINKER_NONE
+      # Never counter-steer abort mid-crossing if vehicle already crossed the dashed line (crossing_since >= 0.0)
+      was_active_uncrossed = (self.active_escape_dir != BLINKER_NONE) and (crossing_since < 0.0)
       self._cached_hint = None
       self._disarm(now, cooldown=False)
-      return BLINKER_NONE, was_active
+      return BLINKER_NONE, was_active_uncrossed
 
     # Common hard safety / Cruise-ON invariants
     v_ego = float(getattr(carstate, "vEgo", 0.0) or 0.0)
@@ -531,8 +536,13 @@ class K8LaneEscapeController:
       target_left = self.active_escape_dir == BLINKER_LEFT
       target_side = left_side if target_left else right_side
       target_bsd = (
-        bool(getattr(carstate, "leftBlindspot", True)) if target_left
-        else bool(getattr(carstate, "rightBlindspot", True)) or bool(getattr(carstate, "tbtRightRearBlocked", True))
+        (bool(getattr(carstate, "leftBlindspot", True)) or bool(getattr(carstate, "leftBlindspotOem", False)))
+        if target_left else
+        (
+          bool(getattr(carstate, "rightBlindspot", True))
+          or bool(getattr(carstate, "rightBlindspotOem", False))
+          or bool(getattr(carstate, "tbtRightRearBlocked", True))
+        )
       )
       driver_override = (
         driver_enabled

@@ -118,6 +118,16 @@ class K8DesireHook:
     if k8_escape_abort and dh.lane_change_state in (LaneChangeState.preLaneChange, LaneChangeState.laneChangeStarting):
       dh.lane_change_state = LaneChangeState.off
       dh.lane_change_direction = LaneChangeDirection.none
+      esc_driver_override = (
+        driver_enabled
+        or stalk_press != BLINKER_NONE
+        or bool(remote)
+        or bool(getattr(carstate, "brakePressed", False))
+        or bool(getattr(carstate, "steeringPressed", False))
+        or bool(getattr(carstate, "cruiseCancelState", False))
+      )
+      if not esc_driver_override:
+        dh.prev_desire_enabled = False
     if pre_lane_direction == BLINKER_NONE and k8_escape_dir != BLINKER_NONE:
       pre_lane_direction = k8_escape_dir
     return pre_lane_direction
@@ -186,6 +196,18 @@ class K8DesireHook:
     if k8_exit_abort and dh.lane_change_state in (LaneChangeState.preLaneChange, LaneChangeState.laneChangeStarting):
       dh.lane_change_state = LaneChangeState.off
       dh.lane_change_direction = LaneChangeDirection.none
+      exit_driver_override = (
+        driver_enabled
+        or stalk_press != BLINKER_NONE
+        or bool(remote)
+        or bool(getattr(carstate, "brakePressed", False))
+        or bool(getattr(carstate, "steeringPressed", False))
+        or bool(getattr(carstate, "cruiseCancelState", False))
+      )
+      if not exit_driver_override:
+        # Non-driver abort (BSD/radar/timeout/toggle-OFF): allow stock fork-right ATC to re-enter
+        # preLaneChange on the next tick instead of deadlocking at off while K8ExitEdgeRelease cools down 15 s.
+        dh.prev_desire_enabled = False
     elif (
       k8_exit_release
       and dh.lane_change_state == LaneChangeState.preLaneChange

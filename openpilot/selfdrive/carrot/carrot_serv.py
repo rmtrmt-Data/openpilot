@@ -1549,7 +1549,7 @@ class CarrotServ(VehicleNaviGuidance, VehicleNaviAtc):
       map_ramp_speed = self._map_ramp_curve_speed()
       if map_ramp_speed < vehicle_curve_speed:
         vehicle_curve_speed, vehicle_curve_is_ramp = map_ramp_speed, True
-      if vehicle_curve_speed < 250:
+      if vehicle_curve_speed < 250 and (not getattr(self, "k8OsmRampSpeed", False) or self.active_carrot not in (1, 3, 4, 5)):
         self.active_carrot = 6
       vehicle_school_zone_speed = self._vehicle_school_zone_speed(CS)
       if vehicle_school_zone_speed < 250:

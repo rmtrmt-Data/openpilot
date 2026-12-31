@@ -1196,7 +1196,10 @@ class OvertakeV2:
         and not emergency
         and not esp_active
         and not sensors_valid
-        and self.state.crossed_boundary
+        and (
+          self.state.crossed_boundary
+          or (self.state.keep_ext_blinker_dir != DIR_NONE and lane_change_state != "off")
+        )
       )
       can_abort = self._can_abort_active_lc(
         now,

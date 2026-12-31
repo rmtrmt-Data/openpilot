@@ -408,6 +408,9 @@ class K8CamLaneEstimator:
     vgps = getattr(cs, "vehicle_gps", None)
     if vgps is not None and hasattr(vgps, "allow_single_repeat"):
       vgps.allow_single_repeat = bool(gps_grace)
+      if not gps_grace:
+        vgps._k8_fix_stamp = 0
+        vgps._k8_frozen_repeats = 0
 
   def apply_to_carstate(
     self,
