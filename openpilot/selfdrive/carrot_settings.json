@@ -857,7 +857,8 @@
             "K8LaneEscape",
             "K8CamLaneIndex",
             "K8OsmRampSpeed",
-            "K8GapYield"
+            "K8GapYield",
+            "K8ExitEdgeRelease"
           ]
         }
       ]
@@ -5827,6 +5828,41 @@
       "unit": 1,
       "control": "toggle",
       "risk": "medium"
+    },
+    {
+      "group": "K8 고속도로 NOA",
+      "name": "K8ExitEdgeRelease",
+      "title": "K8 실선 진출구 개방 (0:꺼짐/1:고속도로/2:+국도입체분기)",
+      "descr": "크루즈 ON 상태에서 우측 분기 안내(fork right) 중 우측 차선이 백색 실선(11)이고 5중 안전 잠금(BSD·레이더·전방·도로끝 0.25초 연속 개방·확장폭)을 통과하면 1.0초 지연 없이 순정 차선변경과 우측 깜빡이로 진출합니다. 1: 고속도로·전용도로 180m 이내, 2: + 제한속도 70 km/h 이상 국도 입체분기 110m 이내(전국 OSM 분기점 GPS·4초 재수축 차단 3중 버스포켓 방지). 크루즈 해제·브레이크·핸들·BSD 감지 시 0.05초 즉시 중단. 기본 꺼짐.",
+      "egroup": "K8 Highway NOA",
+      "etitle": "K8 Solid-Line Exit Opening (0:Off/1:Highway/2:+National Fork)",
+      "edescr": "Under Cruise ON and active right fork guidance, opens confirmed white-solid (11) exit openings via stock laneChangeRight and right blinker without 1.0s solid-hold delay when all 5 safety locks pass. 1: Highway/Motorway <=180m, 2: + >=70 kph National Fork <=110m (3-lock anti-bus-bay OSM GPS + 4s non-closing guard). Aborts in 0.05s on MADS/brake/steer/BSD. Default OFF.",
+      "cgroup": "K8 高速 NOA",
+      "ctitle": "K8 实线匝道出口开放 (0:关/1:高速/2:+国道立体分岔)",
+      "cdescr": "巡航开启且右分岔引导生效时，通过5重安全锁后跳过1.0秒延迟以原厂变道与右转向灯驶出。1：高速180m内；2：+限速70km/h以上国道立体分岔110m内（含防公交港湾3重锁）。默认关闭。",
+      "min": 0,
+      "max": 2,
+      "default": 0,
+      "unit": 1,
+      "control": "select",
+      "risk": "medium",
+      "options": {
+        "ko": [
+          "꺼짐",
+          "고속도로 전용 (180m)",
+          "고속도로 + 국도 입체분기 (110m)"
+        ],
+        "en": [
+          "Off",
+          "Highway Only (180m)",
+          "Highway + National Fork (110m)"
+        ],
+        "zh": [
+          "关闭",
+          "仅高速 (180m)",
+          "高速 + 国道立体分岔 (110m)"
+        ]
+      }
     },
     {
       "group": "자동 추월 V2",

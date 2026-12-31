@@ -184,10 +184,13 @@ class K8OsmRampDB:
     max_along_m: float = 45.0,
     max_cross_m: float = 22.0,
     max_hdg_diff_deg: float = 30.0,
+    max_anchor_s_m: float = 0.0,
   ) -> tuple[float, float, int] | None:
-    """Find nearest bifurcation link start node (shared with Step 4 Mode 2 Anti-Bus-Bay Lock A).
+    """Find nearest bifurcation link start/entry anchor (shared with Step 4 Mode 2 Anti-Bus-Bay Lock A).
 
     Returns `(along_m, cross_right_m, kind)` or `None`.
+    When `max_anchor_s_m > 0`, also inspects 80 m `anchor_grid` nodes with `s_m <= max_anchor_s_m`
+    (handles stitched OSM bridges/decel lanes tagged `trunk_link` upstream of the physical opening).
     """
     if not (math.isfinite(lat) and math.isfinite(lon) and math.isfinite(heading_deg)):
       return None
@@ -195,7 +198,8 @@ class K8OsmRampDB:
       return None
 
     best: tuple[float, float, float, int] | None = None
-    for cell in self._grid_cells(lat, lon, radius_cells=1):
+    cells = self._grid_cells(lat, lon, radius_cells=1)
+    for cell in cells:
       for li in self.start_grid.get(cell, ()):
         kind, _, anchors, _ = self.links[li]
         if kind_filter is not None and kind not in kind_filter:
@@ -209,6 +213,24 @@ class K8OsmRampDB:
         score = math.hypot(along, cross)
         if best is None or score < best[0]:
           best = (score, along, cross, kind)
+      if max_anchor_s_m > 0.0:
+        for li, ai in self.anchor_grid.get(cell, ()):
+          if ai == 0:
+            continue
+          kind, _, anchors, _ = self.links[li]
+          if kind_filter is not None and kind not in kind_filter:
+            continue
+          a_lat, a_lon, a_hdg, s_m = anchors[ai]
+          if s_m > max_anchor_s_m:
+            continue
+          if _angle_diff_deg(heading_deg, a_hdg) > max_hdg_diff_deg:
+            continue
+          along, cross = _project_along_cross_m(lat, lon, heading_deg, a_lat, a_lon)
+          if not (-45.0 <= along <= 55.0 and abs(cross) <= max_cross_m):
+            continue
+          score = math.hypot(along, cross)
+          if best is None or score < best[0]:
+            best = (score, along, cross, kind)
     if best is None:
       return None
     return best[1], best[2], best[3]
