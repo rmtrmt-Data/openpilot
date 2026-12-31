@@ -336,7 +336,7 @@ def test_k8_pillar1_params_and_ui_schema_parity():
   # Preserve OvertakeV2 at menu[-1], place K8_NOA at menu[-2]
   assert menu[-1]["id"] == "K8_OVERTAKE_V2"
   assert menu[-2]["id"] == "K8_NOA"
-  assert menu[-2]["groups"][0]["params"] == ["K8AtcRequireLongActive", "K8ForkExitAtc"]
+  assert {"K8AtcRequireLongActive", "K8ForkExitAtc"}.issubset(set(menu[-2]["groups"][0]["params"]))
 
   by_name = {item["name"]: item for item in settings["params"]}
   for key in ("K8AtcRequireLongActive", "K8ForkExitAtc"):

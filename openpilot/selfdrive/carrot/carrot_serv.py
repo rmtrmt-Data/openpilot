@@ -20,6 +20,7 @@ from openpilot.common.constants import CV
 from openpilot.common.gps import get_gps_location_service
 from openpilot.selfdrive.carrot.gps_sources import GPSSources
 from openpilot.selfdrive.carrot.k8_clock import boottime_ns_to_monotonic_s
+from openpilot.selfdrive.controls.lib.k8_lane_escape import K8LaneHintPublisher
 from openpilot.selfdrive.carrot.signal_road_policy import ROAD_TIMEOUT, navi_motorway
 from openpilot.selfdrive.carrot.carrot_navi_control import CarrotNaviControl, parse_carrot_navi_control
 from openpilot.selfdrive.carrot.vehicle_navi_guidance import VehicleNaviGuidance
@@ -263,6 +264,8 @@ class CarrotServ(VehicleNaviGuidance, VehicleNaviAtc):
     self.carrot_navi_active = False
     self.carrot_navi_has_control = False
     self.carrot_navi_road_limit_valid = False
+    self.k8LaneEscape = False
+    self._k8_lane_hint_pub = K8LaneHintPublisher(self.params_memory)
     self.carrot_navi_off_route = False
     self.carrot_navi_traffic_active = False
     self.carrot_navi_control = None
@@ -312,6 +315,7 @@ class CarrotServ(VehicleNaviGuidance, VehicleNaviAtc):
     self.vehicleNaviAtcMode = self._get_int_param("VehicleNaviAtcMode", 0)
     self.vehicleNaviAtcRequireLongActive = self._get_bool_param("VehicleNaviAtcRequireLongActive", False)
     self.k8AtcRequireLongActive = self._get_bool_param("K8AtcRequireLongActive", False)
+    self.k8LaneEscape = self._get_bool_param("K8LaneEscape", False)
     pre_lane_param = "VehicleNaviAtcPreLaneChange" if self.vehicleNaviAtcSeparateSettings else "AtcPreLaneChange"
     self.stock_city_pre_lane = self._get_bool_param(pre_lane_param, False)
     self.vehicleNaviAtcTurnSpeed = self._get_int_param("VehicleNaviAtcTurnSpeed", 20)
@@ -1547,12 +1551,16 @@ class CarrotServ(VehicleNaviGuidance, VehicleNaviAtc):
     ### TBT 속도제어
     now = time.monotonic()
     if self.carrot_navi_active:
-      atc_highway = navi_motorway(sm, now) is True
+      nm = navi_motorway(sm, now)
+      atc_highway = (nm is True) if nm is not None else (
+        sm.valid['carState'] and getattr(CS, "vehicleNaviControlledAccessRoad", False))
     elif self._external_route_connected():
       atc_highway = (self.legacy_atc_highway_time > 0
                      and 0 <= now - self.legacy_atc_highway_time <= ROAD_TIMEOUT)
     else:
       atc_highway = sm.valid['carState'] and getattr(CS, "vehicleNaviControlledAccessRoad", False)
+    if hasattr(self, "_k8_lane_hint_pub"):
+      self._k8_lane_hint_pub.update(sm, now, enabled=bool(getattr(self, "k8LaneEscape", False)))
     # Stock navi also knows when the car is on an IC/JC ramp (LinkClass 2/3), where forks carry ramp speed signs.
     atc_controlled_access = bool(atc_highway or (self.vehicle_navi_tbt_active and sm.valid['carState'] and
                                                  getattr(CS, "vehicleNaviCurveRoadAllowed", False)))

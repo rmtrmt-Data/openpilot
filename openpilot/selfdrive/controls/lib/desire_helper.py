@@ -27,6 +27,7 @@ from openpilot.selfdrive.controls.lib.desire_lib.atc_lanes import AtcLanePolicy
 from openpilot.selfdrive.controls.lib.desire_lib.city_lane_signal import CityLaneSignal, city_signal_direction
 from openpilot.selfdrive.controls.lib.desire_lib.maneuver_classifier import classify_maneuver_type
 from openpilot.selfdrive.controls.lib.desire_lib.lever import LEVER_REQUEST_WAIT_S, LaneCrossing, LeverForcedTurn, LeverRequestWait, lever_maneuver
+from openpilot.selfdrive.controls.lib.k8_lane_escape import K8LaneEscapeController
 from openpilot.selfdrive.controls.lib.overtake_v2 import OvertakeV2
 
 # Without a model-detected crossing, a lever press this early in laneChangeFinishing is still the driver
@@ -140,6 +141,7 @@ class DesireHelper(AtcLanePolicy):
     self._manual_signal_grace = 0.0
     self.auto_turn_journey = TeslaTurnJourney()
     self.overtake_v2 = OvertakeV2()
+    self.k8_lane_escape = K8LaneEscapeController(self.params)
 
     # keep pulse
     self.keep_pulse_timer = 0.0
@@ -581,6 +583,17 @@ class DesireHelper(AtcLanePolicy):
     if earlier_exit:
       pre_lane_direction = BLINKER_NONE
     now = time.monotonic()
+    k8_escape_dir, k8_escape_abort = self.k8_lane_escape.update(
+      now=now, carstate=carstate, radar_state=radarState, left_side=self.left, right_side=self.right,
+      atc_type=str(getattr(carrotMan, "atcType", "")), lane_change_state=self.lane_change_state,
+      lateral_active=lateral_active, long_active=long_active, atc_valid=atc_valid, nav_allowed=nav_allowed,
+      lane_change_need_torque=self.laneChangeNeedTorque, driver_enabled=driver_enabled, stalk_press=stalk_press,
+      remote=remote, next_lane_change=self.next_lane_change, desire_disable_count=self.desire_disable_count,
+      trailer_maneuver_blocked=trailer_maneuver_blocked, overtake_busy=getattr(getattr(self.overtake_v2, "state", None), "phase", "IDLE") != "IDLE")
+    if k8_escape_abort and self.lane_change_state in (LaneChangeState.preLaneChange, LaneChangeState.laneChangeStarting):
+      self.lane_change_state, self.lane_change_direction = LaneChangeState.off, LaneChangeDirection.none
+    if pre_lane_direction == BLINKER_NONE and k8_escape_dir != BLINKER_NONE:
+      pre_lane_direction = k8_escape_dir
     for direction, side_state in ((BLINKER_LEFT, self.left), (BLINKER_RIGHT, self.right)):
       if side_state.lane_line_info_mod == 1:
         self.atc_solid_time[direction] = now
@@ -726,7 +739,7 @@ class DesireHelper(AtcLanePolicy):
         )
       else:
         new_type = "none"
-      if (self.tesla_auto_signals and self._auto_app_direction) or (city_direction and self.atc_pre_lane_move):
+      if (self.tesla_auto_signals and self._auto_app_direction) or ((city_direction or k8_escape_dir) and self.atc_pre_lane_move):
         new_type = "lane_change"
       if self.assistant_lane.active and not self.assistant_lane.active['began'] and new_type != 'lane_change':
         try:
@@ -1056,7 +1069,7 @@ class DesireHelper(AtcLanePolicy):
       if turning and self.atc_type in ("turn left", "turn right"):
         self.auto_turn_signal = self.lane_change_direction
         self.auto_turn_signal_lane_change = False
-      elif city_waiting or (self.lane_change_state == LaneChangeState.laneChangeStarting and (atc_lane_change_only or city_direction)):
+      elif city_waiting or (self.lane_change_state == LaneChangeState.laneChangeStarting and (atc_lane_change_only or city_direction or k8_escape_dir)):
         self.auto_turn_signal = self.lane_change_direction
         self.auto_turn_signal_lane_change = True
     if ov_signal != LaneChangeDirection.none:
