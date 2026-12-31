@@ -854,7 +854,8 @@
           "params": [
             "K8AtcRequireLongActive",
             "K8ForkExitAtc",
-            "K8LaneEscape"
+            "K8LaneEscape",
+            "K8CamLaneIndex"
           ]
         }
       ]
@@ -5757,19 +5758,37 @@
       "group": "K8 고속도로 NOA",
       "name": "K8LaneEscape",
       "title": "K8 끝차로·고가/지하차도 자동 탈출 (카카오 연동)",
-      "descr": "카카오내비(:7714) 실시간 차선 안내와 K8 실선·도로경계 4중 확인이 모두 일치하는 끝차로(우측 끝차로 종료·좌측 1차로 버스전용·고가/지하차도 진입 회피)에서만, 크루즈 ON·시속 45km/h 이상·백색 점선·측후방/전방 클리어 시 안쪽 1칸으로 안전하게 사전 이동합니다. 포켓차로와 가운데 차로에서는 작동하지 않습니다. 기본 꺼짐.",
+      "descr": "카카오내비(:7714) 실시간 차선 안내와 K8 실선·도로경계 4중 확인이 모두 일치하는 끝차로(우측 끝차로 종료·좌측 1차로 버스전용·고가/지하차도 진입 회피)에서, 크루즈 ON·시속 45km/h 이상·백색 점선·측후방/전방 클리어 시 안쪽 1칸으로 안전하게 사전 이동합니다. 'K8 순정 카메라 차로인식'을 함께 켜면 2~5차로(4차로 3→2차로 직진 고가·5차로 다갈래 분기)까지 물리 도로폭 이중잠금으로 확장됩니다. 포켓차로에서는 작동하지 않습니다. 기본 꺼짐.",
       "egroup": "K8 Highway NOA",
       "etitle": "K8 Boundary-Lane & Overpass Escape (Kakao)",
-      "edescr": "Uses Kakao (:7714) KNLane guidance plus 4-layer physical outermost-lane confirmation to move one lane inward when the outermost non-pocket lane ends or leads off an overpass/underpass. Requires Cruise ON, >=45 kph, white dashed line (10), and clear BSD/radar. Default off.",
+      "edescr": "Uses Kakao (:7714) KNLane guidance plus 4-layer physical outermost-lane confirmation to move one lane inward when the outermost non-pocket lane ends or leads off an overpass/underpass. When paired with K8CamLaneIndex, extends to 2-5 lane middle splits (e.g. 4-lane L3->L2 overpass) with modelV2 road-width double-lock. Requires Cruise ON, >=45 kph, white dashed line (10), and clear BSD/radar. Default off.",
       "cgroup": "K8 高速 NOA",
       "ctitle": "K8 最外侧车道/高架自动避让 (Kakao)",
-      "cdescr": "结合Kakao(:7714)实时车道引导与4重最外侧物理确认，在最外侧非港湾车道终止或高架/地下通道分流时自动向内变道1格。仅限巡航开启、45km/h以上、白色虚线且侧后方无车时生效。默认关闭。",
+      "cdescr": "结合Kakao(:7714)实时车道引导与4重最外侧物理确认，在最外侧非港湾车道终止或高架/地下通道分流时自动向内变道1格。与K8摄像头车道识别同时开启时可扩展至2~5车道高架/分流。仅限巡航开启、45km/h以上、白色虚线且侧后方无车时生效。默认关闭。",
       "min": 0,
       "max": 1,
       "default": 0,
       "unit": 1,
       "control": "toggle",
       "risk": "high"
+    },
+    {
+      "group": "K8 고속도로 NOA",
+      "name": "K8CamLaneIndex",
+      "title": "K8 순정 카메라 2~5차로 내 차로 인식 (1:0x362)",
+      "descr": "2026 K8 전방 카메라(1:0x362) 외곽 차선 경계와 순정 지도 차로 수(0:0x4B4)를 결합해 2~5차로(L1~L5) 현재 차로를 판정해 vehicleNaviCurrentLane에 공급합니다. 전환 즉시 공백화·신뢰도 하한(>=10)·정차 잠금·급조향(>25도) 리셋을 적용하며, 6차로 이상 정중앙이나 불확실 구간에서는 안전하게 모름(0)으로 대기합니다. 끄면 순정과 100% 동일합니다. 기본 꺼짐.",
+      "egroup": "K8 Highway NOA",
+      "etitle": "K8 Front-Camera 2-5 Lane Index (1:0x362)",
+      "edescr": "Deterministically estimates ego lane (L1-L5 on 2-5 lane roads) from 2026 K8 front camera CAM_0x362 outer boundary signals and 0x4B4 MAP_LANE_COUNT. Applies immediate transition blanking, prob>=10 gate, standstill freeze, and >25 deg steer reset; fails closed to 0 on ambiguous/6+ center lanes. Default off (100% stock).",
+      "cgroup": "K8 高速 NOA",
+      "ctitle": "K8 前视摄像头2~5车道识别 (1:0x362)",
+      "cdescr": "结合2026 K8前视摄像头(1:0x362)外侧车道边界与地图车道数(0:0x4B4)，确定2~5车道(L1~L5)当前车道并供vehicleNaviCurrentLane使用。含变道即时清零、置信度>=10、停车锁定及大转角重置；不确定时安全回退为0。默认关闭。",
+      "min": 0,
+      "max": 1,
+      "default": 0,
+      "unit": 1,
+      "control": "toggle",
+      "risk": "medium"
     },
     {
       "group": "자동 추월 V2",

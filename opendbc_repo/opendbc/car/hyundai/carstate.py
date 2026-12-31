@@ -53,6 +53,7 @@ from opendbc.car.hyundai.navi_profiles import profile_for
 from opendbc.car.hyundai.navi_tbt import NaviTbt
 from opendbc.car.hyundai.navi_turn import NaviTurn
 from opendbc.car.hyundai.navi_lane import NaviLaneEstimator
+from opendbc.car.hyundai.k8_cam_lane import K8CamLaneEstimator
 from opendbc.car.hyundai.section_average import SectionAverage
 from opendbc.car.hyundai.steering_touch import HyundaiSteeringTouch
 from opendbc.car.hyundai.rear_gap import tbt_bsd_inputs
@@ -312,6 +313,7 @@ class CarState(NaviHorizon, NaviTbt, CarStateBase):
     self.navi_fork_log = self.navi_fork_atc = self.navi_fork_display = self.navi_fork_exit_atc = False
     self.navi_turn = NaviTurn(self.navi_profile.wrapped)
     self.navi_lane = NaviLaneEstimator(wrapped=self.navi_profile.wrapped, ev4_trusted=self.canfd_wrapped_navi_full)
+    self.k8_cam_lane = K8CamLaneEstimator(wrapped=self.navi_profile.wrapped)
     path = self.navi_profile.sparse_bump_path
     self.route_bumps = RouteBumps(path) if path is not None else None
     self.vehicleNaviZoneControlSupported = not self.canfd_wrapped_navi  # Legacy kind-7 profile zones only
@@ -1086,6 +1088,7 @@ class CarState(NaviHorizon, NaviTbt, CarStateBase):
         self.navi_fork = ForkObserver(profile.fork)
       self.navi_fork_atc = active
       self.navi_fork_exit_atc = exit_atc
+    if getattr(self, "k8_cam_lane", None) is not None: self.k8_cam_lane.set_enabled(self._read_op_bool("K8CamLaneIndex", False))
 
   def _read_speedcam_params(self):
     # AutoNaviSpeedCtrlMode 3 (+mobile cameras) also decelerates for stock mobile zones (0x4BE kind 3).
@@ -2975,6 +2978,7 @@ class CarState(NaviHorizon, NaviTbt, CarStateBase):
         v_ego=ret.vEgo, left_lane_line=ret.leftLaneLine, right_lane_line=ret.rightLaneLine,
       )
       ret.stockMapLaneCount = lane_estimator.display_count
+      if ret.vehicleNaviCurrentLane == 0 and getattr(self, "k8_cam_lane", None) is not None and self.k8_cam_lane.enabled: ret.vehicleNaviCurrentLane, ret.vehicleNaviLaneCount = self.k8_cam_lane.update(cp, cp_cam, self.cp_alt, now, blinker_dir=blinker_dir, steering_angle_deg=ret.steeringAngleDeg, v_ego=ret.vEgo)
     elif self.canfd_wrapped_navi_full:
       ret.vehicleNaviCurrentLane, ret.vehicleNaviLaneCount = ev4_lane_position(cp_cam, now)
 

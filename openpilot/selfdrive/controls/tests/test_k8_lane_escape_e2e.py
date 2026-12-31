@@ -21,6 +21,8 @@ if str(REPO) not in sys.path:
   sys.path.insert(0, str(REPO))
 if str(REPO / "openpilot") not in sys.path:
   sys.path.insert(0, str(REPO / "openpilot"))
+if str(REPO / "opendbc_repo") not in sys.path:
+  sys.path.insert(0, str(REPO / "opendbc_repo"))
 if str(REPO / "scripts") not in sys.path:
   sys.path.insert(0, str(REPO / "scripts"))
 if sys.platform == "win32":
@@ -293,3 +295,126 @@ def test_e2e_all_off_and_pocket_and_no_guidance_stay_stock(monkeypatch):
     dh_ng.update(_make_cs(t_box[0]), SimpleNamespace(), True, 0.1, cm, radar,
                  indicator_valid=True, long_active=True, assistant_valid=True, atc_valid=True)
   assert dh_ng.lane_change_state == log.LaneChangeState.off
+
+
+def test_e2e_cam_lane_index_4lane_overpass_l3_to_l2_and_r2_guard(monkeypatch):
+  """Real K8CamLaneEstimator(1:0x362) -> DesireHelper.update() -> K8LaneEscapeController -> blink_policy E2E."""
+  from opendbc.car.hyundai.k8_cam_lane import K8CamLaneEstimator, decode_cam_362_bytes
+
+  t_box = [3000.0]
+  monkeypatch.setattr(time, "monotonic", lambda: t_box[0])
+  if hasattr(time, "clock_gettime_ns"):
+    monkeypatch.setattr(time, "clock_gettime_ns", lambda _clk: int(t_box[0] * 1e9))
+
+  # Step 1: Real 1:0x362 bytes for 4-lane L3 (ego L/R dashed 00, outer L dashed / outer R solid 10, qual 33)
+  raw_l3_of_4 = bytes.fromhex("00000012120011331033" + "00" * 22)
+  kL, kR, probs_ok = decode_cam_362_bytes(raw_l3_of_4)
+  est = K8CamLaneEstimator(wrapped=False)
+  est.set_enabled(True)
+  confirmed = (0, 0)
+  for i in range(16):
+    confirmed = est.update_from_decoded(
+      int((t_box[0] + i * 0.05) * 1e9), kL=kL, kR=kR, probs_ok=probs_ok, map_n=4,
+      blinker_dir=0, steering_angle_deg=0.0, v_ego=80.0 / 3.6,
+    )
+  assert confirmed == (3, 4)
+
+  def _publish_4lane_overpass(pub: K8LaneHintPublisher, now_s: float):
+    rx_ns = int((now_s - 0.1) * 1e9)
+    snap = {
+      "connected": True,
+      "session_id": "k8-v4-cam-e2e",
+      "generation": 1,
+      "items": {
+        "navigation_status": {
+          "present": True, "sequence": 1, "received_mono_ns": rx_ns,
+          "value": {"mode": "guidance", "guidance_active": True, "off_route": False, "route_present": True},
+        },
+        "lane_current": {
+          "present": True, "sequence": 2, "received_mono_ns": rx_ns,
+          "value": {
+            "visible": True, "count": 4, "distance_m": 450,
+            "available": [1, 1, 0, 0], "turn_info": [1, 1, 1, 4], "etc_info": [0, 0, 0, 0],
+            "guide_line_color": 0, "road_category": 2,
+          },
+        },
+      },
+    }
+    payload = _to_ns(build_carrot_navi_payload(snap, publish_mono_ns=int(now_s * 1e9)))
+    sm = _FakeSM({"carrotNavi": payload}, {"carrotNavi": now_s - 0.05})
+    pub.update(sm, now_s, enabled=True)
+
+  def _make_mid_lane_cs(now_s: float, lane: int, count: int):
+    cs = _make_cs(now_s)
+    cs.rightLaneLine = 10  # middle lane: both sides white dashed
+    cs.leftLaneLine = 10
+    cs.vehicleNaviCurrentLane = lane
+    cs.vehicleNaviLaneCount = count
+    return cs
+
+  def _configure_middle_sides(dh, dL: float, dR: float):
+    dh.left.lane_available = True
+    dh.left.lane_change_available = True
+    dh.left.lane_line_info_raw = 10
+    dh.left.lane_line_info_mod = 0
+    dh.left.dist_to_edge = dL
+    dh.right.lane_available = True
+    dh.right.lane_change_available = True
+    dh.right.lane_line_info_raw = 10
+    dh.right.lane_line_info_mod = 0
+    dh.right.dist_to_edge = dR
+
+  cm = _make_carrot_man()
+  radar = _make_radar()
+
+  # Step 2: R2 physical contradiction (claims L3/4, but dL=3.4m, dR=6.2m = actually L2/4!) -> BLOCKED!
+  mem_blk = _MemParams()
+  pub_blk = K8LaneHintPublisher(mem_blk)
+  dh_blk = _make_helper(enabled=True, mem=mem_blk)
+  _configure_middle_sides(dh_blk, dL=3.4, dR=6.2)
+  for step in range(25):
+    t_box[0] = 3100.0 + step * 0.05
+    _publish_4lane_overpass(pub_blk, t_box[0])
+    dh_blk.update(
+      _make_mid_lane_cs(t_box[0], confirmed[0], confirmed[1]), SimpleNamespace(), True, 0.1, cm, radar,
+      indicator_valid=True, long_active=True, assistant_valid=True, atc_valid=True,
+    )
+  assert dh_blk.lane_change_state == log.LaneChangeState.off
+  assert dh_blk.auto_turn_signal == log.LaneChangeDirection.none
+
+  # Step 3: Consistent L3/4 geometry (dL=5.7m, dR=3.5m) -> L3->L2 escape arms -> blink_policy emits ('lane','left')!
+  mem_ok = _MemParams()
+  pub_ok = K8LaneHintPublisher(mem_ok)
+  dh_ok = _make_helper(enabled=True, mem=mem_ok)
+  _configure_middle_sides(dh_ok, dL=5.7, dR=3.5)
+  auto_sig = AutomaticSignals()
+  reached = False
+  blinker_out = None
+  for step in range(25):
+    t_box[0] = 3200.0 + step * 0.05
+    _publish_4lane_overpass(pub_ok, t_box[0])
+    desire = dh_ok.update(
+      _make_mid_lane_cs(t_box[0], confirmed[0], confirmed[1]), SimpleNamespace(), True, 0.1, cm, radar,
+      indicator_valid=True, long_active=True, assistant_valid=True, atc_valid=True,
+    )
+    if dh_ok.lane_change_state == log.LaneChangeState.laneChangeStarting:
+      reached = True
+      assert desire == log.Desire.laneChangeLeft
+      assert dh_ok.auto_turn_signal == log.LaneChangeDirection.left
+      blinker_out = auto_sig.update(
+        t_box[0], 2, True, 0.0, "none", "none", str(desire), lane="left",
+        speed=80.0 / 3.6, angle=0.0, use_travel=True,
+      )
+      break
+  assert reached, f"Expected laneChangeStarting on L3/4 overpass, got {dh_ok.lane_change_state}"
+  assert blinker_out == ("lane", "left")
+
+  # Step 4: Cruise drops OFF (MADS) mid-escape -> immediate abort propagation
+  t_box[0] += 0.05
+  desire_ab = dh_ok.update(
+    _make_mid_lane_cs(t_box[0], confirmed[0], confirmed[1]), SimpleNamespace(), True, 0.1, cm, radar,
+    indicator_valid=True, long_active=False, assistant_valid=True, atc_valid=True,
+  )
+  assert dh_ok.lane_change_state == log.LaneChangeState.off
+  assert desire_ab == log.Desire.none
+  assert dh_ok.auto_turn_signal == log.LaneChangeDirection.none

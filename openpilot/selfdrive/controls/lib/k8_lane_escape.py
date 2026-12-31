@@ -66,10 +66,26 @@ CONFIRM_DEBOUNCE_S = 0.50         # seconds continuous confirmation before armin
 COOLDOWN_S = 15.0                 # seconds cooldown after completion or abort/override
 ACTIVE_MAX_HOLD_S = 7.0           # seconds safety cap on active escape ownership
 
-# K8 0x1B5 lane line codes
+# K8 0x1B5 / 0x362 lane line codes
 WHITE_DASHED = 10
 WHITE_SOLID = 11
 YELLOW_SOLID = 21
+YELLOW_LINE_CODES = (20, 21, 24, 25)
+
+# K8CamLaneIndex 2~5-lane physical double-lock bounds (Reinforcement R2, units: meters)
+MIN_CUR_LANE_COUNT = 2
+MAX_CUR_LANE_COUNT = 6
+GEOM_EDGE_L0_MAX_M = 3.2
+GEOM_EDGE_R0_MAX_M = 3.5
+GEOM_EDGE_1_MIN_M = 1.8
+GEOM_EDGE_1_MAX_M = 6.8
+GEOM_EDGE_2PLUS_MIN_M = 4.0
+NOMINAL_EGO_LANE_WIDTH_M = 3.3
+ROAD_WIDTH_MIN_PER_LANE_M = 2.5
+ROAD_WIDTH_MIN_OFFSET_M = 0.5
+ROAD_WIDTH_MIN_CAP_M = 9.5  # modelV2 roadEdges lateral FOV saturates ~7.5-8.5m on 5-lane outer edges
+ROAD_WIDTH_MAX_PER_LANE_M = 4.2
+ROAD_WIDTH_MAX_OFFSET_M = 2.8
 
 IDLE_ATC_TYPES = ("", "none", "none prepare", "straight", "straight prepare")
 
@@ -113,13 +129,118 @@ def decode_lane_hint(raw: Any) -> tuple[float, int, int, tuple[int, ...], tuple[
   return ts_mono, dist_m, count, avail, etc
 
 
-def _boundary_needs_escape(avail: list[int], etc: list[int]) -> bool:
+def _lane_needs_escape(avail: list[int], etc: list[int]) -> bool:
   n = len(avail)
   if n < MIN_LANE_COUNT or len(etc) != n:
     return False
-  right_escape = avail[-1] == 0 and (etc[-1] & 0x0F) == 0 and avail[-2] > 0
-  left_escape = avail[0] == 0 and (etc[0] & 0x0F) == 0 and avail[1] > 0
-  return right_escape or left_escape
+  if not any(a > 0 for a in avail):
+    return False
+  return any(a == 0 and (e & 0x0F) == 0 for a, e in zip(avail, etc))
+
+
+_boundary_needs_escape = _lane_needs_escape
+
+
+def _map_cur_lane_to_avail(
+  cur_lane: int,
+  lane_count: int,
+  avail: tuple[int, ...],
+  etc: tuple[int, ...],
+) -> tuple[int, tuple[int, ...]] | None:
+  """Map confirmed 1-based `(cur_lane, lane_count)` onto Kakao `KNLane` arrays.
+
+  Accepts exact length match (rejecting pocket lanes), or stripping contiguous outer future
+  pocket lanes (`(etc[i] & 0x0F) != 0`) when the remaining physical lane count matches `lane_count`.
+  """
+  if not (MIN_CUR_LANE_COUNT <= lane_count <= MAX_CUR_LANE_COUNT and 1 <= cur_lane <= lane_count):
+    return None
+  if len(avail) != len(etc):
+    return None
+  if len(avail) == lane_count:
+    if (etc[cur_lane - 1] & 0x0F) != 0:
+      return None
+    return cur_lane - 1, avail
+
+  lo = 0
+  hi = len(avail)
+  while lo < hi and (etc[lo] & 0x0F) != 0:
+    lo += 1
+  while hi > lo and (etc[hi - 1] & 0x0F) != 0:
+    hi -= 1
+  core_avail = avail[lo:hi]
+  core_etc = etc[lo:hi]
+  if len(core_avail) == lane_count and all((e & 0x0F) == 0 for e in core_etc):
+    return cur_lane - 1, core_avail
+  return None
+
+
+def _geom_matches_cur_lane(
+  cur_lane: int,
+  lane_count: int,
+  left_side: Any,
+  right_side: Any,
+  carstate: Any,
+) -> bool:
+  """Reinforcement R2: Physical modelV2 (dL, dR, road width) cross-check against `cur_lane`."""
+  dL = float(getattr(left_side, "dist_to_edge", math.nan))
+  dR = float(getattr(right_side, "dist_to_edge", math.nan))
+  if not (math.isfinite(dL) and math.isfinite(dR) and dL > 0.0 and dR > 0.0):
+    return False
+
+  l_bsd = bool(getattr(carstate, "leftBlindspot", False))
+  r_bsd = bool(getattr(carstate, "rightBlindspot", False)) or bool(getattr(carstate, "tbtRightRearBlocked", False))
+  l_yellow = int(getattr(left_side, "lane_line_info_raw", 0)) in YELLOW_LINE_CODES
+
+  exp_l = cur_lane - 1
+  exp_r = lane_count - cur_lane
+
+  if not l_bsd:
+    if exp_l == 0 and not l_yellow:
+      if dL > GEOM_EDGE_L0_MAX_M or bool(getattr(left_side, "lane_available", True)):
+        return False
+    elif exp_l == 1:
+      if not (GEOM_EDGE_1_MIN_M <= dL <= GEOM_EDGE_1_MAX_M):
+        return False
+    elif exp_l >= 2:
+      if dL < GEOM_EDGE_2PLUS_MIN_M:
+        return False
+
+  if not r_bsd:
+    if exp_r == 0:
+      if dR > GEOM_EDGE_R0_MAX_M or bool(getattr(right_side, "lane_available", True)):
+        return False
+    elif exp_r == 1:
+      if not (GEOM_EDGE_1_MIN_M <= dR <= GEOM_EDGE_1_MAX_M):
+        return False
+    elif exp_r >= 2:
+      if dR < GEOM_EDGE_2PLUS_MIN_M:
+        return False
+
+  if not l_yellow and not l_bsd and not r_bsd:
+    tot_w = dL + NOMINAL_EGO_LANE_WIDTH_M + dR
+    min_w = min(lane_count * ROAD_WIDTH_MIN_PER_LANE_M - ROAD_WIDTH_MIN_OFFSET_M, ROAD_WIDTH_MIN_CAP_M)
+    max_w = lane_count * ROAD_WIDTH_MAX_PER_LANE_M + ROAD_WIDTH_MAX_OFFSET_M
+    if not (min_w <= tot_w <= max_w):
+      return False
+  return True
+
+
+def _target_side_clear(direction: int, side: Any, carstate: Any, radar_state: Any) -> bool:
+  left = direction == BLINKER_LEFT
+  bsd = (
+    bool(getattr(carstate, "leftBlindspot", True))
+    if left else
+    (bool(getattr(carstate, "rightBlindspot", True)) or bool(getattr(carstate, "tbtRightRearBlocked", True)))
+  )
+  return (
+    side.lane_line_info_raw == WHITE_DASHED  # Strictly white dashed == 10 ONLY
+    and bool(side.lane_available)
+    and bool(side.lane_change_available)
+    and side.bsd_hold_counter == 0
+    and not bool(side.side_object_detected)
+    and not bsd
+    and bool(target_front_clear(radar_state, left=left))
+  )
 
 
 class K8LaneHintPublisher:
@@ -401,6 +522,13 @@ class K8LaneEscapeController:
       if hint is None:
         self._disarm(now, cooldown=True)
         return BLINKER_NONE, lc_state == "preLaneChange"
+      cur_lane_now = int(getattr(carstate, "vehicleNaviCurrentLane", 0) or 0)
+      lane_cnt_now = int(getattr(carstate, "vehicleNaviLaneCount", 0) or 0)
+      mapped_now = _map_cur_lane_to_avail(cur_lane_now, lane_cnt_now, hint[3], hint[4])
+      if mapped_now is not None and mapped_now[1][mapped_now[0]] > 0:
+        # Already confirmed inside an allowed lane before laneChangeStarting -> abort cleanly
+        self._disarm(now, cooldown=True)
+        return BLINKER_NONE, lc_state == "preLaneChange"
       return self.active_escape_dir, False
 
     # 2) Cooldown gate (checked on EVERY entry/re-entry path)
@@ -435,49 +563,63 @@ class K8LaneEscapeController:
       self._reset_candidate()
       return BLINKER_NONE, False
 
-    # 4-layer outermost confirmation (rightmost -> escape LEFT; leftmost -> escape RIGHT)
-    right_edge_d = float(getattr(right_side, "dist_to_edge", 99.0))
-    left_edge_d = float(getattr(left_side, "dist_to_edge", 99.0))
+    # Path A: Confirmed 2~5-lane cur_lane mode (K8CamLaneIndex ON) + Reinforcement R2 physical double-lock
+    cur_lane = int(getattr(carstate, "vehicleNaviCurrentLane", 0) or 0)
+    lane_count = int(getattr(carstate, "vehicleNaviLaneCount", 0) or 0)
+    mapped = _map_cur_lane_to_avail(cur_lane, lane_count, avail, etc)
+    cand = BLINKER_NONE
+    if mapped is not None:
+      idx, eff_avail = mapped
+      if eff_avail[idx] > 0:
+        # Confirmed inside an allowed route lane -> no escape needed
+        self._reset_candidate()
+        return BLINKER_NONE, False
+      valid_idxs = [i for i, a in enumerate(eff_avail) if a > 0]
+      if valid_idxs and max(valid_idxs) < idx:
+        want_dir = BLINKER_LEFT
+      elif valid_idxs and min(valid_idxs) > idx:
+        want_dir = BLINKER_RIGHT
+      else:
+        # Split on both sides or no valid lane -> fail-closed
+        self._reset_candidate()
+        return BLINKER_NONE, False
+      target_side = left_side if want_dir == BLINKER_LEFT else right_side
+      if (_geom_matches_cur_lane(cur_lane, lane_count, left_side, right_side, carstate) and
+          _target_side_clear(want_dir, target_side, carstate, radar_state)):
+        cand = want_dir
+      else:
+        self._reset_candidate()
+        return BLINKER_NONE, False
+    else:
+      # Path B: 4-layer outermost fallback (exact Step 2 behavior when K8CamLaneIndex is OFF or blank)
+      right_edge_d = float(getattr(right_side, "dist_to_edge", 99.0))
+      left_edge_d = float(getattr(left_side, "dist_to_edge", 99.0))
 
-    can_escape_left = (
-      avail[-1] == 0
-      and (etc[-1] & 0x0F) == 0   # Reject future right-turn pocket lane!
-      and avail[-2] > 0
-      and right_side.lane_line_info_raw == WHITE_SOLID
-      and not right_side.lane_available
-      and math.isfinite(right_edge_d) and 0.0 < right_edge_d < OUTER_EDGE_MAX_DIST_M
-      and left_side.lane_line_info_raw == WHITE_DASHED  # Strictly white dashed == 10 ONLY
-      and left_side.lane_available
-      and left_side.lane_change_available
-      and left_side.bsd_hold_counter == 0
-      and not left_side.side_object_detected
-      and not bool(getattr(carstate, "leftBlindspot", True))
-      and target_front_clear(radar_state, left=True)
-    )
+      can_escape_left = (
+        avail[-1] == 0
+        and (etc[-1] & 0x0F) == 0   # Reject future right-turn pocket lane!
+        and avail[-2] > 0
+        and right_side.lane_line_info_raw == WHITE_SOLID
+        and not right_side.lane_available
+        and math.isfinite(right_edge_d) and 0.0 < right_edge_d < OUTER_EDGE_MAX_DIST_M
+        and _target_side_clear(BLINKER_LEFT, left_side, carstate, radar_state)
+      )
 
-    can_escape_right = (
-      avail[0] == 0
-      and (etc[0] & 0x0F) == 0    # Reject future left-turn pocket lane!
-      and avail[1] > 0
-      and left_side.lane_line_info_raw in (WHITE_SOLID, YELLOW_SOLID)
-      and not left_side.lane_available
-      and math.isfinite(left_edge_d) and 0.0 < left_edge_d < OUTER_EDGE_MAX_DIST_M
-      and right_side.lane_line_info_raw == WHITE_DASHED  # Strictly white dashed == 10 ONLY
-      and right_side.lane_available
-      and right_side.lane_change_available
-      and right_side.bsd_hold_counter == 0
-      and not right_side.side_object_detected
-      and not bool(getattr(carstate, "rightBlindspot", True))
-      and not bool(getattr(carstate, "tbtRightRearBlocked", True))
-      and target_front_clear(radar_state, left=False)
-    )
+      can_escape_right = (
+        avail[0] == 0
+        and (etc[0] & 0x0F) == 0    # Reject future left-turn pocket lane!
+        and avail[1] > 0
+        and left_side.lane_line_info_raw in (WHITE_SOLID, YELLOW_SOLID)
+        and not left_side.lane_available
+        and math.isfinite(left_edge_d) and 0.0 < left_edge_d < OUTER_EDGE_MAX_DIST_M
+        and _target_side_clear(BLINKER_RIGHT, right_side, carstate, radar_state)
+      )
 
-    if can_escape_left == can_escape_right:
-      # Neither (or ambiguous both) -> fail-closed
-      self._reset_candidate()
-      return BLINKER_NONE, False
-
-    cand = BLINKER_LEFT if can_escape_left else BLINKER_RIGHT
+      if can_escape_left == can_escape_right:
+        # Neither (or ambiguous both) -> fail-closed
+        self._reset_candidate()
+        return BLINKER_NONE, False
+      cand = BLINKER_LEFT if can_escape_left else BLINKER_RIGHT
     if cand != self._candidate_dir:
       self._candidate_dir = cand
       self._candidate_since = now
