@@ -115,7 +115,8 @@ class VehicleNaviAtc:
     return road_allowed and (route_active or route_state in (0, 1) or handed_off_ramp) and reference_speed > 0.0 and abs(curvature) >= 1e-7
 
   def _vehicle_navi_curve_enabled(self, CS):
-    if self.external_navigation_active or not self._vehicle_navi_curve_available(CS):
+    keep_under_ext = bool(getattr(self, "k8OsmRampSpeed", False))
+    if (self.external_navigation_active and not keep_under_ext) or not self._vehicle_navi_curve_available(CS):
       return False
     is_ramp = bool(getattr(CS, "vehicleNaviCurveIsRamp", False))
     if is_ramp:
@@ -128,7 +129,8 @@ class VehicleNaviAtc:
     return route_active or (self.vehicleNaviCurveMppControl and (route_state == 0 or (is_ramp and route_state == 2)))
 
   def _vehicle_navi_curve_calculated_speed(self, CS):
-    if self.external_navigation_active or not self._vehicle_navi_curve_available(CS):
+    keep_under_ext = bool(getattr(self, "k8OsmRampSpeed", False))
+    if (self.external_navigation_active and not keep_under_ext) or not self._vehicle_navi_curve_available(CS):
       return 0.0
     if bool(getattr(CS, "vehicleNaviCurveIsRamp", False)) and not self.vehicleNaviRampCurveControl:
       return 0.0

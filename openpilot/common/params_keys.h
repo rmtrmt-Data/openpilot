@@ -501,4 +501,6 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"K8LaneEscape", {PERSISTENT, BOOL, "0"}},
     {"K8LaneHint", {CLEAR_ON_MANAGER_START | DONT_LOG, STRING}},
     {"K8CamLaneIndex", {PERSISTENT, BOOL, "0"}},
+    {"K8OsmRampSpeed", {PERSISTENT, BOOL, "0"}},
+    {"K8GapYield", {PERSISTENT, BOOL, "0"}},
 };

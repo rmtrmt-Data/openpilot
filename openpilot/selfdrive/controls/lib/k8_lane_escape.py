@@ -58,12 +58,14 @@ LINE_STAMP_MAX_AGE_S = 0.35
 # Physical K8 gating thresholds (explicit units)
 MIN_SPEED_MPS = 45.0 / 3.6        # 45 kph (12.5 m/s) minimum speed
 MIN_LANE_DIST_M = 80              # meters: too close (<80m) cannot safely complete escape
-MAX_LANE_DIST_M = 800             # meters: ignore distant lookahead >800m
+MAX_LANE_DIST_M = 1000            # meters: calm 2-hop lookahead up to 1.0 km (Kakao sends <=1.5 km)
 MIN_LANE_COUNT = 2                # at least 2 lanes required
 MAX_LANE_COUNT = 10               # sanity upper bound
 OUTER_EDGE_MAX_DIST_M = 2.5       # meters: ego must be physically adjacent to road edge
 CONFIRM_DEBOUNCE_S = 0.50         # seconds continuous confirmation before arming
-COOLDOWN_S = 15.0                 # seconds cooldown after completion or abort/override
+COMPLETE_COOLDOWN_S = 7.0         # seconds calm dwell after clean completion (allows 2-hop in ~330 m)
+ABORT_COOLDOWN_S = 15.0           # seconds strict cooldown after abort/override/timeout
+COOLDOWN_S = ABORT_COOLDOWN_S     # backward-compatible alias for abort cooldown
 ACTIVE_MAX_HOLD_S = 7.0           # seconds safety cap on active escape ownership
 
 # K8 0x1B5 / 0x362 lane line codes
@@ -88,6 +90,28 @@ ROAD_WIDTH_MAX_PER_LANE_M = 4.2
 ROAD_WIDTH_MAX_OFFSET_M = 2.8
 
 IDLE_ATC_TYPES = ("", "none", "none prepare", "straight", "straight prepare")
+ARTERIAL_PREPARE_ATC_TYPES = (
+  "fork left prepare",
+  "fork right prepare",
+  "atc left prepare",
+  "atc right prepare",
+  "turn left prepare",
+  "turn right prepare",
+)
+
+
+def _atc_type_allows_escape(atc_type: str, carstate: Any) -> bool:
+  """Allow escape when ATC is idle, or during arterial `prepare` where highway pre_lane is inactive."""
+  if atc_type in IDLE_ATC_TYPES:
+    return True
+  if atc_type in ARTERIAL_PREPARE_ATC_TYPES:
+    controlled_access = bool(
+      getattr(carstate, "vehicleNaviControlledAccessRoad", False)
+      or getattr(carstate, "naviMotorway", False)
+      or getattr(carstate, "vehicleNaviCurveRoadAllowed", False)
+    )
+    return not controlled_access
+  return False
 
 
 def encode_lane_hint(ts_mono: float, dist_m: int, count: int,
@@ -410,13 +434,13 @@ class K8LaneEscapeController:
     self._candidate_dir = BLINKER_NONE
     self._candidate_since = -1e9
 
-  def _disarm(self, now: float, *, cooldown: bool) -> None:
+  def _disarm(self, now: float, *, cooldown: bool, cooldown_s: float = ABORT_COOLDOWN_S) -> None:
     self._reset_candidate()
     self.active_escape_dir = BLINKER_NONE
     self._active_since = -1e9
     self._saw_starting = False
     if cooldown:
-      self.cooldown_until = max(self.cooldown_until, now + COOLDOWN_S)
+      self.cooldown_until = max(self.cooldown_until, now + cooldown_s)
 
   def update(
     self,
@@ -486,9 +510,9 @@ class K8LaneEscapeController:
       if lc_state in ("laneChangeStarting", "laneChangeFinishing"):
         self._saw_starting = True
 
-      # Normal completion (laneChangeFinishing -> off, or off after starting)
+      # Normal completion (laneChangeFinishing -> off, or off after starting): calm 7.0s dwell
       if lc_state == "off" and (prev_state == "laneChangeFinishing" or self._saw_starting):
-        self._disarm(now, cooldown=True)
+        self._disarm(now, cooldown=True, cooldown_s=COMPLETE_COOLDOWN_S)
         return BLINKER_NONE, False
 
       # Abort on driver override, Cruise OFF, active ATC taking over, timeout, or BSD while starting
@@ -507,7 +531,7 @@ class K8LaneEscapeController:
         and target_side.lane_line_info_raw != WHITE_DASHED
       )
       timed_out = (now - self._active_since) > ACTIVE_MAX_HOLD_S
-      atc_conflict = atc_type not in IDLE_ATC_TYPES
+      atc_conflict = not _atc_type_allows_escape(atc_type, carstate)
       if (not common_ok) or bsd_abort or line_abort or timed_out or atc_conflict:
         in_motion = lc_state in ("preLaneChange", "laneChangeStarting")
         self._disarm(now, cooldown=True)
@@ -537,7 +561,7 @@ class K8LaneEscapeController:
       return BLINKER_NONE, False
 
     # 3) Preconditions to arm a new escape
-    if (not common_ok or next_lane_change or atc_type not in IDLE_ATC_TYPES or
+    if (not common_ok or next_lane_change or not _atc_type_allows_escape(atc_type, carstate) or
         lc_state != "off" or
         bool(getattr(carstate, "naviTunnel", False)) or
         bool(getattr(carstate, "naviRoundabout", False))):

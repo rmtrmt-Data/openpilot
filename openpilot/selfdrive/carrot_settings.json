@@ -855,7 +855,9 @@
             "K8AtcRequireLongActive",
             "K8ForkExitAtc",
             "K8LaneEscape",
-            "K8CamLaneIndex"
+            "K8CamLaneIndex",
+            "K8OsmRampSpeed",
+            "K8GapYield"
           ]
         }
       ]
@@ -5783,6 +5785,42 @@
       "cgroup": "K8 高速 NOA",
       "ctitle": "K8 前视摄像头2~5车道识别 (1:0x362)",
       "cdescr": "结合2026 K8前视摄像头(1:0x362)外侧车道边界与地图车道数(0:0x4B4)，确定2~5车道(L1~L5)当前车道并供vehicleNaviCurrentLane使用。含变道即时清零、置信度>=10、停车锁定及大转角重置；不确定时安全回退为0。默认关闭。",
+      "min": 0,
+      "max": 1,
+      "default": 0,
+      "unit": 1,
+      "control": "toggle",
+      "risk": "medium"
+    },
+    {
+      "group": "K8 고속도로 NOA",
+      "name": "K8OsmRampSpeed",
+      "title": "K8 전국 OSM 램프 곡률·본선 커브 자동 감속",
+      "descr": "전국 고속도로·국도 입체분기 램프 곡률 DB(10m 정점)로 분기 500m 전 사전 감속과 램프 진입 후 350m 곡률 추적(지하차도 GPS 끊김 시 4초 바퀴속도 추측항법 포함)을 수행하며, 카카오내비(:7714) 연결 중에도 K8 순정 본선 커브(0x4BA) 감속을 유지합니다. 활성 분기 또는 램프 진입(방위각 ±30도)에서만 작동해 본선 팬텀브레이크를 차단합니다. 기본 꺼짐.",
+      "egroup": "K8 Highway NOA",
+      "etitle": "K8 Nationwide OSM Ramp & Mainline Curve Speed",
+      "edescr": "Uses offline Korea motorway_link/trunk_link 10m curvature apex DB for pre-gore lookahead (<=500 m), on-ramp tracing (350 m) with 4 s tunnel wheel-speed DR, and keeps K8 stock 0x4BA mainline curve decel active under Kakao (:7714). Heading-locked (±30 deg) for 0% mainline phantom brakes. Default off.",
+      "cgroup": "K8 高速 NOA",
+      "ctitle": "K8 全国OSM匝道曲率与主线弯道减速",
+      "cdescr": "利用离线全国高速/国道匝道10m曲率数据库实现分流前500m预减速与进入后350m追踪（含4秒隧道航位推算），并在连接Kakao(:7714)时保持K8原厂0x4BA主线弯道减速。默认关闭。",
+      "min": 0,
+      "max": 1,
+      "default": 0,
+      "unit": 1,
+      "control": "toggle",
+      "risk": "medium"
+    },
+    {
+      "group": "K8 고속도로 NOA",
+      "name": "K8GapYield",
+      "title": "K8 분기 차선변경 막힘 시 부드러운 감속 양보 (-8 km/h)",
+      "descr": "크루즈 ON 상태에서 고속도로·전용도로 분기 250~1,200m 전 끝차로에 아직 진입하지 못했고(백색 점선·카메라 끝차로 아님) 옆차가 2초 이상 진입로를 막으면, 현재 속도에서 -2 km/h/s로 최대 -8 km/h(하한 46 km/h, 최대 10초, 15초 쿨다운) 부드럽게 감속해 합류 틈을 만듭니다. 엑셀·브레이크·핸들 조작 또는 크루즈 해제 시 즉시 복귀합니다. 기본 꺼짐.",
+      "egroup": "K8 Highway NOA",
+      "etitle": "K8 Fork Gap-Yield Gentle Slowdown (-8 kph)",
+      "edescr": "With Cruise ON approaching a highway fork (250-1200 m) before reaching the outermost lane, if adjacent BSD/side radar blocks continuously for >=2.0 s at >=50 kph, ramps down smoothly from physical vEgo at -2 kph/s up to -8 kph (floor 46 kph, max 10 s, 15 s cooldown) to open a merge gap. Yields immediately on pedal/steer/Cruise OFF. Default off.",
+      "cgroup": "K8 高速 NOA",
+      "ctitle": "K8 分流变道受阻柔和让行减速 (-8 km/h)",
+      "cdescr": "巡航开启且距高速分流250~1200m尚未进入最外侧车道时，若目标侧被旁车持续阻挡>=2秒且车速>=50km/h，柔和减速最多8km/h(最低46km/h，最长10秒，冷却15秒)寻找变道空隙。踩踏板/转向/取消巡航立即恢复。默认关闭。",
       "min": 0,
       "max": 1,
       "default": 0,

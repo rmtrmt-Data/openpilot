@@ -20,6 +20,8 @@ from openpilot.common.constants import CV
 from openpilot.common.gps import get_gps_location_service
 from openpilot.selfdrive.carrot.gps_sources import GPSSources
 from openpilot.selfdrive.carrot.k8_clock import boottime_ns_to_monotonic_s
+from openpilot.selfdrive.carrot.k8_gap_yield import K8GapYieldController
+from openpilot.selfdrive.carrot.k8_osm_ramp import K8OsmRampController
 from openpilot.selfdrive.controls.lib.k8_lane_escape import K8LaneHintPublisher
 from openpilot.selfdrive.carrot.signal_road_policy import ROAD_TIMEOUT, navi_motorway
 from openpilot.selfdrive.carrot.carrot_navi_control import CarrotNaviControl, parse_carrot_navi_control
@@ -265,7 +267,11 @@ class CarrotServ(VehicleNaviGuidance, VehicleNaviAtc):
     self.carrot_navi_has_control = False
     self.carrot_navi_road_limit_valid = False
     self.k8LaneEscape = False
+    self.k8OsmRampSpeed = False
+    self.k8GapYield = False
     self._k8_lane_hint_pub = K8LaneHintPublisher(self.params_memory)
+    self._k8_osm_ramp = K8OsmRampController()
+    self._k8_gap_yield = K8GapYieldController()
     self.carrot_navi_off_route = False
     self.carrot_navi_traffic_active = False
     self.carrot_navi_control = None
@@ -316,6 +322,8 @@ class CarrotServ(VehicleNaviGuidance, VehicleNaviAtc):
     self.vehicleNaviAtcRequireLongActive = self._get_bool_param("VehicleNaviAtcRequireLongActive", False)
     self.k8AtcRequireLongActive = self._get_bool_param("K8AtcRequireLongActive", False)
     self.k8LaneEscape = self._get_bool_param("K8LaneEscape", False)
+    self.k8OsmRampSpeed = self._get_bool_param("K8OsmRampSpeed", False)
+    self.k8GapYield = self._get_bool_param("K8GapYield", False)
     pre_lane_param = "VehicleNaviAtcPreLaneChange" if self.vehicleNaviAtcSeparateSettings else "AtcPreLaneChange"
     self.stock_city_pre_lane = self._get_bool_param(pre_lane_param, False)
     self.vehicleNaviAtcTurnSpeed = self._get_int_param("VehicleNaviAtcTurnSpeed", 20)
@@ -1605,6 +1613,56 @@ class CarrotServ(VehicleNaviGuidance, VehicleNaviAtc):
     if atc_mode not in [1, 2] or nav_blocked:
       self.atcType = "none"
 
+    if hasattr(self, "_k8_osm_ramp") and getattr(self, "k8OsmRampSpeed", False):
+      k8_gps_fresh = (
+        self.last_calculate_gps_time > 0.0
+        and 0.0 <= now - self.last_calculate_gps_time <= 2.0
+        and bool(getattr(self, "position_heading_valid", False) or self.nPosSpeed > 5.0)
+      )
+      k8_on_ramp = bool(
+        CS is not None and (
+          getattr(CS, "vehicleNaviCurveIsRamp", False)
+          or (getattr(CS, "vehicleNaviCurveRoadAllowed", False)
+              and not getattr(CS, "vehicleNaviControlledAccessRoad", False))
+        )
+      )
+      k8_osm_speed = self._k8_osm_ramp.update(
+        now=now, lat=self.vpPosPointLat, lon=self.vpPosPointLon, heading_deg=self.bearing,
+        gps_fresh=k8_gps_fresh, v_ego_mps=v_ego, x_turn_info=self.xTurnInfo,
+        x_dist_to_turn_m=float(self.xDistToTurn),
+        on_ramp_can=k8_on_ramp,
+        atc_paused=bool(getattr(self, "atc_paused", False)),
+        speed_factor=self.vehicleNaviCurveSpeedFactor, lower_limit_kph=float(self.autoCurveSpeedLowerLimit),
+        ctrl_end_s=self.vehicleNaviCurveControlEnd, decel_rate_mps2=self.autoNaviSpeedDecelRate,
+        enabled=True,
+      )
+      if k8_osm_speed < vehicle_curve_speed:
+        vehicle_curve_speed, vehicle_curve_is_ramp = k8_osm_speed, True
+        if vehicle_curve_speed < 250:
+          self.active_carrot = 6
+    elif hasattr(self, "_k8_osm_ramp"):
+      self._k8_osm_ramp.reset()
+
+    k8_gap_speed = 250.0
+    if hasattr(self, "_k8_gap_yield") and getattr(self, "k8GapYield", False):
+      k8_long_active = (
+        sm.valid.get('carControl', False) and sm.alive.get('carControl', False)
+        and 0 <= now - sm.recv_time['carControl'] < .35 and bool(sm['carControl'].longActive)
+        and sm.valid.get('carState', False) and sm.alive.get('carState', False)
+        and not bool(sm['carState'].brakePressed)
+      )
+      radar_st = sm['radarState'] if (sm.valid.get('radarState', False) and sm.alive.get('radarState', False)) else None
+      k8_gap_speed = self._k8_gap_yield.update(
+        now=now, enabled=True, long_active=k8_long_active, controlled_access=atc_controlled_access,
+        atc_paused=bool(getattr(self, "atc_paused", False)), x_turn_info=self.xTurnInfo,
+        x_dist_to_turn_m=float(self.xDistToTurn), carstate=CS, radar_state=radar_st,
+      )
+    elif hasattr(self, "_k8_gap_yield"):
+      self._k8_gap_yield.update(
+        now=now, enabled=False, long_active=False, controlled_access=False, atc_paused=False,
+        x_turn_info=-1, x_dist_to_turn_m=0.0, carstate=None, radar_state=None,
+      )
+
 
     bump_target = (sdi_speed, "bump") if legacy_sdi_active and self.xSpdType == 22 else (vehicle_bump_speed, "hda_bump")
     rear_camera_holding = rear_camera_speed < 250 and rear_camera_speed <= sdi_speed
@@ -1626,6 +1684,8 @@ class CarrotServ(VehicleNaviGuidance, VehicleNaviAtc):
       (vehicle_school_zone_speed, "school"),
       (limit_speed, "road"),
     ]
+    if k8_gap_speed < 250.0:
+      speed_n_sources.append((k8_gap_speed, "k8_gap"))
     if self.turnSpeedControlMode in [1,2]:
       speed_n_sources.append((max(abs(vturn_speed), self.autoCurveSpeedLowerLimit), "vturn"))
 

@@ -36,9 +36,11 @@ if str(REPO / "scripts") not in sys.path:
 
 from openpilot.selfdrive.carrot.carrot_navi_cereal import build_carrot_navi_payload
 from openpilot.selfdrive.controls.lib.k8_lane_escape import (
+  ABORT_COOLDOWN_S,
   BLINKER_LEFT,
   BLINKER_NONE,
   BLINKER_RIGHT,
+  COMPLETE_COOLDOWN_S,
   COOLDOWN_S,
   HINT_TTL_S,
   K8_LANE_ESCAPE_PARAM,
@@ -354,7 +356,7 @@ def test_controller_rightmost_escape_left_debounce_complete_and_cooldown():
     )
     assert (d, abort) == (BLINKER_LEFT, False)
 
-  # Completion (laneChangeFinishing -> off) triggers 15s cooldown
+  # Completion (laneChangeFinishing -> off) triggers calm 7s completion cooldown (abort remains 15s)
   t_done = t + 1.50
   d, abort = ctrl.update(
     now=t_done, carstate=_make_cs(t_done), radar_state=radar, left_side=left, right_side=right,
@@ -364,7 +366,8 @@ def test_controller_rightmost_escape_left_debounce_complete_and_cooldown():
     remote=None, next_lane_change=False, desire_disable_count=0, trailer_maneuver_blocked=False,
   )
   assert (d, abort) == (BLINKER_NONE, False)
-  assert ctrl.cooldown_until >= t_done + COOLDOWN_S - 0.01
+  assert ctrl.cooldown_until >= t_done + COMPLETE_COOLDOWN_S - 0.01
+  assert ABORT_COOLDOWN_S == COOLDOWN_S == 15.0
 
   # During cooldown (+5s): blocked even if still rightmost!
   for k in range(15):
